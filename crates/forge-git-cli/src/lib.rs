@@ -350,6 +350,26 @@ impl CliWriteBackend {
         })
     }
 
+    /// Re-read the exact patch shown to the user before acting on a hunk.
+    /// Git apply still validates the index when it acquires the index lock.
+    async fn validate_reviewed_hunk(
+        &self,
+        repo: &Path,
+        diff: &FileDiff,
+        hunk: &DiffHunk,
+    ) -> Result<(), GitWriteError> {
+        let current = self.file_diff(repo, &diff.path, diff.side).await?;
+        if repo != diff.repo_root || current.lines != diff.lines || !current.hunks().contains(hunk)
+        {
+            return Err(GitWriteError::Command {
+                op: "review-hunk",
+                code: -1,
+                stderr: "Diff changed; refresh and review the hunk again".into(),
+            });
+        }
+        Ok(())
+    }
+
     /// Stage one hunk from an unstaged file diff (`git apply --cached`).
     pub async fn stage_hunk(
         &self,
@@ -364,6 +384,8 @@ impl CliWriteBackend {
                 stderr: "hunk stage requires an unstaged diff (open with d from changes)".into(),
             });
         }
+        self.validate_reviewed_hunk(repo.as_ref(), diff, hunk)
+            .await?;
         let patch = diff.hunk_patch(hunk);
         self.apply_cached_patch(repo.as_ref(), &patch, false).await
     }
@@ -382,6 +404,8 @@ impl CliWriteBackend {
                 stderr: "hunk unstage requires a staged diff (open with d from staged)".into(),
             });
         }
+        self.validate_reviewed_hunk(repo.as_ref(), diff, hunk)
+            .await?;
         let patch = diff.hunk_patch(hunk);
         self.apply_cached_patch(repo.as_ref(), &patch, true).await
     }
@@ -728,6 +752,56 @@ mod tests {
         // Restage and commit.
         cli.stage_paths(root, &["a.txt", "b.txt"]).await.unwrap();
         cli.commit(root, "update").await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn stale_hunk_cannot_stage_or_unstage_a_different_change() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        git(root, &["init"]);
+        fs::write(root.join("a.txt"), "one\ntwo\n").unwrap();
+        git(root, &["add", "a.txt"]);
+        git(root, &["commit", "-m", "init"]);
+        let cli = CliWriteBackend::new();
+        fs::write(root.join("a.txt"), "one\nreviewed\n").unwrap();
+        let old = cli
+            .file_diff(root, "a.txt", DiffSide::Unstaged)
+            .await
+            .unwrap();
+        fs::write(root.join("a.txt"), "one\nexternal\n").unwrap();
+        let err = cli
+            .stage_hunk(root, &old, &old.hunks()[0])
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("Diff changed"));
+        assert!(cli
+            .file_diff(root, "a.txt", DiffSide::Staged)
+            .await
+            .unwrap()
+            .lines
+            .is_empty());
+        cli.stage_paths(root, &["a.txt"]).await.unwrap();
+        let old = cli
+            .file_diff(root, "a.txt", DiffSide::Staged)
+            .await
+            .unwrap();
+        fs::write(root.join("a.txt"), "one\nnew index\n").unwrap();
+        cli.stage_paths(root, &["a.txt"]).await.unwrap();
+        fs::write(root.join("a.txt"), "one\nunstaged edit\n").unwrap();
+        let err = cli
+            .unstage_hunk(root, &old, &old.hunks()[0])
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("Diff changed"));
+        let current = cli
+            .file_diff(root, "a.txt", DiffSide::Staged)
+            .await
+            .unwrap();
+        assert_eq!(current.full_new_lines.unwrap()[1], "new index");
+        assert_eq!(
+            fs::read_to_string(root.join("a.txt")).unwrap(),
+            "one\nunstaged edit\n"
+        );
     }
 
     #[tokio::test]
