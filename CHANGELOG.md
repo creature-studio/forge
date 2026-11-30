@@ -1,5 +1,24 @@
 # Changelog
 
+## [0.5.0] - 2026-11-29
+
+### Added
+- Restore each workspace's layout, expanded directories, selected file and terminal panel size and visibility across normal restarts.
+- Restore saved terminal tabs, recent searchable output and working directories, with configurable Auto, Ask and Manual modes and an option to disable retained history.
+- Navigate explicitly from Files to a terminal directory and from local terminal paths or verified Git diff lines to source files.
+- Search and copy retained terminal output, including after the shell exits.
+- Consolidate configuration, keyboard overrides, syntax definitions and workspace state in the user home directory under .forge, with one-time migration and an explicit FORGE_HOME override.
+
+### Fixed
+- Preserve unreadable or incompatible state files and protect workspace records against concurrent writers.
+- Validate reviewed Git hunks before staging or unstaging; preserve selection and preview context during external file updates.
+- Keep Settings keyboard and mouse navigation usable in short terminal windows.
+
+### Notes
+- Restored terminals start new shell processes; previous commands and running programs are not replayed.
+- Automatic working-directory detection is available on Linux/WSL; other platforms can use local OSC 7 reports.
+- State is saved at normal lifecycle boundaries, not by a background polling or checkpointing service.
+
 ## [0.4.2] - 2026-11-25
 
 ### Added
