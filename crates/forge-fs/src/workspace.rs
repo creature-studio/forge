@@ -899,16 +899,27 @@ mod paste_tests {
         fs::create_dir(&dest).unwrap();
         fs::write(&source, "new").unwrap();
         fs::write(dest.join("a.txt"), "old").unwrap();
-        assert!(paste_many(root, &[source.clone()], &dest, true, ConflictPolicy::Reject).is_err());
-        assert!(
-            paste_many(root, &[source.clone()], &dest, true, ConflictPolicy::Skip)
-                .unwrap()
-                .contains("1 skipped")
-        );
+        assert!(paste_many(
+            root,
+            std::slice::from_ref(&source),
+            &dest,
+            true,
+            ConflictPolicy::Reject
+        )
+        .is_err());
+        assert!(paste_many(
+            root,
+            std::slice::from_ref(&source),
+            &dest,
+            true,
+            ConflictPolicy::Skip
+        )
+        .unwrap()
+        .contains("1 skipped"));
         assert_eq!(fs::read_to_string(dest.join("a.txt")).unwrap(), "old");
         paste_many(
             root,
-            &[source.clone()],
+            std::slice::from_ref(&source),
             &dest,
             true,
             ConflictPolicy::KeepBoth,
@@ -917,7 +928,7 @@ mod paste_tests {
         assert_eq!(fs::read_to_string(dest.join("a (1).txt")).unwrap(), "new");
         paste_many(
             root,
-            &[source.clone()],
+            std::slice::from_ref(&source),
             &dest,
             false,
             ConflictPolicy::Replace,
@@ -938,11 +949,18 @@ mod paste_tests {
         let root = dir.path();
         let source = root.join("a.txt");
         fs::write(&source, "safe").unwrap();
-        assert!(paste_many(root, &[source.clone()], root, true, ConflictPolicy::Replace).is_err());
+        assert!(paste_many(
+            root,
+            std::slice::from_ref(&source),
+            root,
+            true,
+            ConflictPolicy::Replace
+        )
+        .is_err());
         assert_eq!(fs::read_to_string(&source).unwrap(), "safe");
         paste_many(
             root,
-            &[source.clone()],
+            std::slice::from_ref(&source),
             root,
             true,
             ConflictPolicy::KeepBoth,
@@ -955,7 +973,7 @@ mod paste_tests {
         fs::create_dir_all(dest.join("folder")).unwrap();
         assert!(paste_many(
             root,
-            &[folder.clone()],
+            std::slice::from_ref(&folder),
             &dest,
             true,
             ConflictPolicy::Replace
@@ -963,7 +981,7 @@ mod paste_tests {
         .is_err());
         assert!(paste_many(
             root,
-            &[folder.clone()],
+            std::slice::from_ref(&folder),
             &folder,
             true,
             ConflictPolicy::KeepBoth
