@@ -35,5 +35,23 @@
     "author": "Creature Studio",
     "seoTitle": "Bounded filesystem events in a Rust Git TUI | Forge TUI",
     "description": "A source-backed engineering note on keeping a Git TUI responsive with bounded watcher queues, overflow invalidation and linked worktree metadata."
+  },
+  {
+    "url": "/en/engineering/terminal-workspace-recovery/",
+    "lang": "en",
+    "title": "How Forge restores a terminal workspace without replaying commands",
+    "titleZh": "Forge 如何恢复终端工作空间，而不重放命令",
+    "summary": "A source-backed look at project-scoped snapshots, shell recovery policies, retained terminal output and bounded persistence in a Rust TUI.",
+    "summaryZh": "从实际源码出发，介绍 Forge 如何恢复项目布局、终端窗口与历史输出，同时避免重放命令，并控制持久化成本。",
+    "tags": [
+      "Rust",
+      "Terminal",
+      "Architecture"
+    ],
+    "slug": "terminal-workspace-recovery",
+    "published": "2026-11-29",
+    "author": "Creature Studio",
+    "seoTitle": "Terminal workspace recovery in Rust | Forge TUI",
+    "description": "How Forge restores terminal tabs, panel layout and bounded scrollback using project-scoped snapshots without replaying shell commands."
   }
 ]
