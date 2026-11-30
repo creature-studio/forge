@@ -29,7 +29,7 @@ with tempfile.TemporaryDirectory(prefix='forge-open-reveal-') as folder:
     target.write_text('after change\n')
     def tm(*args):
         result = sp.run(['tmux','-L',sock,*args],text=True,capture_output=True,
-             env={**os.environ,'XDG_CONFIG_HOME': str(cfg), 'FORGE_ICONS': 'builtin'})
+             env={**os.environ,"FORGE_HOME": (str(cfg) + "/forge"), 'FORGE_ICONS': 'builtin'})
         if result.returncode:
             raise AssertionError(f'tmux {args}: {result.stderr}')
         return result.stdout
@@ -66,6 +66,28 @@ with tempfile.TemporaryDirectory(prefix='forge-open-reveal-') as folder:
         assert 'z_source' in narrow and 'leaf' in narrow and ('deep' in narrow or '…' in narrow), narrow
         assert 'EXPLORER' in narrow, narrow
         print('PASS: narrow viewport retains Files tree focus and expanded ancestors')
+        tm('resize-window', '-t','ux','-x','116','-y','30')
+        time.sleep(.5)
+        target.write_text(''.join(f"source line {i}\n" for i in range(1,81)))
+        git('add', str(target.relative_to(root)))
+        git('commit', '-qm', 'long source')
+        target.write_text(''.join(("UNIQUE_REVIEW_TARGET_42\n" if i == 42 else f"source line {i}\n") for i in range(1,81)))
+        send('F2')
+        time.sleep(.7)
+        send('n')
+        time.sleep(.4)
+        diff = snapshot()
+        matches = [(y, line.index('UNIQUE_REVIEW_TARGET_42')) for y,line in enumerate(diff.splitlines())
+                   if 'UNIQUE_REVIEW_TARGET_42' in line]
+        assert matches, diff
+        y, x = matches[0]
+        for suffix in ("M","m"):
+            tm('send-keys','-t','ux','-l',f"\x1b[<18;{x+2};{y+1}{suffix}")
+            time.sleep(.15)
+        revealed = snapshot()
+        assert 'EXPLORER' in revealed and 'UNIQUE_REVIEW_TARGET_42' in revealed, revealed
+        assert git('diff','--cached') == ''
+        print('PASS: new-side Diff Ctrl+right-click reveals source line without Git writes')
         send('q')
     finally:
         sp.run(['tmux', '-L', sock, 'kill-server'],capture_output=True)

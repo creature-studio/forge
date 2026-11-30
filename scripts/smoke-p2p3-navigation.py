@@ -27,7 +27,7 @@ with tempfile.TemporaryDirectory(prefix="forge-p2p3-nav-") as d:
     def tm(*args):
         r=sp.run(["tmux","-u","-L",sock,*args],capture_output=True,text=True,
                  env={**os.environ,"LC_ALL":"C.UTF-8",
-                      "XDG_CONFIG_HOME":str(Path(d,"config"))})
+                      "FORGE_HOME":(str(Path(d,"config")) + "/forge")})
         if r.returncode:raise AssertionError(f"tmux {args}: {r.stderr}")
         return r.stdout
     def screen():return tm("capture-pane","-pt","ui")

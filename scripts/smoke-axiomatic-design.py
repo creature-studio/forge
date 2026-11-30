@@ -33,7 +33,7 @@ def smoke():
         git("add", "a.txt", "src")
         git("commit", "-qm", "baseline")
         socket = f"forge-ad-smoke-{os.getpid()}"
-        env = {**os.environ, "XDG_CONFIG_HOME": str(base / "cfg"),
+        env = {**os.environ, "FORGE_HOME": (str(base / "cfg") + "/forge"),
                "DISPLAY": "", "WAYLAND_DISPLAY": "", "FORGE_ICONS": "builtin"}
 
         def tm(*args, data=None):

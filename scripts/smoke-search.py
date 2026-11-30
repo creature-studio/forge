@@ -63,7 +63,7 @@ def smoke():
         if pid == 0:
             os.chdir(directory)
             os.execve(str(BINARY), [str(BINARY), "--force-ansi16"],
-                      {**os.environ, "TERM": "xterm-256color", "XDG_CONFIG_HOME": str(root / "config")})
+                      {**os.environ, "TERM": "xterm-256color", "FORGE_HOME": (str(root / "config") + "/forge")})
 
         transcript = bytearray()
 

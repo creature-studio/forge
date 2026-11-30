@@ -10,7 +10,7 @@ with tempfile.TemporaryDirectory(prefix="forge-audit-fifo-copy-") as d:
  sock=f"forge-fifo-audit-{os.getpid()}"
  def tm(*args,check=True):
   r=sp.run(["tmux","-u","-L",sock,*args],capture_output=True,text=True,
-   env={**os.environ,"LC_ALL":"C.UTF-8","XDG_CONFIG_HOME":d+"/cfg"})
+   env={**os.environ,"LC_ALL":"C.UTF-8","FORGE_HOME":(d+"/cfg" + "/forge")})
   if check and r.returncode:raise RuntimeError(f"tmux {args}: {r.stderr}")
   return r.stdout
  def send(*keys,delay=.1):tm("send-keys","-t","ui",*keys);time.sleep(delay)

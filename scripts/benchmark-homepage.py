@@ -24,7 +24,7 @@ def cmd(*args: str, cwd: Path | None = None, env: dict | None = None) -> str:
 
 def bench(root: Path, index: int) -> tuple[float, float]:
     socket = f'forge-home-benchmark-{os.getpid()}-{index}'
-    env = {**os.environ, 'XDG_CONFIG_HOME': str(root / 'configuration')}
+    env = {**os.environ, "FORGE_HOME": (str(root / 'configuration') + "/forge")}
     tmux = ('tmux', '-L', socket)
     start = time.perf_counter()
     cmd(*tmux, '-f', '/dev/null', 'new-session', '-d', '-s', 'app', '-x', '110', '-y', '32',

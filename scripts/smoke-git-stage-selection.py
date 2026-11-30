@@ -32,7 +32,7 @@ with tempfile.TemporaryDirectory(prefix="forge-stage-select-") as temp:
     def tm(*args):
         r = sp.run(["tmux", "-u", "-L", sock, *args], capture_output=True, text=True,
                    env={**os.environ, "LC_ALL": "C.UTF-8",
-                        "XDG_CONFIG_HOME": str(Path(temp, "cfg"))})
+                        "FORGE_HOME": (str(Path(temp, "cfg")) + "/forge")})
         if r.returncode:
             raise AssertionError(f"tmux {args}: {r.stderr}")
         return r.stdout

@@ -39,7 +39,7 @@ with tempfile.TemporaryDirectory(prefix="forge-script-highlight-") as d:
         "      scope: keyword.control.custom\n"
     )
     sock = f"forge-script-syntax-{os.getpid()}"
-    env = {**os.environ, "LC_ALL": "C.UTF-8", "XDG_CONFIG_HOME": str(Path(d, "config"))}
+    env = {**os.environ, "LC_ALL": "C.UTF-8", "FORGE_HOME": (str(Path(d, "config")) + "/forge")}
 
     def tm(*args):
         result = sp.run(["tmux", "-u", "-L", sock, *args],

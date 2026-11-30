@@ -34,7 +34,7 @@ with tempfile.TemporaryDirectory(prefix='forge-sticky-wheel-') as folder:
         (root / 'src' / 'nested' / f'file_{n:03d}.py').write_text(f'changed {n}\n')
     def tm(*args, check=True):
         result = sp.run(['tmux', '-L', sock, *args], text=True, capture_output=True,
-            env={**os.environ, 'XDG_CONFIG_HOME': str(cfg), 'FORGE_ICONS': 'builtin'})
+            env={**os.environ, "FORGE_HOME": (str(cfg) + "/forge"), 'FORGE_ICONS': 'builtin'})
         if check and result.returncode:
             raise AssertionError(f'tmux {args}: {result.stderr}')
         return result.stdout

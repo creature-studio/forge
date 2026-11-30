@@ -24,7 +24,7 @@ with tempfile.TemporaryDirectory(prefix="forge-stash-advanced-") as d:
     sock=f"forge-stash-advanced-{os.getpid()}"
     def tm(*args):
         p=sp.run(["tmux","-u","-L",sock,*args],capture_output=True,text=True,
-            env={**os.environ,"LC_ALL":"C.UTF-8","XDG_CONFIG_HOME":str(Path(d,"cfg"))})
+            env={**os.environ,"LC_ALL":"C.UTF-8","FORGE_HOME":(str(Path(d,"cfg")) + "/forge")})
         if p.returncode: raise AssertionError(f"tmux {args}: {p.stderr}")
         return p.stdout
     def send(*keys):

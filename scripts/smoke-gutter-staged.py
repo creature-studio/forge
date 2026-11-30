@@ -24,7 +24,7 @@ with tempfile.TemporaryDirectory(prefix="forge-staged-gutter-") as tmp:
     git("-c", "user.name=Forge", "-c", "user.email=forge@example.invalid", "commit", "-qm", "base")
     source.write_text("alpha\nSTAGED\ngamma\ndelta\n")
     git("add", "a.txt")
-    terminal = Terminal(root, {**os.environ, "XDG_CONFIG_HOME": str(Path(tmp, "cfg")),
+    terminal = Terminal(root, {**os.environ, "FORGE_HOME": (str(Path(tmp, "cfg")) + "/forge"),
                               "FORGE_ICONS": "builtin", "DISPLAY": "", "WAYLAND_DISPLAY": ""})
     def wait(text):
         stop = time.monotonic() + 9

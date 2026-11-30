@@ -36,7 +36,7 @@ with tempfile.TemporaryDirectory(prefix='forge-code-cjk-') as folder:
     def tm(*args):
         r = sp.run(['tmux', '-u', '-L', sock, *args], text=True, capture_output=True,
             env={**os.environ, 'LC_ALL': 'C.UTF-8', 'LANG': 'C.UTF-8',
-                 'XDG_CONFIG_HOME': str(Path(folder,'config'))})
+                 "FORGE_HOME": (str(Path(folder,'config')) + "/forge")})
         if r.returncode: raise AssertionError(f'{args}: {r.stderr}')
         return r.stdout
     def send(*keys):

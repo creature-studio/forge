@@ -15,7 +15,7 @@ with tempfile.TemporaryDirectory(prefix='forge-horizontal-') as tmp:
     (root/'alpha.rs').write_text('fn sample() { let value = "' + 'a'*90 + 'ENDMARKER' + '"; }\n')
     config=Path(tmp,'cfg'); settings=config/'forge'/'config.toml'; settings.parent.mkdir(parents=True)
     settings.write_text('wrap_code = false\n')
-    env={**os.environ,'XDG_CONFIG_HOME':str(config),'FORGE_ICONS':'builtin',
+    env={**os.environ,"FORGE_HOME":(str(config) + "/forge"),'FORGE_ICONS':'builtin',
          'DISPLAY':'','WAYLAND_DISPLAY':''}
     term=Terminal(root,env)
     def wait_for(needle, timeout=9):

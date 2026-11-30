@@ -27,7 +27,7 @@ with tempfile.TemporaryDirectory(prefix="forge-preview-selection-") as d:
     cfg = Path(d, "cfg")
     def tm(*args):
         result = sp.run(["tmux", "-L", sock, *args], text=True, capture_output=True,
-                        env={**os.environ, "XDG_CONFIG_HOME": str(cfg),
+                        env={**os.environ, "FORGE_HOME": (str(cfg) + "/forge"),
                              "DISPLAY": "", "WAYLAND_DISPLAY": "", "FORGE_ICONS": "builtin"})
         if result.returncode:
             raise AssertionError(f"tmux {' '.join(args)}: {result.stderr}")

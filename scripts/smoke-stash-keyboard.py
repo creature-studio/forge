@@ -31,7 +31,7 @@ with tempfile.TemporaryDirectory(prefix="forge-stash-keyboard-") as d:
     def tm(*args):
         r = sp.run(["tmux", "-u", "-L", sock, *args], capture_output=True, text=True,
                    env={**os.environ, "LC_ALL": "C.UTF-8",
-                        "XDG_CONFIG_HOME": str(Path(d, "cfg"))})
+                        "FORGE_HOME": (str(Path(d, "cfg")) + "/forge")})
         if r.returncode:
             raise AssertionError(f"tmux {args}: {r.stderr}")
         return r.stdout

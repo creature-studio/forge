@@ -22,7 +22,7 @@ def smoke():
             '[terminal.profiles.test]\ncommand = "/bin/sh"\nargs = ["-i"]\n'
         )
         socket = f"forge-terminal-smoke-{os.getpid()}"
-        env = {**os.environ, "XDG_CONFIG_HOME": str(cfg.parent), "SHELL": "/bin/sh",
+        env = {**os.environ, "FORGE_HOME": (str(cfg.parent) + "/forge"), "SHELL": "/bin/sh",
                "DISPLAY": "", "WAYLAND_DISPLAY": "", "FORGE_ICONS": "builtin"}
 
         def tm(*args):
@@ -102,6 +102,25 @@ def smoke():
             wait(lambda: "Find in file" not in screen(), "Find dismissed")
             click_text("FOCUS_PROMPT>", last=True)
             print("PASS: Find and PTY pointer focus handoff, isolated paste and keyboard ownership", flush=True)
+            shell("printf 'FORGE-HISTORY-%s\\n' needle needle")
+            wait(lambda: screen().count("FORGE-HISTORY-needle") >= 2, "history output")
+            rows = [(i, row.index(" / ")) for i, row in enumerate(screen().splitlines())
+                    if " / " in row and " ? " in row]
+            assert rows, screen()
+            y, x = rows[-1]
+            click(x + 1, y)
+            wait(lambda: "Find:" in screen(), "terminal search opened")
+            paste("FORGE-HISTORY-needle")
+            wait(lambda: "Find: FORGE-HISTORY-needle" in screen() and "2/2" in screen(),
+                 "terminal search matched two output lines")
+            key("Up")
+            wait(lambda: "1/2" in screen(), "previous terminal match")
+            key("Escape")
+            wait(lambda: "Find: FORGE-HISTORY-needle" not in screen(), "terminal search closed")
+            shell("printf search-ok > search.txt")
+            marker("search.txt", "search-ok")
+            print("PASS: terminal output search, previous hit, Escape and shell input isolation", flush=True)
+
             shell("SESSION=first; printf '%s' \"$SESSION\" > first.txt")
             marker("first.txt", "first")
             key("S-F8")
@@ -129,6 +148,23 @@ def smoke():
             assert not (root / "unexpected.txt").exists()
             assert (root / "a.txt").read_text() == "preview-marker\n"
             print("PASS: real PTY input, two tabs, retained shell state, maximize, hide/show, Ctrl+C")
+            (root / "jump.rs").write_text("".join(
+                f"// source line {i}\n" if i != 42 else "// UNIQUE_TARGET_LINE_42\n"
+                for i in range(1, 81)))
+            shell("printf '%s:%s:%s\\n' jump.rs 42 3")
+            wait(lambda: "jump.rs:42:3" in screen(), "terminal location output")
+            rows = [(i, row.index("jump.rs:42:3")) for i, row in enumerate(screen().splitlines())
+                    if "jump.rs:42:3" in row]
+            y, x = rows[-1]
+            # SGR mouse button 2 (right) + Ctrl modifier 16.
+            for suffix in ("M", "m"):
+                tm("send-keys", "-t", "ui", "-l", f"\x1b[<18;{x+2};{y+1}{suffix}")
+                time.sleep(.15)
+            wait(lambda: "Open from project root:" in screen(), "explicit source menu")
+            key("Enter")
+            wait(lambda: "UNIQUE_TARGET_LINE_42" in screen(), "source line reveal")
+            print("PASS: explicit terminal path click, confirmation and source-line reveal", flush=True)
+
         finally:
             subprocess.run(["tmux", "-L", socket, "kill-server"], env=env, capture_output=True)
 

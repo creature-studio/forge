@@ -10,7 +10,7 @@ with tempfile.TemporaryDirectory(prefix="forge-audit-partial-copy-") as d:
  sock=f"forge-copy-audit-{os.getpid()}"
  def tm(*args):
   r=sp.run(["tmux","-u","-L",sock,*args],capture_output=True,text=True,
-   env={**os.environ,"LC_ALL":"C.UTF-8","XDG_CONFIG_HOME":d+"/cfg"})
+   env={**os.environ,"LC_ALL":"C.UTF-8","FORGE_HOME":(d+"/cfg" + "/forge")})
   if r.returncode:raise RuntimeError(f"{args}: {r.stderr}")
   return r.stdout
  def send(*keys,sleep=.2):tm("send-keys","-t","ui",*keys);time.sleep(sleep)

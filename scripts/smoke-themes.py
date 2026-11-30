@@ -15,7 +15,7 @@ with tempfile.TemporaryDirectory(prefix='forge-theme-smoke-') as temp:
         config.mkdir(parents=True)
         (config / 'config.toml').write_text(f'theme = "{theme}"\n')
         socket = 'forge-theme-%s-%d' % (theme, os.getpid())
-        env = {**os.environ, 'XDG_CONFIG_HOME':str(config.parent),'TERM':'xterm-256color', 'COLORTERM':'truecolor', 'LC_ALL':'C.UTF-8'}
+        env = {**os.environ, "FORGE_HOME":(str(config.parent) + "/forge"),'TERM':'xterm-256color', 'COLORTERM':'truecolor', 'LC_ALL':'C.UTF-8'}
         try:
             sp.run(['tmux','-L',socket,'-f','/dev/null','new-session','-d','-x','118','-y','30','-c',str(root),str(binary)],check=True,capture_output=True,env=env)
             time.sleep(.7)

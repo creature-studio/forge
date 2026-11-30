@@ -25,7 +25,7 @@ with tempfile.TemporaryDirectory(prefix="forge-big-startup-") as temp:
     sock = f"forge-big-{os.getpid()}"
     def tm(*args):
         p = subprocess.run(["tmux", "-u", "-L", sock, *args], capture_output=True, text=True,
-            env={**os.environ, "LC_ALL": "C.UTF-8", "XDG_CONFIG_HOME": str(Path(temp, "cfg"))})
+            env={**os.environ, "LC_ALL": "C.UTF-8", "FORGE_HOME": (str(Path(temp, "cfg")) + "/forge")})
         if p.returncode:
             raise AssertionError(f"tmux {args}: {p.stderr}")
         return p.stdout

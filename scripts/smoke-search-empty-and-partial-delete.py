@@ -16,7 +16,7 @@ def scenario(kind):
   socket=f"forge-audit-{kind}-{os.getpid()}"
   def tm(*args):
    r=sp.run(["tmux","-u","-L",socket,*args],capture_output=True,text=True,
-    env={**os.environ,"LC_ALL":"C.UTF-8","XDG_CONFIG_HOME":temp+"/cfg"})
+    env={**os.environ,"LC_ALL":"C.UTF-8","FORGE_HOME":(temp+"/cfg" + "/forge")})
    if r.returncode:raise RuntimeError(f"tmux {args} -> {r.stderr}")
    return r.stdout
   def screen():return tm("capture-pane","-pt","ui")

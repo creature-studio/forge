@@ -34,7 +34,7 @@ with tempfile.TemporaryDirectory(prefix="forge-publish-branch-") as d:
     def tm(*args):
         r = sp.run(["tmux", "-u", "-L", sock, *args], capture_output=True, text=True,
             env={**os.environ, "LC_ALL":"C.UTF-8",
-                 "XDG_CONFIG_HOME":str(home / "config")})
+                 "FORGE_HOME":(str(home / "config") + "/forge")})
         if r.returncode:
             raise AssertionError(f"tmux {args}: {r.stderr}")
         return r.stdout
@@ -123,7 +123,7 @@ with tempfile.TemporaryDirectory(prefix="forge-publish-branch-") as d:
         r = sp.run(["tmux", "-u", "-L", sock2, *args],
             capture_output=True, text=True,
             env={**os.environ, "LC_ALL":"C.UTF-8",
-                 "XDG_CONFIG_HOME":str(home / "empty-config")})
+                 "FORGE_HOME":(str(home / "empty-config") + "/forge")})
         if r.returncode:
             raise AssertionError(f"tmux {args}: {r.stderr}")
         return r.stdout
@@ -175,7 +175,7 @@ with tempfile.TemporaryDirectory(prefix="forge-publish-branch-") as d:
         r=sp.run(["tmux","-u","-L",sock3,*args],
             capture_output=True, text=True,
             env={**os.environ,"LC_ALL":"C.UTF-8",
-                 "XDG_CONFIG_HOME":str(home/"unborn-config")})
+                 "FORGE_HOME":(str(home/"unborn-config") + "/forge")})
         if r.returncode:
             raise AssertionError(f"tmux {args}: {r.stderr}")
         return r.stdout

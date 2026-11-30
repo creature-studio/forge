@@ -115,7 +115,7 @@ with tempfile.TemporaryDirectory(prefix="forge-blame-") as temp:
     markdown = root / "m.md"
     markdown.write_text("# " + "中文内容" * 30 + "\nMarkdownSecond\n")
     config = Path(temp, "config")
-    env = {**os.environ, "XDG_CONFIG_HOME": str(config), "DISPLAY": "",
+    env = {**os.environ, "FORGE_HOME": (str(config) + "/forge"), "DISPLAY": "",
            "WAYLAND_DISPLAY": "", "FORGE_ICONS": "builtin"}
 
     def git(*args):

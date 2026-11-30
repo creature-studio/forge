@@ -35,7 +35,7 @@ with tempfile.TemporaryDirectory(prefix='forge-sticky-') as d:
     git('add', '.')
     def tm(*args, check=True):
         r = sp.run(['tmux', '-L', sock, *args], text=True, capture_output=True,
-                   env={**os.environ, 'XDG_CONFIG_HOME': str(config)})
+                   env={**os.environ, "FORGE_HOME": (str(config) + "/forge")})
         if check and r.returncode:
             raise AssertionError(f'tmux {args}: {r.stderr}')
         return r.stdout

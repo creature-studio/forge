@@ -33,7 +33,7 @@ with tempfile.TemporaryDirectory(prefix="forge-inline-peek-") as tmp:
         "commit", "-qm", "baseline")
     file.write_text("new source\nsecond source\nthird source\n")
     markdown.write_text("# AfterMarkdown\nsecond md\n")
-    terminal = Terminal(root, {**os.environ, "XDG_CONFIG_HOME": str(Path(tmp, "cfg")),
+    terminal = Terminal(root, {**os.environ, "FORGE_HOME": (str(Path(tmp, "cfg")) + "/forge"),
                               "FORGE_ICONS": "builtin", "DISPLAY": "", "WAYLAND_DISPLAY": ""})
 
     def wait(text):

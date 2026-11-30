@@ -8,14 +8,14 @@ command -v python3 >/dev/null
 command -v timeout >/dev/null
 scratch=$(mktemp -d "${TMPDIR:-/tmp}/forge-ad-check.XXXXXX")
 trap 'rm -rf -- "$scratch"' EXIT
-export XDG_CONFIG_HOME="$scratch/config" XDG_DATA_HOME="$scratch/data" XDG_STATE_HOME="$scratch/state" XDG_CACHE_HOME="$scratch/cache"
+export FORGE_HOME="$scratch/config/forge" XDG_CONFIG_HOME="$scratch/config" XDG_DATA_HOME="$scratch/data" XDG_STATE_HOME="$scratch/state" XDG_CACHE_HOME="$scratch/cache"
 export DISPLAY= WAYLAND_DISPLAY= FORGE_ICONS=builtin
 git diff --check
 cargo test --workspace --quiet >"$scratch/unit.log" 2>&1 || { cat "$scratch/unit.log"; exit 1; }
 awk '/^test result:/{passed+=$4; failed+=$6; ignored+=$8} END {printf "Unit: %d passed, %d failed, %d ignored\n",passed,failed,ignored}' "$scratch/unit.log"
 cargo build -p forge --quiet
 echo 'Build: PASS'
-for script in smoke-embedded-terminal smoke-axiomatic-design smoke-git-stage-selection smoke-open-file-reveal smoke-compact-folders smoke-preview-selection; do
+for script in smoke-embedded-terminal smoke-axiomatic-design smoke-git-stage-selection smoke-open-file-reveal smoke-compact-folders smoke-preview-selection smoke-workspace-restore smoke-user-directory smoke-terminal-panel-restore smoke-recovery-edges smoke-settings-panel smoke-keybindings; do
     echo "Running $script"
     if timeout 90s python3 "scripts/$script.py" >"$scratch/$script.log" 2>&1; then
         grep '^PASS' "$scratch/$script.log"

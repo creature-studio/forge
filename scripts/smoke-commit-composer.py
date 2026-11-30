@@ -23,7 +23,7 @@ with tempfile.TemporaryDirectory(prefix='forge-commit-composer-') as tmp:
     (root / 'alpha.rs').write_text('fn alpha() { println!("ok"); }\n')
     (root / 'beta.rs').write_text('fn beta() { println!("ok"); }\n')
     git('add', 'alpha.rs', 'beta.rs')
-    env = {**os.environ, 'XDG_CONFIG_HOME': str(Path(tmp, 'config')),
+    env = {**os.environ, "FORGE_HOME": (str(Path(tmp, 'config')) + "/forge"),
            'FORGE_ICONS': 'builtin', 'DISPLAY':'', 'WAYLAND_DISPLAY':'',
            'GIT_AUTHOR_NAME':'Test', 'GIT_AUTHOR_EMAIL':'forge@example.invalid',
            'GIT_COMMITTER_NAME':'Test', 'GIT_COMMITTER_EMAIL':'forge@example.invalid'}

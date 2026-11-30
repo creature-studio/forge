@@ -39,7 +39,7 @@ with tempfile.TemporaryDirectory(prefix="forge-compact-ui-") as d:
 
     def tm(*args):
         out = sp.run(["tmux", "-L", sock, *args], text=True, capture_output=True,
-            env={**os.environ, "XDG_CONFIG_HOME": str(config), "FORGE_ICONS": "builtin"})
+            env={**os.environ, "FORGE_HOME": (str(config) + "/forge"), "FORGE_ICONS": "builtin"})
         if out.returncode:
             raise AssertionError(f"tmux {args}: {out.stderr}")
         return out.stdout

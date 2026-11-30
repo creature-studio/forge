@@ -35,7 +35,7 @@ with tempfile.TemporaryDirectory(prefix="forge-git-status-") as temp:
     def tm(*args):
         result = sp.run(["tmux", "-u", "-L", sock, *args], capture_output=True, text=True,
                         env={**os.environ,
-                             "XDG_CONFIG_HOME": str(Path(temp, "cfg"))})
+                             "FORGE_HOME": (str(Path(temp, "cfg")) + "/forge")})
         if result.returncode:
             raise AssertionError(f"tmux {args}: {result.stderr}")
         return result.stdout

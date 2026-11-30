@@ -26,7 +26,7 @@ with tempfile.TemporaryDirectory(prefix='forge-shortcuts-ux-') as folder:
     sock = f'forge-keyux-{os.getpid()}'
     def tm(*args):
         r = subprocess.run(['tmux', '-L', sock, *args], text=True, capture_output=True,
-                           env={**os.environ, 'XDG_CONFIG_HOME': str(config)})
+                           env={**os.environ, "FORGE_HOME": (str(config) + "/forge")})
         if r.returncode:
             raise RuntimeError(f'tmux {args}: {r.stderr}')
         return r.stdout

@@ -18,7 +18,7 @@ with tempfile.TemporaryDirectory(prefix='forge-settings-') as folder:
     sock=f'forge-settings-{os.getpid()}'
     def tm(*args,check=True):
         r=sp.run(['tmux','-L',sock,*args],capture_output=True,text=True,
-            env={**os.environ,'XDG_CONFIG_HOME':str(cfg),'FORGE_ICONS':'builtin'})
+            env={**os.environ,"FORGE_HOME":(str(cfg) + "/forge"),'FORGE_ICONS':'builtin'})
         if check and r.returncode:raise AssertionError(f'tmux {args}: {r.stderr}')
         return r.stdout
     def send(*keys):
@@ -31,7 +31,7 @@ with tempfile.TemporaryDirectory(prefix='forge-settings-') as folder:
            '-c',str(root),str(BINARY))
         time.sleep(1.2)
         assert '.secret.txt' not in screen()
-        assert 'F9 Settings' in screen(), 'Settings entry is not visible in workspace footer'
+        assert '⚙' in screen(), 'Settings activity icon missing'
         send('F9')
         s=screen()
         print('SETTINGS SCREEN:\n'+'\n'.join(s.splitlines()[7:24]))
@@ -48,14 +48,14 @@ with tempfile.TemporaryDirectory(prefix='forge-settings-') as folder:
         time.sleep(.5)
         assert '.secret.txt' in screen(), 'hidden file did not appear after settings toggle'
 
-        send('M-,')  # Alt+comma alternative Settings shortcut
+        send('F9')  # Settings shortcut
         assert 'Code auto wrap' in screen()
         for _ in range(4): send('Down')
         send('Enter')  # auto wrap Off
         assert 'wrap_code = false' in path.read_text()
         send('Enter')  # auto wrap On
         assert 'wrap_code = true' in path.read_text()
-        send('Down')
+        send('Down');send('Down')
         send('Enter')  # staged gutter Off
         assert 'show_staged_gutter = false' in path.read_text()
         send('Down');send('Enter')  # unstaged gutter Off
@@ -64,15 +64,33 @@ with tempfile.TemporaryDirectory(prefix='forge-settings-') as folder:
         send('Up');send('Enter')  # staged gutter On
         assert 'show_staged_gutter = true' in path.read_text()
         assert 'show_unstaged_gutter = true' in path.read_text()
-        for _ in range(5): send('Up')
+        for _ in range(6): send('Up')
         send('Enter') # sticky toggle
         assert 'Tree Sticky Scroll' in screen()
         assert 'tree_sticky_scroll = false' in path.read_text()
-        send('Down');send('Down');send('Down');send('Down');send('Down');send('Down');send('Down');send('Enter')
+        for _ in range(10): send('Down')
+        send('Enter')
         assert 'Keyboard shortcuts' in screen() and 'CONTEXT' in screen()
+        send('Escape')
+        # Real narrow-height viewport must follow keyboard selection and
+        # preserve it across a toggle, without breaking mouse row offsets.
+        tm('resize-window','-t','ux','-x','100','-y','16')
+        send('F9')
+        assert 'Terminal history' not in screen(), screen()
+        for _ in range(9): send('Down')
+        assert '› Terminal history' in screen(), screen()
+        send('Enter')
+        assert 'terminal_history = false' in path.read_text()
+        assert '› Terminal history' in screen(), screen()
+        send('Enter')
+        assert 'terminal_history = true' in path.read_text()
+        send('Down')
+        assert '› Keyboard shortcuts' in screen(), screen()
+        send('Up')
+        assert '› Terminal history' in screen(), screen()
         send('Escape')
         send('q')
         assert sp.run(['tmux','-L',sock,'has-session','-t','ux'],capture_output=True).returncode != 0
-        print('PASS: separate Settings UI, hidden-files toggle, sticky-scroll toggle, F4 navigation, unknown TOML preserved')
+        print('PASS: separate Settings UI, hidden-files toggle, sticky-scroll toggle, F4 navigation, unknown TOML preserved, narrow Settings scrolling and toggles')
     finally:
         sp.run(['tmux','-L',sock,'kill-server'],capture_output=True)

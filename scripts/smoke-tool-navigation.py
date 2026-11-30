@@ -20,7 +20,7 @@ with tempfile.TemporaryDirectory(prefix="forge-tools-nav-") as d:
     sock=f"forge-tool-nav-{os.getpid()}"
     def tm(*args):
         r=sp.run(["tmux","-u","-L",sock,*args],capture_output=True,text=True,
-            env={**os.environ,"LC_ALL":"C.UTF-8","XDG_CONFIG_HOME":d+"/cfg"})
+            env={**os.environ,"LC_ALL":"C.UTF-8","FORGE_HOME":(d+"/cfg" + "/forge")})
         if r.returncode:raise AssertionError(f"tmux {args}: {r.stderr}")
         return r.stdout
     def send(*keys,delay=.20):
@@ -120,7 +120,7 @@ with tempfile.TemporaryDirectory(prefix="forge-no-git-commands-") as d:
     sock=f"forge-tool-plain-{os.getpid()}"
     def tm2(*args):
         r=sp.run(["tmux","-u","-L",sock,*args],capture_output=True,text=True,
-            env={**os.environ,"LC_ALL":"C.UTF-8","XDG_CONFIG_HOME":d+"/cfg"})
+            env={**os.environ,"LC_ALL":"C.UTF-8","FORGE_HOME":(d+"/cfg" + "/forge")})
         if r.returncode:raise AssertionError(r.stderr)
         return r.stdout
     try:
