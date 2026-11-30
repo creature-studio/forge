@@ -164,7 +164,7 @@ Stash 删除是永久丢弃备份记录，不会删除已经应用到工作区�
 Code Preview 按扩展名支持 Python、Shell、JavaScript、TypeScript、JSON、YAML、SQL，
 保留原有 Rust/Markdown 高亮和行号复制。Syntect 只启用必要的纯 Rust 解析
 功能，不加载整套默认语法或主题。将 Sublime 的 .sublime-syntax 文件放入
-~/.config/forge/syntaxes/（支持 XDG_CONFIG_HOME）即可扩展或覆盖语法，
+~/.forge/syntaxes/（支持 FORGE_HOME）即可扩展或覆盖语法，
 重启 Forge 生效。遵守现有 64 KiB / 400 行的预览上限。详细说明参见
 docs/syntax-highlighting.md。
 
@@ -190,7 +190,7 @@ Worktrees 切换回来时恢复该工作区的展开目录、选中文件、滚�
 
 ## Settings
 
-主界面 `F9` 或命令面板输入 `Settings` 打开独立设置界面。上下键选择、Enter/Space 切换、Esc 退出；包含 Tree Sticky Scroll、Compact Folders、Show hidden files 和进入 F4 快捷键管理。设置写入 `~/.config/forge/config.toml`（如有 XDG_CONFIG_HOME 则使用它），修改时保留其他 TOML 字段。F4 仍单独用于键位绑定。
+主界面 `F9` 或命令面板输入 `Settings` 打开独立设置界面。上下键选择、Enter/Space 切换、Esc 退出；包含 Tree Sticky Scroll、Compact Folders、Show hidden files 和进入 F4 快捷键管理。设置写入 `~/.forge/config.toml`（如有 FORGE_HOME 则使用其下的 config.toml），修改时保留其他 TOML 字段。F4 仍单独用于键位绑定。
 
 ## 大型工作区加载
 
@@ -202,7 +202,7 @@ Files 首次只读取工作区根目录，目录展开时才异步加载子目�
 
 Files、Git CHANGES / STAGED 和 HISTORY 默认开启 Compact Folders，连续只有一个子目录的已展开层级压缩为同一行，例如 `frontend / src / views`。遇到分叉、同级文件或尚未展开/加载的目录即停止合并；点击或 Enter 仍操作真实的最深目录，保留完整路径、Git 改动范围与 Diff。窄侧栏会优先保留首尾目录（例如 `zenk-admin / … / system`），不挤掉文件数和状态。
 
-通过 `F9` → Compact Folders 或命令面板搜索 `Compact Folders` 切换。设置保存到 `~/.config/forge/config.toml`（优先 XDG_CONFIG_HOME）：
+通过 `F9` → Compact Folders 或命令面板搜索 `Compact Folders` 切换。设置保存到 `~/.forge/config.toml`（优先 FORGE_HOME）：
 
     compact_folders = true
 
@@ -212,7 +212,7 @@ Files、Git CHANGES / STAGED 和 HISTORY 默认开启 Compact Folders，连续�
 
 Files、Git Changes / Staged 以及 History 的树形列表默认启用 **Tree Sticky Scroll**。向下滚动时，滑出顶部的父目录会临时固定在侧栏顶部；吸顶标题使用贯穿侧栏整行的独立主题背景和左侧细色条，区别于普通目录或选中项；最多保留 7 行、且不超过侧栏高度的 40%。点击吸附标题会跳回对应目录，不会展开/收起树或替换右侧预览。
 
-使用 `Ctrl+K` 打开命令面板，搜索 `sticky`，执行 **View: Tree Sticky Scroll [On/Off] · toggle**。设置立即生效并写入 `~/.config/forge/config.toml`（设置 XDG_CONFIG_HOME 时遵循该位置）：
+使用 `Ctrl+K` 打开命令面板，搜索 `sticky`，执行 **View: Tree Sticky Scroll [On/Off] · toggle**。设置立即生效并写入 `~/.forge/config.toml`（设置 FORGE_HOME 时遵循该位置）：
 
     tree_sticky_scroll = true
 

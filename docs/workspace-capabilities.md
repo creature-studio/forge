@@ -2,7 +2,7 @@
 
 这 17 项能力已接入 TUI。启动 `target/debug/forge`，按 `Ctrl+K` 打开可搜索的命令面板；输入名称后按 Enter 执行。`F5` 帮助中也包含各项操作，`F4` 可查看当前有效键位。本文列出默认键位，用户重绑后以 `F4` 为准。界面沿用英文标签。
 
-主界面 `F9` 或命令面板 `Settings` 可打开独立的设置界面，保存 Tree Sticky Scroll / Compact Folders / Show hidden files 配置并打开 F4 键位管理；用户配置写入 `forge/config.toml`（XDG_CONFIG_HOME 或 ~/.config）。
+主界面 `F9` 或命令面板 `Settings` 可打开独立的设置界面，保存 Tree Sticky Scroll / Compact Folders / Show hidden files 配置并打开 F4 键位管理；用户配置写入 `config.toml`（FORGE_HOME 或 ~/.forge）。
 
 Git 变更文件可以按 `o`、双击，或在 Git/Diff 右键菜单选择 **Open file in Files**，跳转到 Files 文件树并加载工作区版本；单击仍显示 Diff，缺失文件不会创建。Git CHANGES 目录或 Files 目录的 **Discard changes…** 只覆盖范围内的已跟踪未暂存改动，并列出文件等待确认；未跟踪、冲突以及已暂存内容保留。
 
@@ -10,7 +10,7 @@ Git 变更文件可以按 `o`、双击，或在 Git/Diff 右键菜单选择 **Op
 
 Compact Folders 默认开启，Files、Git CHANGES / STAGED 和 HISTORY 将已展开、只有一个子目录的连续目录链压缩为一行（遇到分叉或直接文件即停止）；真实目录及 Git 操作范围不改变。Settings / 命令面板可独立开关，保存为 `compact_folders = true`；窄侧栏保留路径首尾组件。
 
-树形导航默认启用 Tree Sticky Scroll：Files、CHANGES/STAGED 和 HISTORY 在滚动时临时吸附上级目录。按 `Ctrl+K` 搜索 `sticky` 切换 On/Off；设置保存在 `forge/config.toml`（位于 XDG_CONFIG_HOME 或 ~/.config 下）的 `tree_sticky_scroll` 字段。吸附仅影响显示和命中区域，不修改目录展开、Git 操作或右侧预览。
+树形导航默认启用 Tree Sticky Scroll：Files、CHANGES/STAGED 和 HISTORY 在滚动时临时吸附上级目录。按 `Ctrl+K` 搜索 `sticky` 切换 On/Off；设置保存在 `config.toml`（位于 FORGE_HOME 或 ~/.forge 下）的 `tree_sticky_scroll` 字段。吸附仅影响显示和命中区域，不修改目录展开、Git 操作或右侧预览。
 
 Files 右键文件或文件夹提供 New file / New folder / Rename / Copy / Move / Delete；文件夹内新建子项、文件同级新建、空白区域在工作区根目录新建。删除先确认，目录删除包含所有子项。右键操作使用点击项，批量操作使用命令面板。
 

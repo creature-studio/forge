@@ -28,8 +28,8 @@ assignments to F6 take priority over the new default.
 
 ## Preferences
 
-Use the existing `$XDG_CONFIG_HOME/forge/config.toml`, or
-`~/.config/forge/config.toml`. Missing values default to `true`:
+Use the existing `$FORGE_HOME/config.toml`, or
+`~/.forge/config.toml`. Missing values default to `true`:
 
 ```toml
 [git.blame]

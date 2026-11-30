@@ -24,7 +24,7 @@ community-maintained Sublime syntax definitions where required.
 
 ## Add a syntax plugin
 
-Create ~/.config/forge/syntaxes/ (or $XDG_CONFIG_HOME/forge/syntaxes/ if set),
+Create ~/.forge/syntaxes/ (or $FORGE_HOME/syntaxes/ if set),
 then save a Sublime Text .sublime-syntax YAML file:
 
 ~~~yaml

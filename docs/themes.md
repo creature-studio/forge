@@ -2,8 +2,8 @@
 
 Open **Settings** from the command palette. Select **Color theme** and press
 Enter or Space to cycle through the presets. The selection is immediately
-applied and saved in `~/.config/forge/config.toml` (or under
-`$XDG_CONFIG_HOME/forge/config.toml`).
+applied and saved in `~/.forge/config.toml` (or under
+`$FORGE_HOME/config.toml`).
 
 | `theme` | Appearance |
 |---|---|
