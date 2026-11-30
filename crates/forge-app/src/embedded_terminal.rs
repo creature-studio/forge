@@ -10,7 +10,7 @@ use ratatui::{
 use std::{
     io::Read,
     num::NonZeroU16,
-    path::Path,
+    path::{Path, PathBuf},
     sync::{
         atomic::{AtomicBool, AtomicU64, Ordering},
         Arc, Condvar, Mutex,
@@ -19,8 +19,15 @@ use std::{
 };
 use vt100::{MouseProtocolEncoding, MouseProtocolMode};
 
+mod cwd;
 mod input;
+mod location;
+mod recovery;
+mod retained_history;
+pub(super) use recovery::RestorableTab;
+pub(super) use retained_history::HistorySnapshot;
 mod protocol;
+mod search;
 pub(crate) mod shell;
 use input::InputWriter;
 use protocol::InputProtocol;
@@ -62,9 +69,21 @@ struct TerminalCallbacks {
     pending: Arc<Mutex<Option<Vec<u8>>>>,
     title: Arc<Mutex<TabTitle>>,
     discarded_rows: i64,
+    reported_cwd: Option<PathBuf>,
 }
 
 impl vt100::Callbacks for TerminalCallbacks {
+    fn unhandled_osc(&mut self, _: &mut vt100::Screen, params: &[&[u8]]) {
+        if params.first() == Some(&&b"7"[..]) {
+            // A report is a passive fact, not a request to navigate.
+            self.reported_cwd = if params.len() == 2 {
+                cwd::parse_local_report(params[1])
+            } else {
+                None
+            };
+        }
+    }
+
     fn on_scroll(&mut self, _: vt100::capture::RowContents<'_>, alternate_screen: bool) {
         if !alternate_screen {
             self.discarded_rows += 1;
@@ -324,6 +343,10 @@ pub struct EmbeddedTerminal {
     /// Fallback tab title (initial working directory).
     pub name: String,
     tab_title: Arc<Mutex<TabTitle>>,
+    search: search::Search,
+    workspace_origin: Option<PathBuf>,
+    launch_directory: PathBuf,
+    launch_profile: Option<String>,
 }
 
 impl EmbeddedTerminal {
@@ -334,11 +357,16 @@ impl EmbeddedTerminal {
     }
 
     pub(super) fn is_focused(&self) -> bool {
-        self.focused
+        self.focused && (!self.ended.load(Ordering::Acquire) || self.search.open)
     }
 
     pub(super) fn set_focused(&mut self, focused: bool) {
-        self.focused = focused && self.visible && !self.ended.load(Ordering::Acquire);
+        self.focused =
+            focused && self.visible && (!self.ended.load(Ordering::Acquire) || self.search.open);
+        if !self.focused && self.search.open {
+            self.search.open = false;
+            self.revision.fetch_add(1, Ordering::Release);
+        }
     }
 
     pub(super) fn set_visible(&mut self, visible: bool) {
@@ -370,7 +398,19 @@ impl EmbeddedTerminal {
         notify: Arc<tokio::sync::Notify>,
         profile: Option<&shell::ShellProfile>,
     ) -> anyhow::Result<Self> {
-        let cols = width.max(1);
+        Self::start_with_history(cwd, width, height, notify, profile, None)
+    }
+
+    pub(super) fn start_with_history(
+        cwd: &Path,
+        width: u16,
+        height: u16,
+        notify: Arc<tokio::sync::Notify>,
+        profile: Option<&shell::ShellProfile>,
+        history: Option<&HistorySnapshot>,
+    ) -> anyhow::Result<Self> {
+        let imported = history.and_then(|h| h.import_text().map(|text| (h.width(), text)));
+        let cols = imported.as_ref().map_or(width.max(1), |(width, _)| *width);
         let rows = height.max(1);
         let pty = native_pty_system().openpty(PtySize {
             rows,
@@ -401,8 +441,15 @@ impl EmbeddedTerminal {
                 pending: pending_clipboard.clone(),
                 title: tab_title.clone(),
                 discarded_rows: 0,
+                reported_cwd: None,
             },
         )));
+        // Seed only the local display parser before the PTY reader starts.
+        if let Some((_, text)) = imported {
+            if let Ok(mut parser) = parser.lock() {
+                parser.process(text.as_bytes());
+            }
+        }
         let revision = Arc::new(AtomicU64::new(0));
         let parser_revision = Arc::new(AtomicU64::new(0));
         let read_parser_revision = parser_revision.clone();
@@ -527,7 +574,64 @@ impl EmbeddedTerminal {
                     .unwrap_or_else(|| "Shell".into())
             }),
             tab_title,
+            search: search::Search::default(),
+            workspace_origin: None,
+            launch_directory: profile
+                .and_then(|p| p.cwd.clone())
+                .unwrap_or_else(|| cwd.to_path_buf()),
+            launch_profile: profile.map(|p| p.id.clone()),
         })
+    }
+
+    pub(super) fn assign_workspace(&mut self, root: PathBuf) {
+        self.workspace_origin = Some(root);
+    }
+
+    pub(super) fn workspace_origin(&self) -> Option<&Path> {
+        self.workspace_origin.as_deref()
+    }
+
+    pub(super) fn recovery_descriptor(&self, save_history: bool) -> RestorableTab {
+        // One coherent parser snapshot; do not lose a valid OSC report simply
+        // because the PTY reader happened to own the mutex at save time.
+        let (reported_cwd, screen) = self
+            .parser
+            .lock()
+            .ok()
+            .map(|parser| {
+                (
+                    parser.callbacks().reported_cwd.clone(),
+                    save_history.then(|| parser.screen().clone()),
+                )
+            })
+            .unwrap_or_default();
+        RestorableTab {
+            profile_id: self.launch_profile.clone(),
+            label: self
+                .draw_tab_title()
+                .chars()
+                .filter(|c| !c.is_control())
+                .take(128)
+                .collect(),
+            initial_cwd: self.launch_directory.clone(),
+            reported_cwd,
+            process_cwd: if !self.ended.load(Ordering::Acquire) {
+                cwd::process_directory(self.child.process_id())
+            } else {
+                None
+            },
+            history: screen.and_then(HistorySnapshot::capture),
+        }
+    }
+
+    /// The last accepted local OSC 7 report, not a verified live process cwd.
+    pub(super) fn reported_cwd(&self) -> Option<PathBuf> {
+        self.parser
+            .try_lock()
+            .ok()?
+            .callbacks()
+            .reported_cwd
+            .clone()
     }
 
     pub fn display_title(&self) -> String {
@@ -603,7 +707,131 @@ impl EmbeddedTerminal {
         self.writer.send(bytes)
     }
 
+    /// Read only the exact committed frame the user clicked. Stale frames
+    /// and alternate screens cannot be treated as source locations.
+    pub(super) fn location_at(&self, x: u16, y: u16) -> Option<(PathBuf, usize, Option<usize>)> {
+        if self.search.open || !self.area.contains((x, y).into()) {
+            return None;
+        }
+        let frame = self.last_complete_frame.as_ref()?;
+        if frame.parser_revision != self.parser_revision.load(Ordering::Acquire)
+            || self.on_alternate_screen()
+            || frame.size != (self.area.width, self.area.height)
+        {
+            return None;
+        }
+        let width = usize::from(frame.size.0);
+        let row = usize::from(y - self.area.y);
+        let column = usize::from(x - self.area.x);
+        let (text, byte) =
+            location::row_offset(frame.cells.get(row * width..(row + 1) * width)?, column);
+        let loc = location::at(&text, byte?)?;
+        Some((loc.path, loc.line, loc.column))
+    }
+
+    pub(super) fn search_open(&self) -> bool {
+        self.search.open
+    }
+
+    pub(super) fn open_search(&mut self) {
+        self.cancel_pointer_capture();
+        self.search.open = true;
+        self.refresh_search(None);
+    }
+
+    fn refresh_search(&mut self, step: Option<bool>) {
+        // Clone the bounded VT snapshot under the reader lock, then release
+        // it before text scanning. Never apply a result to a changed screen.
+        let snapshot = {
+            let Ok(parser) = self.parser.lock() else {
+                return;
+            };
+            let revision = self.parser_revision.load(Ordering::Acquire);
+            (self.search.revision != Some(revision)).then(|| {
+                let base = if parser.screen().alternate_screen() {
+                    0
+                } else {
+                    parser.callbacks().discarded_rows
+                };
+                (parser.screen().clone(), base, revision)
+            })
+        };
+        if let Some((screen, base, revision)) = snapshot {
+            self.search.scan(screen, base);
+            self.search.revision = Some(revision);
+        }
+        let Ok(mut parser) = self.parser.lock() else {
+            return;
+        };
+        if self.search.revision != Some(self.parser_revision.load(Ordering::Acquire)) {
+            self.revision.fetch_add(1, Ordering::Release);
+            return;
+        }
+        if let Some(backwards) = step {
+            self.search.step(backwards);
+        }
+        if let Some(hit) = self.search.selected_hit() {
+            let base = if parser.screen().alternate_screen() {
+                0
+            } else {
+                parser.callbacks().discarded_rows
+            };
+            let screen = parser.screen_mut();
+            let live = base + screen.scrollback_len() as i64;
+            let height = i64::from(screen.size().0.get());
+            let desired = hit.start.0.saturating_sub(height / 2);
+            screen.set_scrollback(live.saturating_sub(desired).max(0) as usize);
+        }
+        self.parser_revision.fetch_add(1, Ordering::Release);
+        self.search.revision = Some(self.parser_revision.load(Ordering::Acquire));
+        self.revision.fetch_add(1, Ordering::Release);
+    }
+
+    pub(super) fn search_key(&mut self, key: KeyEvent) {
+        match key.code {
+            KeyCode::Esc => {
+                self.search.open = false;
+                if self.ended.load(Ordering::Acquire) {
+                    self.set_focused(false);
+                }
+                self.revision.fetch_add(1, Ordering::Release);
+                return;
+            }
+            KeyCode::Enter | KeyCode::Down => {
+                self.refresh_search(Some(key.modifiers.contains(KeyModifiers::SHIFT)));
+                return;
+            }
+            KeyCode::Up => {
+                self.refresh_search(Some(true));
+                return;
+            }
+            KeyCode::Backspace => {
+                self.search.query.pop();
+            }
+            KeyCode::Char('u') if key.modifiers == KeyModifiers::CONTROL => {
+                self.search.query.clear()
+            }
+            KeyCode::Char(ch)
+                if !key
+                    .modifiers
+                    .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) =>
+            {
+                let mut buf = [0; 4];
+                self.search.append(ch.encode_utf8(&mut buf));
+            }
+            _ => return,
+        }
+        self.search.revision = None;
+        self.refresh_search(None);
+    }
+
     pub fn paste(&mut self, text: &str) -> std::io::Result<()> {
+        if self.search.open && self.focused {
+            self.search.append(text);
+            self.search.revision = None;
+            self.refresh_search(None);
+            return Ok(());
+        }
         // Respect mode negotiated by the foreground program. In bracketed
         // paste, lines are delivered for editing rather than as Enter keys.
         let bracketed = self.input_screen(|screen| screen.bracketed_paste())?;
@@ -816,6 +1044,16 @@ impl EmbeddedTerminal {
         }
         let inside = self.area.contains((event.column, event.row).into());
         if !inside && !self.captures_left_drag() {
+            return Ok(None);
+        }
+        // The search overlay owns terminal mouse events, not the child TUI.
+        if self.search.open {
+            if matches!(
+                event.kind,
+                MouseEventKind::ScrollUp | MouseEventKind::ScrollDown
+            ) {
+                self.refresh_search(Some(event.kind == MouseEventKind::ScrollUp));
+            }
             return Ok(None);
         }
         // Keep a captured drag alive when it crosses the terminal border.
@@ -1162,6 +1400,7 @@ impl EmbeddedTerminal {
             && self.visible
             && self.focused
             && !self.ended.load(Ordering::Acquire)
+            && !self.search.open
             && !snapshot.hide_cursor
             && !snapshot.scrolled_back
             && cursor.0 < area.height
@@ -1222,6 +1461,21 @@ impl EmbeddedTerminal {
                 }) {
                     style = style.add_modifier(Modifier::REVERSED);
                 }
+                if self.search.open && self.search.revision == Some(snapshot.parser_revision) {
+                    let point = (snapshot.first_row + i64::from(y), x);
+                    // Sorted hit ranges: binary lookup, no per-cell linear scan.
+                    let i = self.search.hits.partition_point(|hit| hit.end < point);
+                    if let Some(hit) = self.search.hits.get(i).filter(|hit| hit.start <= point) {
+                        style = style
+                            .fg(Color::Black)
+                            .bg(if self.search.selected_hit() == Some(*hit) {
+                                Color::LightYellow
+                            } else {
+                                Color::Yellow
+                            })
+                            .remove_modifier(Modifier::REVERSED);
+                    }
+                }
                 let symbol = cell.contents();
                 let symbol = if symbol.is_empty() { " " } else { symbol };
                 // Ratatui's set_style merges modifiers; reset the cell first
@@ -1230,6 +1484,36 @@ impl EmbeddedTerminal {
                 cell_out.reset();
                 cell_out.set_symbol(symbol).set_style(style);
             }
+        }
+        if self.search.open {
+            let stale = self.search.revision != Some(snapshot.parser_revision);
+            let count = if stale {
+                "output changed · Enter refresh".to_owned()
+            } else {
+                format!(
+                    "{}/{}{} · Enter/↑↓ · Esc",
+                    self.search.selected.map_or(0, |i| i + 1),
+                    self.search.hits.len(),
+                    if self.search.limited { "+" } else { "" }
+                )
+            };
+            let text = format!(" Find: {}  |  {}", self.search.query, count);
+            // Do not cover the active hit when it occupies the first row.
+            let row =
+                if self.search.selected_hit().is_some_and(|h| {
+                    h.start.0 <= snapshot.first_row && h.end.0 >= snapshot.first_row
+                }) {
+                    area.bottom().saturating_sub(1)
+                } else {
+                    area.y
+                };
+            let bar = Rect::new(area.x, row, area.width, 1);
+            frame.render_widget(ratatui::widgets::Clear, bar);
+            frame.render_widget(
+                ratatui::widgets::Paragraph::new(text)
+                    .style(Style::default().fg(Color::Black).bg(Color::LightCyan)),
+                bar,
+            );
         }
         self.drawn_revision = snapshot.revision;
     }
@@ -1449,12 +1733,26 @@ mod native_pty_tests {
                     pending: Arc::new(Mutex::new(None)),
                     title: title.clone(),
                     discarded_rows: 0,
+                    reported_cwd: None,
                 },
             );
             (parser, title)
         };
         let (mut first, first_title) = make_parser();
         let (mut second, second_title) = make_parser();
+        #[cfg(unix)]
+        {
+            first.process(b"\x1b]7;file:///tmp/a%20");
+            assert!(first.callbacks().reported_cwd.is_none());
+            first.process(b"b\x1b\\");
+            assert_eq!(
+                first.callbacks().reported_cwd.as_deref(),
+                Some(Path::new("/tmp/a b"))
+            );
+            assert!(second.callbacks().reported_cwd.is_none());
+            first.process(b"\x1b]7;file://remote.invalid/tmp\x07");
+            assert!(first.callbacks().reported_cwd.is_none());
+        }
         first.process(b"\x1b]0;Antigravity");
         assert!(first_title.lock().unwrap().value.is_none());
         first.process(b"\x07");
@@ -1538,6 +1836,7 @@ mod native_pty_tests {
                 pending: Arc::new(Mutex::new(None)),
                 title: Arc::new(Mutex::new(TabTitle::default())),
                 discarded_rows: 0,
+                reported_cwd: None,
             },
         );
         parser.process(b"\x1b[3;7H\x1b[");
@@ -2110,6 +2409,7 @@ mod tests {
                 pending: pending.clone(),
                 title: Arc::new(Mutex::new(TabTitle::default())),
                 discarded_rows: 0,
+                reported_cwd: None,
             },
         );
         parser.process(b"\x1b]52;c;Rk9SR0VfTkFUSVZFX0NPUFk=");
@@ -2126,6 +2426,272 @@ mod tests {
             pending.lock().unwrap().is_none(),
             "a clipboard-read request must not overwrite the clipboard"
         );
+    }
+
+    #[tokio::test]
+    async fn explicit_terminal_location_requires_confirmation_and_preserves_pty() {
+        use ratatui::{backend::TestBackend, Terminal};
+        let dir = tempfile::tempdir().unwrap();
+        let source = dir.path().join("source.rs");
+        std::fs::write(
+            &source,
+            (1..=60).map(|n| format!("line {n}\n")).collect::<String>(),
+        )
+        .unwrap();
+        let mut app =
+            crate::create_workspace_at(forge_theme::ColorMode::Ansi16, dir.path().to_path_buf());
+        let root = app.files.root().to_path_buf();
+        let mut term =
+            EmbeddedTerminal::start(dir.path(), 60, 8, Arc::new(tokio::sync::Notify::new()))
+                .unwrap();
+        term.parser = Arc::new(Mutex::new(TerminalParser::new_with_callbacks(
+            NonZeroU16::new(8).unwrap(),
+            NonZeroU16::new(60).unwrap(),
+            20,
+            TerminalCallbacks {
+                reply_writer: std::sync::Weak::new(),
+                pending: term.pending_clipboard.clone(),
+                title: term.tab_title.clone(),
+                discarded_rows: 0,
+                reported_cwd: None,
+            },
+        )));
+        term.parser
+            .lock()
+            .unwrap()
+            .process("中文 source.rs:42:3".as_bytes());
+        term.parser_revision.fetch_add(1, Ordering::Release);
+        let id = term.id;
+        term.maximized = true;
+        let recorded = Arc::new(Mutex::new(Vec::new()));
+        let original = std::mem::replace(
+            &mut term.writer,
+            Arc::new(InputWriter::capture(Box::new(Capture(recorded.clone())))),
+        );
+        let mut ui = Terminal::new(TestBackend::new(60, 20)).unwrap();
+        ui.draw(|frame| {
+            term.render(
+                frame,
+                Rect::new(0, 12, 60, 8),
+                Color::Black,
+                Color::White,
+                true,
+            )
+        })
+        .unwrap();
+        app.terminals.active = Some(term);
+        let click = MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Right),
+            column: 8,
+            row: 12,
+            modifiers: KeyModifiers::CONTROL,
+        };
+        app.handle_mouse(click);
+        assert!(matches!(
+            app.session.context_menu.as_ref().map(|m| &m.target),
+            Some(forge_ui::ContextTarget::TerminalLocation { line: 42, .. })
+        ));
+        assert!(app.preview_state.preview.is_none());
+        app.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+        assert!(app.session.context_menu.is_none());
+        assert!(app.preview_state.preview.is_none());
+        app.handle_mouse(click);
+        app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        tokio::time::timeout(Duration::from_secs(3), async {
+            loop {
+                app.poll_pending_list();
+                app.poll_pending_preview();
+                if app
+                    .preview_state
+                    .preview
+                    .as_ref()
+                    .is_some_and(|p| p.path == source)
+                {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(app.preview_state.presentation.preview_scroll, 41);
+        assert_eq!(app.files.root(), root);
+        let term = app.terminals.active.as_mut().unwrap();
+        assert_eq!(term.id, id);
+        assert!(!term.maximized);
+        assert!(!term.is_focused());
+        assert!(recorded.lock().unwrap().is_empty());
+        term.writer = original;
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn restored_histories_are_independent_and_copyable() {
+        let dir = tempfile::tempdir().unwrap();
+        let make_history = |label: &str| {
+            let mut parser = vt100::Parser::new(
+                NonZeroU16::new(8).unwrap(),
+                NonZeroU16::new(40).unwrap(),
+                2000,
+            );
+            parser.process(format!("{label}\r\n").as_bytes());
+            for i in 0..40 {
+                parser.process(format!("row {i}\r\n").as_bytes());
+            }
+            HistorySnapshot::capture(parser.screen().clone()).unwrap()
+        };
+        let first = make_history("FIRST_ONLY_中文");
+        let second = make_history("SECOND_ONLY");
+        let mut a = EmbeddedTerminal::start_with_history(
+            dir.path(),
+            40,
+            8,
+            Arc::new(tokio::sync::Notify::new()),
+            None,
+            Some(&first),
+        )
+        .unwrap();
+        let mut b = EmbeddedTerminal::start_with_history(
+            dir.path(),
+            40,
+            8,
+            Arc::new(tokio::sync::Notify::new()),
+            None,
+            Some(&second),
+        )
+        .unwrap();
+        a.area = Rect::new(0, 0, 40, 8);
+        b.area = a.area;
+        // Search the same logical retained rows used for normal mouse copy.
+        let locate = |term: &EmbeddedTerminal, query: &str| {
+            let parser = term.parser.lock().unwrap();
+            let mut search = search::Search::default();
+            search.append(query);
+            search.scan(parser.screen().clone(), parser.callbacks().discarded_rows);
+            search.selected_hit()
+        };
+        assert!(locate(&a, "SECOND_ONLY").is_none());
+        assert!(locate(&b, "FIRST_ONLY_中文").is_none());
+        let hit = locate(&a, "FIRST_ONLY_中文").expect("restored old row");
+        a.selection = Some(((hit.start.1, hit.start.0), (hit.end.1, hit.end.0)));
+        assert_eq!(a.selected_text().as_deref(), Some("FIRST_ONLY_中文"));
+        let hit = locate(&b, "SECOND_ONLY").expect("other tab's old row");
+        b.selection = Some(((hit.start.1, hit.start.0), (hit.end.1, hit.end.0)));
+        assert_eq!(b.selected_text().as_deref(), Some("SECOND_ONLY"));
+    }
+
+    #[tokio::test]
+    async fn history_search_keeps_pty_input_and_workspace_independent() {
+        use ratatui::{backend::TestBackend, Terminal};
+        let dir = tempfile::tempdir().unwrap();
+        let mut app =
+            crate::create_workspace_at(forge_theme::ColorMode::Ansi16, dir.path().to_path_buf());
+        let root = app.files.root().to_path_buf();
+        let focus = app.session.focus;
+        let mut term =
+            EmbeddedTerminal::start(dir.path(), 40, 5, Arc::new(tokio::sync::Notify::new()))
+                .unwrap();
+        term.area = Rect::new(0, 0, 40, 5);
+        term.parser = Arc::new(Mutex::new(TerminalParser::new_with_callbacks(
+            NonZeroU16::new(5).unwrap(),
+            NonZeroU16::new(40).unwrap(),
+            20,
+            TerminalCallbacks {
+                reply_writer: std::sync::Weak::new(),
+                pending: term.pending_clipboard.clone(),
+                title: term.tab_title.clone(),
+                discarded_rows: 0,
+                reported_cwd: None,
+            },
+        )));
+        term.parser
+            .lock()
+            .unwrap()
+            .process(b"old error\r\none\r\ntwo\r\nthree\r\nnew error\r\nend");
+        term.parser_revision.fetch_add(1, Ordering::Release);
+        let recorded = Arc::new(Mutex::new(Vec::new()));
+        let original = std::mem::replace(
+            &mut term.writer,
+            Arc::new(InputWriter::capture(Box::new(Capture(recorded.clone())))),
+        );
+        app.terminals.active = Some(term);
+        app.handle_key(KeyEvent::new(
+            KeyCode::Char('f'),
+            KeyModifiers::CONTROL | KeyModifiers::SHIFT,
+        ));
+        assert!(app.terminals.active.as_ref().unwrap().search_open());
+        assert!(app.handle_paste("error"));
+        assert_eq!(app.terminals.active.as_ref().unwrap().search.hits.len(), 2);
+        let selected = app.terminals.active.as_ref().unwrap().search.selected_hit();
+        app.handle_key(KeyEvent::new(KeyCode::Up, KeyModifiers::NONE));
+        let term = app.terminals.active.as_mut().unwrap();
+        assert_ne!(term.search.selected_hit(), selected);
+        assert!(term.scrollback_position() > 0);
+        let mut ui = Terminal::new(TestBackend::new(40, 5)).unwrap();
+        ui.draw(|frame| {
+            term.render(
+                frame,
+                Rect::new(0, 0, 40, 5),
+                Color::Black,
+                Color::White,
+                true,
+            )
+        })
+        .unwrap();
+        assert!(ui
+            .backend()
+            .buffer()
+            .content
+            .iter()
+            .any(|c| c.bg == Color::LightYellow));
+        term.parser.lock().unwrap().process(b"\r\nnew output");
+        term.parser_revision.fetch_add(1, Ordering::Release);
+        ui.draw(|frame| {
+            term.render(
+                frame,
+                Rect::new(0, 0, 40, 5),
+                Color::Black,
+                Color::White,
+                true,
+            )
+        })
+        .unwrap();
+        assert!(!ui
+            .backend()
+            .buffer()
+            .content
+            .iter()
+            .any(|c| c.bg == Color::LightYellow));
+        assert!(recorded.lock().unwrap().is_empty());
+        app.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+        assert!(!app.terminals.active.as_ref().unwrap().search_open());
+        app.handle_key(KeyEvent::new(KeyCode::Char('x'), KeyModifiers::NONE));
+        assert_eq!(&*recorded.lock().unwrap(), b"x");
+        // An exited PTY may still own the host search overlay, never child input.
+        {
+            let term = app.terminals.active.as_mut().unwrap();
+            term.ended.store(true, Ordering::Release);
+            assert!(!term.is_focused());
+            term.open_search();
+        }
+        app.focus_terminal_input();
+        assert!(app.terminals.active.as_ref().unwrap().is_focused());
+        app.handle_key(KeyEvent::new(KeyCode::Char('u'), KeyModifiers::CONTROL));
+        assert!(app.handle_paste("old error"));
+        assert_eq!(app.terminals.active.as_ref().unwrap().search.hits.len(), 1);
+        app.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+        assert!(!app.terminals.active.as_ref().unwrap().is_focused());
+        assert_eq!(&*recorded.lock().unwrap(), b"x");
+        app.terminals
+            .active
+            .as_mut()
+            .unwrap()
+            .ended
+            .store(false, Ordering::Release);
+        assert_eq!(app.files.root(), root);
+        assert_eq!(app.session.focus, focus);
+        assert!(app.preview_state.preview.is_none());
+        app.terminals.active.as_mut().unwrap().writer = original;
     }
 
     #[tokio::test]
@@ -2337,6 +2903,7 @@ mod tests {
                 pending: term.pending_clipboard.clone(),
                 title: term.tab_title.clone(),
                 discarded_rows: 0,
+                reported_cwd: None,
             },
         )));
         {
@@ -2470,6 +3037,7 @@ mod tests {
                 pending: embedded.pending_clipboard.clone(),
                 title: embedded.tab_title.clone(),
                 discarded_rows: 0,
+                reported_cwd: None,
             },
         );
         embedded.parser.lock().unwrap().process(b"\x1b[2J\x1b[HOLD");
@@ -2667,6 +3235,7 @@ mod tests {
                 pending: embedded.pending_clipboard.clone(),
                 title: embedded.tab_title.clone(),
                 discarded_rows: 0,
+                reported_cwd: None,
             },
         )));
         embedded.visible = true;

@@ -276,7 +276,15 @@ pub(super) fn terminal_guide(p: Palette, width: usize) -> Vec<Line<'static>> {
         "  F4 opens this guide; Esc closes it and returns to the Shell.",
         Style::default().fg(p.info),
     ));
+    out.push(Line::styled(
+        "  Ctrl+Shift+F / Find button: search history; Enter or arrows navigate; Esc closes.",
+        Style::default().fg(p.fg),
+    ));
     guide_section(&mut out, "02   MOUSE", p);
+    out.push(Line::styled(
+        "  Ctrl+right-click path:line: open location (relative to project root).",
+        Style::default().fg(p.fg),
+    ));
     out.push(Line::styled(
         "  Click tab = switch     × / middle-click = close",
         Style::default().fg(p.fg),
@@ -458,7 +466,18 @@ pub(super) fn draw_help_guide(frame: &mut Frame<'_>, area: Rect, model: &mut App
     }
     let body = Rect::new(content.x, content.y + 2, content.width, content.height - 4);
     let lines = if overview && terminal_help {
-        terminal_guide(p, body.width as usize)
+        let mut lines = terminal_guide(p, body.width as usize);
+        let cwd = model
+            .terminals
+            .active
+            .as_ref()
+            .and_then(|term| term.reported_cwd());
+        let text = match cwd {
+            Some(path) => format!("  Last reported directory: {}", path.display()),
+            None => "  Last reported directory: unknown (no local OSC 7 report)".into(),
+        };
+        lines.insert(3, Line::styled(text, Style::default().fg(p.fg_dim)));
+        lines
     } else if overview {
         quick_guide(p, body.width as usize)
     } else {

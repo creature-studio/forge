@@ -218,10 +218,7 @@ impl Default for Keybindings {
         };
         #[cfg(not(test))]
         {
-            state.path = std::env::var_os("XDG_CONFIG_HOME")
-                .map(PathBuf::from)
-                .or_else(|| std::env::var_os("HOME").map(|p| PathBuf::from(p).join(".config")))
-                .map(|p| p.join("forge/keybindings.conf"));
+            state.path = forge_config::user_directory().map(|p| p.join("keybindings.conf"));
             if let Some(path) = &state.path {
                 match std::fs::read_to_string(path) {
                     Ok(text) => {

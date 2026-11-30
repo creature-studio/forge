@@ -199,7 +199,7 @@ impl PreviewState {
             return;
         };
         let preserve = self.navigation.pending_source_line.is_none()
-            && !(self.markdown_available(false) && !self.markdown_code)
+            && (!self.markdown_available(false) || self.markdown_code)
             && (self.presentation.text_rows.width() != width
                 || self.presentation.text_rows.wrap_enabled() != wrap);
         let anchor = if self.navigation.pending_source_line.is_some() {
@@ -467,6 +467,29 @@ impl PreviewState {
     #[cfg(test)]
     pub(super) fn set_test_diff_row_count(&mut self, rows: usize) {
         self.presentation.diff_row_count = rows;
+    }
+
+    /// The presentation owns split geometry and maps a visible point to the
+    /// new-side source line. The caller decides whether that version is live.
+    pub(super) fn new_diff_line_at(
+        &mut self,
+        area: Rect,
+        point: ratatui::layout::Position,
+    ) -> Option<usize> {
+        if !area.contains(point)
+            || self.preview_loading
+            || self.pending_diff.is_some()
+            || !matches!(self.preview_mode, PreviewMode::Diff)
+        {
+            return None;
+        }
+        let diff = self.file_diff.as_ref()?;
+        self.presentation.split_cache.new_source_line_at(
+            &diff.lines,
+            self.presentation.preview_scroll + usize::from(point.y - area.y),
+            usize::from(point.x - area.x),
+            usize::from(area.width),
+        )
     }
 
     pub(super) fn max_horizontal_offset(&mut self, width: u16) -> usize {

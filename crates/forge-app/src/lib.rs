@@ -31,6 +31,7 @@ use files_state::FilesState;
 mod layout_state;
 mod navigation;
 mod preview_state;
+mod workspace_storage;
 use preview_state::PreviewState;
 mod scm_state;
 use scm_state::ScmState;
@@ -203,6 +204,7 @@ enum TerminalTabAction {
     Next,
     Maximize,
     ToggleMouseRouting,
+    Search,
     Help,
     Hide,
 }
@@ -219,6 +221,7 @@ struct App {
     session: SessionState,
     layout_state: layout_state::LayoutState,
     navigation: navigation::NavigationState,
+    workspace_storage: Option<workspace_storage::Store>,
     workspace_changes: workspace_changes::WorkspaceChanges,
     workspace_filter: workspace_filter::FileFilter,
     tools: tools::ToolsState,
@@ -304,6 +307,7 @@ pub fn run_with_options(opts: RunOptions) -> Result<()> {
         return demo_colors(mode);
     }
 
+    forge_config::migrate_user_directory().map_err(anyhow::Error::msg)?;
     let rt = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(worker_threads())
         .max_blocking_threads(blocking_threads())
@@ -455,10 +459,16 @@ fn demo_colors(mode: ColorMode) -> Result<()> {
 }
 
 fn create_workspace(color_mode: ColorMode) -> App {
-    create_workspace_at(
+    let mut app = create_workspace_at(
         color_mode,
         std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")),
-    )
+    );
+    if !cfg!(test) {
+        app.workspace_storage = workspace_storage::Store::user();
+        app.restore_workspace_state();
+        app.restore_initial_terminal_panel();
+    }
+    app
 }
 
 fn create_workspace_at(color_mode: ColorMode, cwd: PathBuf) -> App {
@@ -504,6 +514,7 @@ fn create_workspace_at(color_mode: ColorMode, cwd: PathBuf) -> App {
         },
         layout_state: layout_state::LayoutState::default(),
         navigation: navigation::NavigationState::default(),
+        workspace_storage: None,
         workspace_changes: workspace_changes::WorkspaceChanges::default(),
         workspace_filter: workspace_filter::FileFilter::default(),
         tools: tools::ToolsState::default(),
@@ -2434,8 +2445,17 @@ impl App {
                 ContextAction::ShellProfile(index) => self.choose_shell_profile(index, set_default),
                 ContextAction::ShellDefaultMenu => self.open_shell_profiles(true),
                 ContextAction::ShellConfigure => self.configure_shell_profiles(),
+                ContextAction::ShowSavedTerminals => self.open_saved_terminals_menu(),
                 _ => {}
             },
+            ContextTarget::SavedTerminals { root } => {
+                self.apply_saved_terminal_action(root, action)
+            }
+            ContextTarget::TerminalLocation { root, path, line } => {
+                if action == ContextAction::OpenTerminalLocation {
+                    self.open_terminal_location(root, path, line);
+                }
+            }
             ContextTarget::FileList { path } => {
                 let Some(index) = self.files.visible.iter().position(|r| r.entry.path == path)
                 else {
@@ -2443,6 +2463,10 @@ impl App {
                         "Selection changed; select the file or folder again".into();
                     return;
                 };
+                if action == ContextAction::OpenTerminalHere {
+                    self.open_terminal_here(&path);
+                    return;
+                }
                 self.files.selected = index;
                 if matches!(
                     action,
@@ -2498,6 +2522,7 @@ impl App {
                         self.new_item_in(&path, action == ContextAction::NewDirectory)
                     }
                     ContextAction::PasteFiles => self.paste_files(Some(path)),
+                    ContextAction::OpenTerminalHere => self.open_terminal_here(&path),
                     _ => {}
                 }
             }

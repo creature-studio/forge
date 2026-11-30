@@ -438,6 +438,8 @@ pub(super) enum Command {
     ToggleUnstagedGutter,
     ToggleCodeWrap,
     ToggleOverviewRuler,
+    CycleTerminalRestore,
+    ToggleTerminalHistory,
     ShortcutSettings,
     Discard,
     Branches,
@@ -586,7 +588,7 @@ impl Panel {
         (self.list_area.height as usize).max(1)
     }
 
-    fn show_selected(&mut self) {
+    pub(super) fn show_selected(&mut self) {
         let page = self.page_size();
         if self.selected < self.list_offset {
             self.list_offset = self.selected;
@@ -679,6 +681,10 @@ impl App {
     pub(super) fn open_file_root_menu(&mut self, col: u16, row: u16) {
         self.session.context_menu = ContextMenu::new(
             vec![
+                forge_ui::ContextMenuItem {
+                    action: ContextAction::OpenTerminalHere,
+                    enabled: true,
+                },
                 forge_ui::ContextMenuItem {
                     action: ContextAction::NewFile,
                     enabled: true,
@@ -1141,7 +1147,10 @@ impl App {
         let Some(panel) = &mut self.tools.panel else {
             return;
         };
-        if !matches!(panel.kind, PanelKind::Files | PanelKind::Content) {
+        if matches!(panel.kind, PanelKind::Settings) {
+            panel.rows.clear();
+            panel.last_click = None;
+        } else if !matches!(panel.kind, PanelKind::Files | PanelKind::Content) {
             panel.rows.clear();
             panel.selected = 0;
             panel.list_offset = 0;
@@ -1276,11 +1285,29 @@ Git Worktrees are managed separately with W."
                     value: RowValue::Command(Command::ToggleUnstagedGutter),
                 },
                 ToolRow {
+                    label: format!(
+                        "Terminal restore [{}]",
+                        self.config.terminal_restore.label()
+                    ),
+                    value: RowValue::Command(Command::CycleTerminalRestore),
+                },
+                ToolRow {
+                    label: format!(
+                        "Terminal history [{}]",
+                        if self.config.terminal_history {
+                            "On"
+                        } else {
+                            "Off"
+                        }
+                    ),
+                    value: RowValue::Command(Command::ToggleTerminalHistory),
+                },
+                ToolRow {
                     label: "Keyboard shortcuts [F4]".into(),
                     value: RowValue::Command(Command::ShortcutSettings),
                 },
             ];
-            panel.detail = "DISPLAY & NAVIGATION\nFocus Overview shows Git changes, search matches and viewport position; click to jump.\nTree Sticky Scroll pins parent folders while scrolling.\nCompact Folders joins loaded unbranched directory chains.\nShow hidden files displays dotfiles in Files.\n\nKEYBOARD\nF4 opens searchable keyboard shortcuts.\n\nSettings save to forge/config.toml. Enter or Space to toggle; Esc closes.".into();
+            panel.detail = "DISPLAY & NAVIGATION\nFocus Overview shows Git changes, search matches and viewport position; click to jump.\nTree Sticky Scroll pins parent folders while scrolling.\nCompact Folders joins loaded unbranched directory chains.\nShow hidden files displays dotfiles in Files.\n\nTERMINAL RESTORE\nAuto: restore a previously visible panel at startup, or saved shells when opening Terminal. Ask: choose saved tabs. Manual: new shell; restore via profile menu. Never replay commands.\n\nKEYBOARD\nF4 opens searchable keyboard shortcuts.\n\nSettings save to ~/.forge/config.toml (or FORGE_HOME). Enter or Space to toggle; Esc closes.".into();
             return;
         }
         if matches!(kind, PanelKind::Commands | PanelKind::Filters) {

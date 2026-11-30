@@ -36,7 +36,28 @@ pub(super) enum SidebarTransition {
     Hidden,
 }
 
+#[derive(Clone, serde::Serialize, serde::Deserialize)]
+pub(super) struct LayoutSnapshot {
+    sidebar_visible: bool,
+    sidebar_width: u16,
+    terminal_height: Option<u16>,
+}
+
 impl LayoutState {
+    pub(super) fn snapshot(&self) -> LayoutSnapshot {
+        LayoutSnapshot {
+            sidebar_visible: self.sidebar_visible,
+            sidebar_width: self.sidebar_width,
+            terminal_height: self.terminal_height,
+        }
+    }
+
+    pub(super) fn restore(&mut self, snapshot: LayoutSnapshot) {
+        self.sidebar_visible = snapshot.sidebar_visible;
+        self.sidebar_width = snapshot.sidebar_width.clamp(20, 1000);
+        self.terminal_height = snapshot.terminal_height.map(|h| h.clamp(3, 1000));
+    }
+
     pub(super) fn sidebar_visible(&self) -> bool {
         self.sidebar_visible
     }

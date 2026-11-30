@@ -460,6 +460,7 @@ pub fn Workspace(props: &mut WorkspaceProps, mut hooks: Hooks) -> impl Into<AnyE
             }
         }
         if model.session.should_quit {
+            model.save_workspace_state();
             exit();
         }
         EventResult::Consumed

@@ -48,10 +48,7 @@ const BUILTINS: &[&str] = &[
 ];
 
 fn user_syntax_dir() -> Option<PathBuf> {
-    let config = std::env::var_os("XDG_CONFIG_HOME")
-        .map(PathBuf::from)
-        .or_else(|| std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".config")))?;
-    Some(config.join("forge").join("syntaxes"))
+    forge_config::user_directory().map(|p| p.join("syntaxes"))
 }
 
 fn syntax_set() -> &'static SyntaxSet {

@@ -366,6 +366,23 @@ impl SplitRowsCache {
         &self.rows
     }
 
+    /// Resolve a click in the rendered new-side code column. Headers, the
+    /// separator, deleted-only rows and old-side cells have no source target.
+    pub fn new_source_line_at(
+        &mut self,
+        lines: &[DiffLine],
+        row: usize,
+        column: usize,
+        width: usize,
+    ) -> Option<usize> {
+        let (left, right) = split_half_widths(width)?;
+        let start = 1 + left + 1;
+        if column < start || column >= start + right {
+            return None;
+        }
+        self.rows_for(lines).get(row)?.new_num
+    }
+
     /// Ensure cache is warm; returns split-row count (0 if `lines` empty).
     pub fn ensure(&mut self, lines: &[DiffLine]) -> usize {
         self.rows_for(lines).len()
@@ -1796,6 +1813,35 @@ mod tests {
             }
             other => panic!("expected paired change, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn diff_source_hit_uses_new_side_and_rejects_deleted_rows() {
+        let lines = vec![
+            DiffLine {
+                kind: DiffLineKind::Header,
+                text: "@@ -1,3 +1,2 @@".into(),
+            },
+            DiffLine {
+                kind: DiffLineKind::Context,
+                text: " first".into(),
+            },
+            DiffLine {
+                kind: DiffLineKind::Delete,
+                text: "-removed".into(),
+            },
+            DiffLine {
+                kind: DiffLineKind::Context,
+                text: " last".into(),
+            },
+        ];
+        let mut c = SplitRowsCache::default();
+        assert_eq!(c.new_source_line_at(&lines, 0, 25, 40), None);
+        assert_eq!(c.new_source_line_at(&lines, 1, 25, 40), Some(1));
+        assert_eq!(c.new_source_line_at(&lines, 1, 4, 40), None);
+        assert_eq!(c.new_source_line_at(&lines, 1, 20, 40), None);
+        assert_eq!(c.new_source_line_at(&lines, 2, 25, 40), None);
+        assert_eq!(c.new_source_line_at(&lines, 3, 25, 40), Some(2));
     }
 
     #[test]

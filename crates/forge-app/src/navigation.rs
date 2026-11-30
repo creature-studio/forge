@@ -92,7 +92,156 @@ pub(super) struct DiffResume {
     pub hunk: Option<usize>,
 }
 
+/// Resolve an explicitly chosen workspace-relative or absolute location.
+/// Canonical containment also excludes symlinks that lead outside.
+fn resolve_terminal_location(root: &Path, path: &Path) -> Result<PathBuf> {
+    // A Windows drive/UNC path on a Unix host is not a relative local path.
+    #[cfg(not(windows))]
+    if path.to_string_lossy().contains([':', '\\']) {
+        anyhow::bail!("Foreign or unsupported path syntax");
+    }
+    let root_real = root.canonicalize()?;
+    let candidate = if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        root.join(path)
+    };
+    let target = candidate.canonicalize()?;
+    if !target.is_file() {
+        anyhow::bail!("Source file does not exist");
+    }
+    let relative = target
+        .strip_prefix(&root_real)
+        .map_err(|_| anyhow::anyhow!("File is outside the current workspace"))?;
+    Ok(root.join(relative))
+}
+
+// Bound reads even if a file grows after its metadata was obtained.
+fn matches_live_source(path: &Path, expected: &[String]) -> bool {
+    use std::io::Read;
+    const MAX: u64 = 8 * 1024 * 1024;
+    let Ok(file) = std::fs::File::open(path) else {
+        return false;
+    };
+    let mut bytes = Vec::new();
+    if file.take(MAX + 1).read_to_end(&mut bytes).is_err() || bytes.len() as u64 > MAX {
+        return false;
+    }
+    let Ok(text) = std::str::from_utf8(&bytes) else {
+        return false;
+    };
+    !text.contains('\0')
+        && text
+            .split_terminator('\n')
+            .map(|s| s.trim_end_matches('\r'))
+            .eq(expected.iter().map(String::as_str))
+}
+
 impl App {
+    pub(super) fn open_terminal_location_menu(
+        &mut self,
+        path: PathBuf,
+        line: usize,
+        x: u16,
+        y: u16,
+    ) {
+        let root = self.files.root().to_path_buf();
+        let action = ContextAction::OpenTerminalLocation;
+        let label = if path.is_absolute() {
+            format!("Open {}:{}", path.display(), line)
+        } else {
+            format!("Open from project root: {}:{}", path.display(), line)
+        };
+        if let Some(mut menu) = ContextMenu::new(
+            vec![forge_ui::ContextMenuItem {
+                action,
+                enabled: true,
+            }],
+            x,
+            y,
+            ContextTarget::TerminalLocation { root, path, line },
+        ) {
+            menu.labels.insert(action, label);
+            self.session.context_menu = Some(menu);
+        }
+    }
+
+    pub(super) fn open_terminal_location(&mut self, root: PathBuf, path: PathBuf, line: usize) {
+        if root != self.files.root() || self.write_busy() {
+            self.session.status = "Workspace changed or busy; select the location again".into();
+            return;
+        }
+        match resolve_terminal_location(&root, &path) {
+            Ok(target) => {
+                self.focus_workspace_input();
+                if let Some(term) = &mut self.terminals.active {
+                    term.maximized = false;
+                }
+                if self.in_git_sidebar() {
+                    self.leave_git_sidebar();
+                }
+                self.close_tools();
+                self.reveal_file(target, line);
+            }
+            Err(error) => self.session.status = format!("Cannot open {}: {error}", path.display()),
+        }
+    }
+
+    /// Only a complete and still-current worktree-side text snapshot can
+    /// authorize a line jump. Never reinterpret a staged or historical line.
+    pub(super) fn open_live_diff_line(&mut self, point: ratatui::layout::Position) {
+        if self.write_busy() {
+            return;
+        }
+        if !matches!(
+            self.preview_state.diff_source,
+            DiffSource::Working(DiffSide::Unstaged)
+        ) {
+            self.session.status = "Only working-tree Diff lines can open current source".into();
+            return;
+        }
+        let Some(line) = self
+            .preview_state
+            .new_diff_line_at(self.layout_state.geometry.preview_inner, point)
+        else {
+            self.session.status = "Select a new-side source line".into();
+            return;
+        };
+        let Some(diff) = self
+            .preview_state
+            .file_diff
+            .as_ref()
+            .filter(|d| self.diff_matches_selection(d))
+        else {
+            self.session.status = "Diff selection changed; reopen the diff".into();
+            return;
+        };
+        let root = self.files.root().to_path_buf();
+        let path = diff.repo_root.join(&diff.path);
+        let target = resolve_terminal_location(&root, &path);
+        let Ok(target) = target else {
+            self.session.status = "Source is missing or outside the current workspace".into();
+            return;
+        };
+        if !diff.full_new_lines.as_ref().is_some_and(|expected| {
+            line > 0 && line <= expected.len() && matches_live_source(&target, expected)
+        }) {
+            self.session.status =
+                "Source changed or snapshot unavailable; refresh Diff first".into();
+            return;
+        }
+        self.focus_workspace_input();
+        if self.in_git_sidebar() {
+            self.leave_git_sidebar();
+        }
+        self.close_tools();
+        // Returning from Git may have restored a cached Files document
+        // from before the current working-tree diff. An explicit live
+        // source reveal must read that document again, not just scroll it.
+        self.request_file_preview(None);
+        self.reveal_file(target, line);
+    }
+
     /// A user visibility command includes an explicit focus handoff. Layout
     /// geometry and repaint never dispatch this application-level command.
     pub(super) fn set_sidebar_visible(&mut self, visible: bool) {
@@ -180,6 +329,7 @@ impl App {
         if self.write_busy() || path == self.files.root() {
             return;
         }
+        self.save_workspace_state();
         // Capture identity (absolute path) rather than a fragile row index.
         let current_root = self.files.root().to_path_buf();
         self.config
@@ -191,7 +341,7 @@ impl App {
         self.config.recent_workspaces.insert(0, path.clone());
         self.config.recent_workspaces.truncate(12);
         // Test fixtures switch workspaces often; never rewrite the developer's
-        // real ~/.config/forge/config.toml from a unit test.
+        // real ~/.forge/config.toml from a unit test.
         if !cfg!(test) {
             if let Err(error) = self.config.save() {
                 self.session.status = format!("Workspace history not saved: {error}");
@@ -241,12 +391,42 @@ impl App {
         self.session.focus = restore.as_ref().map(|n| n.focus).unwrap_or(PaneFocus::List);
         self.initialize_workspace_listing();
         self.request_status();
+        self.restore_workspace_state();
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn terminal_locations_are_contained_and_must_exist() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("workspace");
+        std::fs::create_dir(&root).unwrap();
+        let file = root.join("source.rs");
+        let outside = dir.path().join("outside.rs");
+        std::fs::write(&file, "source").unwrap();
+        std::fs::write(&outside, "outside").unwrap();
+        assert_eq!(
+            resolve_terminal_location(&root, Path::new("source.rs")).unwrap(),
+            file
+        );
+        assert_eq!(resolve_terminal_location(&root, &file).unwrap(), file);
+        for path in [
+            &outside,
+            &root.join("../outside.rs"),
+            &root.join("missing.rs"),
+            &root,
+        ] {
+            assert!(resolve_terminal_location(&root, path).is_err());
+        }
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(&outside, root.join("link.rs")).unwrap();
+            assert!(resolve_terminal_location(&root, Path::new("link.rs")).is_err());
+        }
+    }
 
     #[test]
     fn newer_reveal_owns_line_and_focus_and_ignores_old_completion() {

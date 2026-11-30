@@ -397,6 +397,7 @@ pub(super) fn draw_settings(frame: &mut Frame<'_>, area: Rect, model: &mut App, 
     let border_help = format!(" Up/Down Select · Enter/Space Toggle · Esc {escape_label} ");
     let inner = dialog::draw_shell(frame, area, "Settings", &border_help, p);
     panel.area = area;
+    let previous_height = panel.list_area.height;
     panel.list_area = Rect::default();
     if inner.height < 3 || inner.width < 10 {
         return;
@@ -408,10 +409,16 @@ pub(super) fn draw_settings(frame: &mut Frame<'_>, area: Rect, model: &mut App, 
         Rect::new(inner.x, inner.y, inner.width, 1),
     );
     let rows_y = inner.y + 2;
-    let visible = (inner.bottom().saturating_sub(rows_y)).min(9);
+    let visible = (inner.bottom().saturating_sub(rows_y)).min(panel.rows.len() as u16);
     panel.list_area = Rect::new(inner.x, rows_y, inner.width, visible);
-
-    for i in 0..visible as usize {
+    if previous_height != visible {
+        panel.show_selected();
+    }
+    panel.list_offset = panel
+        .list_offset
+        .min(panel.rows.len().saturating_sub(visible as usize));
+    let offset = panel.list_offset;
+    for i in offset..(offset + visible as usize).min(panel.rows.len()) {
         let chosen = i == panel.selected;
         let style = if chosen {
             Style::default()
@@ -430,6 +437,8 @@ pub(super) fn draw_settings(frame: &mut Frame<'_>, area: Rect, model: &mut App, 
             5 => "Focus Overview",
             6 => "Git Gutter: staged",
             7 => "Git Gutter: unstaged",
+            8 => "Terminal restore",
+            9 => "Terminal history",
             _ => "Keyboard shortcuts",
         };
         let value = match i {
@@ -489,6 +498,18 @@ pub(super) fn draw_settings(frame: &mut Frame<'_>, area: Rect, model: &mut App, 
                     "[ Off ]"
                 }
             }
+            8 => match model.config.terminal_restore {
+                forge_config::TerminalRestoreMode::Auto => "[ Auto ]",
+                forge_config::TerminalRestoreMode::Ask => "[ Ask ]",
+                forge_config::TerminalRestoreMode::Manual => "[ Manual ]",
+            },
+            9 => {
+                if model.config.terminal_history {
+                    "[ On ]"
+                } else {
+                    "[ Off ]"
+                }
+            }
             _ => "[ Open F4 ]",
         };
         let width = inner.width as usize;
@@ -501,22 +522,25 @@ pub(super) fn draw_settings(frame: &mut Frame<'_>, area: Rect, model: &mut App, 
         );
         frame.render_widget(
             Paragraph::new(content).style(style),
-            Rect::new(inner.x, rows_y + i as u16, inner.width, 1),
+            Rect::new(inner.x, rows_y + (i - offset) as u16, inner.width, 1),
         );
     }
-    if inner.height >= 10 {
-        let detail_y = rows_y + 10;
+    let detail_y = rows_y.saturating_add(visible).saturating_add(1);
+    if inner.bottom().saturating_sub(detail_y) > 0 {
         let desc = match panel.selected {
             0 => "Pin expanded parent directories above the scrolled tree.\nApplies to Files, Git Changes/Staged and Commit History.",
             1 => "Join consecutive single-child folder paths into one row.\nApplies to Files, Git Changes/Staged and Commit History.",
             2 => "Show dotfiles in the Files tree.\n.git remains hidden; tracked changes in Git are unaffected.",
             3 => "Enter/Space cycles Current, VS Code Dark, VS Code Black, GitHub Dark and Nord.\nTheme changes apply immediately and persist across restarts.",
             4 => "Soft-wrap long source lines (default On). When Off, horizontal scrolling is enabled.\nAlt+Left/Right pans by eight columns; Alt+Home/End jumps to edges.",
-            5 => "Show HEAD → Index staged changes in a secondary blue source gutter lane.\nCan overlap vivid unstaged markers; click the blue lane to peek.",
-            6 => "Show Index → Working Tree changes in source line numbers.\nClick a changed number to inspect its unstaged hunk.",
+            5 => "Show a compact overview of Git changes, search hits and viewport position.",
+            6 => "Show HEAD → Index staged changes in a secondary blue source gutter lane.\nCan overlap vivid unstaged markers; click the blue lane to peek.",
+            7 => "Show Index → Working Tree changes in source line numbers.\nClick a changed number to inspect its unstaged hunk.",
+            8 => "Auto: restore visible panel at startup or saved shells on open. Ask: choose saved tabs.\nManual: open a new shell; saved tabs stay in the profile menu. No command replay.",
+            9 => "Save and restore recent terminal output locally. May include sensitive text. Turn Off to stop saving/restoring; live scrollback stays available.",
             _ => "Open the searchable F4 keyboard shortcuts view.\nExisting custom bindings remain unchanged.",
         };
-        let detail = format!(" DESCRIPTION\n\n{desc}\n\nChanges save to forge/config.toml and survive a restart.\n{}",
+        let detail = format!(" DESCRIPTION\n\n{desc}\n\nChanges save to ~/.forge/config.toml and survive a restart.\n{}",
             if panel.message.is_empty() { "" } else { &panel.message });
         frame.render_widget(
             Paragraph::new(detail).style(Style::default().fg(p.fg_dim)),

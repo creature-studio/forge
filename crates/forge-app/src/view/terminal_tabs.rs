@@ -88,6 +88,7 @@ pub(super) fn draw_tab_strip(
             (" › ", TerminalTabAction::Next),
             (" □ ", TerminalTabAction::Maximize),
             (mouse_mode_label, TerminalTabAction::ToggleMouseRouting),
+            (" / ", TerminalTabAction::Search),
             (" ? ", TerminalTabAction::Help),
             (" − ", TerminalTabAction::Hide),
         ]
@@ -341,6 +342,7 @@ fn tab_action_hint(model: &App, action: TerminalTabAction) -> (String, Option<St
                 Some("Ctrl+Shift+M".into()),
             )
         }
+        TerminalTabAction::Search => ("Find terminal output".into(), Some("Ctrl+Shift+F".into())),
         TerminalTabAction::Help => ("Terminal help".into(), Some("F4".into())),
         TerminalTabAction::Hide => ("Hide terminal".into(), Some("F8".into())),
     }
@@ -376,6 +378,21 @@ mod tests {
             row: rect.y,
             modifiers: KeyModifiers::NONE,
         });
+    }
+
+    #[tokio::test]
+    async fn terminal_find_button_keeps_search_local_to_tab() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut app = create_workspace_at(ColorMode::Ansi16, dir.path().to_owned());
+        app.config.terminal = forge_config::TerminalConfig::default();
+        app.handle_key(KeyEvent::new(KeyCode::F(8), KeyModifiers::NONE));
+        paint(&mut app, 100);
+        click(&mut app, TerminalTabAction::Search);
+        assert!(app.terminals.active.as_ref().unwrap().search_open());
+        app.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+        assert!(!app.terminals.active.as_ref().unwrap().search_open());
+        click(&mut app, TerminalTabAction::New);
+        assert!(!app.terminals.active.as_ref().unwrap().search_open());
     }
 
     #[tokio::test]

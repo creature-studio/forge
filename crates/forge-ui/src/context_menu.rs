@@ -16,11 +16,17 @@ use crate::style::rgb;
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum ContextAction {
     ShellProfile(usize),
+    ShowSavedTerminals,
+    RestoreTerminal(usize),
+    DiscardSavedTerminals,
+    NewTerminalWithoutRestore,
     ShellDefaultMenu,
     ShellConfigure,
     ShellLoading,
     Open,
     OpenFile,
+    OpenTerminalHere,
+    OpenTerminalLocation,
     DiscardChanges,
     DiscardAllChanges,
     StageAllChanges,
@@ -58,11 +64,17 @@ impl ContextAction {
     pub fn label(self) -> &'static str {
         match self {
             Self::ShellProfile(_) => "Shell",
+            Self::ShowSavedTerminals => "Restore saved terminals…",
+            Self::RestoreTerminal(_) => "Restore terminal",
+            Self::DiscardSavedTerminals => "Forget saved terminals",
+            Self::NewTerminalWithoutRestore => "New shell",
             Self::ShellDefaultMenu => "Select Default Profile…",
             Self::ShellConfigure => "Configure Profiles…",
             Self::ShellLoading => "Discovering shells…",
             ContextAction::Open => "Open",
             ContextAction::OpenFile => "Open file in Files",
+            ContextAction::OpenTerminalHere => "Open Terminal Here",
+            ContextAction::OpenTerminalLocation => "Open source location",
             ContextAction::DiscardChanges => "Discard changes…",
             ContextAction::DiscardAllChanges => "Discard All Changes…",
             ContextAction::StageAllChanges => "Stage All Changes",
@@ -101,12 +113,34 @@ impl ContextAction {
 /// Where the menu was opened from (app uses this to resolve the target).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ContextTarget {
-    TerminalProfiles { set_default: bool },
-    FileList { path: PathBuf },
-    FileRoot { path: PathBuf },
-    Staging { column: StagingColumn, index: usize },
-    StagingFolder { column: StagingColumn, path: String },
-    StagingSection { column: StagingColumn },
+    TerminalProfiles {
+        set_default: bool,
+    },
+    SavedTerminals {
+        root: PathBuf,
+    },
+    TerminalLocation {
+        root: PathBuf,
+        path: PathBuf,
+        line: usize,
+    },
+    FileList {
+        path: PathBuf,
+    },
+    FileRoot {
+        path: PathBuf,
+    },
+    Staging {
+        column: StagingColumn,
+        index: usize,
+    },
+    StagingFolder {
+        column: StagingColumn,
+        path: String,
+    },
+    StagingSection {
+        column: StagingColumn,
+    },
     Diff,
 }
 
@@ -230,6 +264,7 @@ pub fn file_list_items(is_dir: bool) -> Vec<ContextMenuItem> {
         });
     }
     for action in [
+        ContextAction::OpenTerminalHere,
         ContextAction::NewFile,
         ContextAction::NewDirectory,
         ContextAction::Rename,

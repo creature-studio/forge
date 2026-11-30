@@ -5,6 +5,95 @@ use serde::{Deserialize, Serialize};
 use std::io;
 use std::path::PathBuf;
 
+/// One root for every Forge-owned user file. FORGE_HOME is an explicit
+/// override for portable installations, test isolation and custom storage.
+pub fn user_directory() -> Option<PathBuf> {
+    let directory = match std::env::var_os("FORGE_HOME") {
+        Some(path) => PathBuf::from(path),
+        None => std::env::home_dir()?.join(".forge"),
+    };
+    directory.is_absolute().then_some(directory)
+}
+
+fn legacy_directory() -> Option<PathBuf> {
+    std::env::var_os("XDG_CONFIG_HOME")
+        .map(PathBuf::from)
+        .or_else(|| std::env::var_os("HOME").map(|p| PathBuf::from(p).join(".config")))
+        .or({
+            #[cfg(windows)]
+            {
+                std::env::var_os("APPDATA").map(PathBuf::from)
+            }
+            #[cfg(not(windows))]
+            {
+                None
+            }
+        })
+        .map(|p| p.join("forge"))
+}
+
+/// Migrate once, before any module reads its state. A populated new root
+/// always wins. No fallback reads or overwrites of an existing destination.
+/// On failure, retain the old directory and report the error.
+pub fn migrate_user_directory() -> Result<(), String> {
+    let destination =
+        user_directory().ok_or("Forge home directory is unavailable or not absolute")?;
+    if std::env::var_os("FORGE_HOME").is_none() {
+        if let Some(source) = legacy_directory() {
+            migrate_directory(&source, &destination).map_err(|e| {
+                format!(
+                    "Cannot migrate Forge data from {} to {}: {e}",
+                    source.display(),
+                    destination.display()
+                )
+            })?;
+        }
+    }
+    let mut builder = std::fs::DirBuilder::new();
+    builder.recursive(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        // History and user configuration may contain sensitive material.
+        builder.mode(0o700);
+    }
+    builder.create(&destination).map_err(|e| {
+        format!(
+            "Cannot initialize Forge directory {}: {e}",
+            destination.display()
+        )
+    })?;
+    Ok(())
+}
+
+fn migrate_directory(source: &std::path::Path, destination: &std::path::Path) -> io::Result<()> {
+    if source == destination {
+        return Ok(());
+    }
+    match std::fs::symlink_metadata(destination) {
+        Ok(_) => return Ok(()),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+        Err(e) => return Err(e),
+    }
+    let metadata = match std::fs::symlink_metadata(source) {
+        Ok(metadata) => metadata,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err(e),
+    };
+    if !metadata.is_dir() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "legacy Forge root is not a real directory",
+        ));
+    }
+    // Both paths normally live in the same home directory. Atomic rename
+    // preserves every file and permission. Cross-device errors are explicit.
+    match std::fs::rename(source, destination) {
+        Err(e) if e.kind() == io::ErrorKind::NotFound && destination.is_dir() => Ok(()),
+        result => result,
+    }
+}
+
 fn default_sticky() -> bool {
     true
 }
@@ -18,6 +107,8 @@ fn default_compact() -> bool {
 #[serde(default)]
 pub struct Config {
     pub terminal: TerminalConfig,
+    pub terminal_restore: TerminalRestoreMode,
+    pub terminal_history: bool,
     pub git: GitConfig,
     pub theme: Option<String>,
     /// Pin parent directories above scrolled Files / Git / History trees.
@@ -41,6 +132,8 @@ impl Default for Config {
     fn default() -> Self {
         Self {
             terminal: TerminalConfig::default(),
+            terminal_restore: TerminalRestoreMode::default(),
+            terminal_history: true,
             git: GitConfig::default(),
             theme: None,
             tree_sticky_scroll: true,
@@ -49,6 +142,33 @@ impl Default for Config {
             wrap_code: true,
             show_overview_ruler: true,
             recent_workspaces: Vec::new(),
+        }
+    }
+}
+
+/// Controls fresh-shell restoration on explicit Terminal opening.
+/// No application resume command is authorized by this preference.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TerminalRestoreMode {
+    #[default]
+    Auto,
+    Ask,
+    Manual,
+}
+impl TerminalRestoreMode {
+    pub fn next(self) -> Self {
+        match self {
+            Self::Auto => Self::Ask,
+            Self::Ask => Self::Manual,
+            Self::Manual => Self::Auto,
+        }
+    }
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Auto => "Auto",
+            Self::Ask => "Ask",
+            Self::Manual => "Manual",
         }
     }
 }
@@ -109,20 +229,7 @@ impl Default for BlameConfig {
 
 impl Config {
     pub fn path() -> Option<PathBuf> {
-        std::env::var_os("XDG_CONFIG_HOME")
-            .map(PathBuf::from)
-            .or_else(|| std::env::var_os("HOME").map(|p| PathBuf::from(p).join(".config")))
-            .or({
-                #[cfg(windows)]
-                {
-                    std::env::var_os("APPDATA").map(PathBuf::from)
-                }
-                #[cfg(not(windows))]
-                {
-                    None
-                }
-            })
-            .map(|p| p.join("forge/config.toml"))
+        user_directory().map(|p| p.join("config.toml"))
     }
 
     pub fn parse(content: &str) -> Result<Self, String> {
@@ -130,7 +237,7 @@ impl Config {
     }
 
     pub fn load_checked() -> Result<Self, String> {
-        let path = Self::path().ok_or("HOME/XDG_CONFIG_HOME is not set")?;
+        let path = Self::path().ok_or("Forge home directory is unavailable")?;
         match std::fs::read_to_string(&path) {
             Ok(content) => toml::from_str(&content).map_err(|e| format!("{}: {e}", path.display())),
             Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(Self::default()),
@@ -150,7 +257,7 @@ impl Config {
 
     /// Preserve unrelated TOML keys when changing preferences.
     pub fn save(&self) -> Result<(), String> {
-        let path = Self::path().ok_or("HOME/XDG_CONFIG_HOME is not set")?;
+        let path = Self::path().ok_or("Forge home directory is unavailable")?;
         let mut table: toml::Table = match std::fs::read_to_string(&path) {
             Ok(content) => toml::from_str(&content)
                 .map_err(|e| format!("Cannot update invalid config: {e}"))?,
@@ -174,6 +281,14 @@ impl Config {
         table.insert(
             "show_overview_ruler".into(),
             toml::Value::Boolean(self.show_overview_ruler),
+        );
+        table.insert(
+            "terminal_history".into(),
+            toml::Value::Boolean(self.terminal_history),
+        );
+        table.insert(
+            "terminal_restore".into(),
+            toml::Value::String(self.terminal_restore.label().to_ascii_lowercase()),
         );
         table.insert(
             "recent_workspaces".into(),
@@ -234,6 +349,34 @@ impl Config {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn terminal_restore_mode_defaults_and_roundtrips() {
+        assert_eq!(
+            Config::parse("").unwrap().terminal_restore,
+            TerminalRestoreMode::Auto
+        );
+        for mode in [
+            TerminalRestoreMode::Auto,
+            TerminalRestoreMode::Ask,
+            TerminalRestoreMode::Manual,
+        ] {
+            let config = Config {
+                terminal_restore: mode,
+                ..Config::default()
+            };
+            assert_eq!(
+                Config::parse(&toml::to_string(&config).unwrap())
+                    .unwrap()
+                    .terminal_restore,
+                mode
+            );
+        }
+        assert_eq!(
+            TerminalRestoreMode::Auto.next().next().next(),
+            TerminalRestoreMode::Auto
+        );
+    }
+
     #[test]
     fn terminal_profiles_roundtrip_and_legacy_config_defaults() {
         let legacy: Config = toml::from_str("wrap_code = true").unwrap();

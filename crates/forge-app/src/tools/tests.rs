@@ -2108,6 +2108,47 @@ async fn git_folder_navigation_keeps_diff_and_scroll_including_pending_read() {
 }
 
 #[tokio::test]
+async fn live_diff_line_rejects_old_side_and_stale_snapshot() {
+    let (dir, mut app) = fixture();
+    finish(&mut app).await;
+    app.enter_git_sidebar();
+    finish(&mut app).await;
+    let diff = app.preview_state.file_diff.as_ref().unwrap().clone();
+    let target = dir.path().join(&diff.path);
+    let original = std::fs::read(&target).unwrap();
+    assert!(diff.full_new_lines.is_some());
+    let area = Rect::new(30, 4, 80, 20);
+    app.layout_state.geometry.preview_inner = area;
+    app.preview_state.presentation.preview_scroll = 0;
+    let point = (area.y..area.bottom())
+        .find_map(|y| {
+            let point = ratatui::layout::Position::new(85, y);
+            app.preview_state
+                .new_diff_line_at(area, point)
+                .map(|line| (point, line))
+        })
+        .expect("rendered new-side source line");
+    app.open_live_diff_line(ratatui::layout::Position::new(35, point.0.y));
+    assert_eq!(app.session.activity, ActivityTab::Git);
+    app.preview_state.diff_source = DiffSource::Working(DiffSide::Staged);
+    app.open_live_diff_line(point.0);
+    assert_eq!(app.session.activity, ActivityTab::Git);
+    app.preview_state.diff_source = DiffSource::Working(DiffSide::Unstaged);
+    std::fs::write(&target, "new content from external writer\n").unwrap();
+    app.open_live_diff_line(point.0);
+    assert_eq!(app.session.activity, ActivityTab::Git);
+    assert!(app.session.status.contains("refresh Diff first"));
+    std::fs::write(&target, &original).unwrap();
+    app.open_live_diff_line(point.0);
+    assert_eq!(app.session.activity, ActivityTab::Files);
+    finish(&mut app).await;
+    assert_eq!(app.preview_state.preview.as_ref().unwrap().path, target);
+    assert_eq!(app.preview_state.presentation.preview_scroll, point.1 - 1);
+    assert_eq!(std::fs::read(&target).unwrap(), original);
+    assert!(app.scm.pending_write.is_none());
+}
+
+#[tokio::test]
 async fn open_changed_file_switches_from_git_diff_to_files_view() {
     let (dir, mut app) = fixture();
     finish(&mut app).await;

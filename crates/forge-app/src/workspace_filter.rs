@@ -76,11 +76,7 @@ impl App {
     /// Only an accepted snapshot that changes the effective file scope
     /// may invalidate a status-filtered file list or search index.
     pub(super) fn reconcile_git_scope(&mut self, previous: Option<HashSet<PathBuf>>) {
-        if self
-            .workspace_filter
-            .git_scope(self.scm.status().as_ref())
-            != previous
-        {
+        if self.workspace_filter.git_scope(self.scm.status().as_ref()) != previous {
             self.rebuild_visible_preserving_selection();
             self.invalidate_search_cache();
         }

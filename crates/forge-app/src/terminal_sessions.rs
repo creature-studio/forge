@@ -1,6 +1,20 @@
 //! Owns tab lifecycle; inactive PTYs stay alive but cannot receive focus.
-use super::embedded_terminal::EmbeddedTerminal;
-use std::sync::atomic::Ordering;
+use super::embedded_terminal::{EmbeddedTerminal, RestorableTab};
+use std::{
+    collections::BTreeMap,
+    path::{Path, PathBuf},
+    sync::atomic::Ordering,
+};
+
+/// Panel geometry belongs to the shared terminal panel, not to individual PTYs.
+#[derive(Clone, Default, serde::Serialize, serde::Deserialize)]
+pub(super) struct RestorableGroup {
+    pub(super) tabs: Vec<RestorableTab>,
+    #[serde(default)]
+    pub(super) maximized: bool,
+    #[serde(default)]
+    pub(super) visible: bool,
+}
 
 #[derive(Default)]
 pub(super) struct TerminalSessions {
@@ -8,9 +22,118 @@ pub(super) struct TerminalSessions {
     // lifecycle operations and inactive-session mutation stay here.
     pub(super) active: Option<EmbeddedTerminal>,
     inactive: Vec<EmbeddedTerminal>,
+    dormant: BTreeMap<PathBuf, RestorableGroup>,
 }
 
 impl TerminalSessions {
+    pub(super) fn root_key(root: &Path) -> PathBuf {
+        root.canonicalize().unwrap_or_else(|_| root.to_path_buf())
+    }
+
+    pub(super) fn has_loaded(&self, root: &Path) -> bool {
+        self.dormant.contains_key(&Self::root_key(root))
+    }
+
+    pub(super) fn restore_descriptors(&mut self, root: &Path, mut group: RestorableGroup) {
+        group.tabs.truncate(8);
+        self.dormant.entry(Self::root_key(root)).or_insert(group);
+    }
+
+    pub(super) fn saved_panel_visible(&self, root: &Path) -> bool {
+        self.dormant
+            .get(&Self::root_key(root))
+            .is_some_and(|group| group.visible && !group.tabs.is_empty())
+    }
+
+    pub(super) fn saved_tabs(&self, root: &Path) -> &[RestorableTab] {
+        self.dormant
+            .get(&Self::root_key(root))
+            .map_or(&[], |group| group.tabs.as_slice())
+    }
+
+    pub(super) fn take_saved(&mut self, root: &Path, index: usize) -> Option<RestorableTab> {
+        let tabs = &mut self.dormant.get_mut(&Self::root_key(root))?.tabs;
+        (index < tabs.len()).then(|| tabs.remove(index))
+    }
+
+    pub(super) fn put_saved_back(&mut self, root: &Path, index: usize, tab: RestorableTab) {
+        let tabs = &mut self.dormant.entry(Self::root_key(root)).or_default().tabs;
+        tabs.insert(index.min(tabs.len()), tab);
+    }
+
+    pub(super) fn project_tab_count(&self, root: &Path) -> usize {
+        let root = Self::root_key(root);
+        self.dormant.get(&root).map_or(0, |group| group.tabs.len())
+            + self
+                .inactive
+                .iter()
+                .chain(self.active.iter())
+                .filter(|t| {
+                    t.workspace_origin() == Some(root.as_path()) && !t.ended.load(Ordering::Acquire)
+                })
+                .count()
+    }
+
+    pub(super) fn clear_saved_history(&mut self) {
+        for group in self.dormant.values_mut() {
+            for tab in &mut group.tabs {
+                tab.history = None;
+            }
+        }
+    }
+
+    pub(super) fn clear_saved(&mut self, root: &Path) {
+        self.dormant
+            .entry(Self::root_key(root))
+            .or_default()
+            .tabs
+            .clear();
+    }
+
+    /// All visited project groups, including a prior project whose live PTY
+    /// was closed while another project was displayed.
+    pub(super) fn snapshot_groups(&self, save_history: bool) -> BTreeMap<PathBuf, RestorableGroup> {
+        let mut groups = self.dormant.clone();
+        // Dormant or inactive project groups are not displayed. The active
+        // live panel alone supplies the current visibility.
+        for group in groups.values_mut() {
+            group.visible = false;
+        }
+
+        if !save_history {
+            for group in groups.values_mut() {
+                for tab in &mut group.tabs {
+                    tab.history = None;
+                }
+            }
+        }
+
+        let mut live: Vec<_> = self.inactive.iter().chain(self.active.iter()).collect();
+        live.sort_by_key(|t| t.id);
+        for term in live {
+            if let Some(root) = term.workspace_origin() {
+                let group = groups.entry(root.to_path_buf()).or_default();
+                // Every live tab shares the current panel presentation. Save
+                // the active panel's mode even when it is currently hidden.
+                group.maximized = self
+                    .active
+                    .as_ref()
+                    .map_or(term.maximized, |active| active.maximized);
+                if self
+                    .active
+                    .as_ref()
+                    .is_some_and(|active| active.id == term.id)
+                {
+                    group.visible = term.is_visible() && !term.ended.load(Ordering::Acquire);
+                }
+                if !term.ended.load(Ordering::Acquire) && group.tabs.len() < 8 {
+                    group.tabs.push(term.recovery_descriptor(save_history));
+                }
+            }
+        }
+        groups
+    }
+
     pub(super) fn inactive(&self) -> &[EmbeddedTerminal] {
         &self.inactive
     }
@@ -24,7 +147,17 @@ impl TerminalSessions {
     }
 
     pub(super) fn install(&mut self, mut next: EmbeddedTerminal) {
-        next.maximized = self.active.as_ref().is_some_and(|t| t.maximized);
+        if let Some(root) = next.workspace_origin() {
+            self.dormant.entry(root.to_path_buf()).or_default();
+        }
+        next.maximized = self.active.as_ref().map_or_else(
+            || {
+                next.workspace_origin()
+                    .and_then(|root| self.dormant.get(root))
+                    .is_some_and(|group| group.maximized)
+            },
+            |active| active.maximized,
+        );
         if let Some(mut previous) = self.active.take() {
             if !previous.ended.load(Ordering::Acquire) {
                 previous.set_visible(false);
@@ -85,6 +218,12 @@ impl TerminalSessions {
             return false;
         };
         let maximized = previous.maximized;
+        if let Some(root) = previous.workspace_origin() {
+            self.dormant
+                .entry(root.to_path_buf())
+                .or_default()
+                .maximized = maximized;
+        }
         drop(previous);
         if let Some(mut next) = self.inactive.pop() {
             next.maximized = maximized;

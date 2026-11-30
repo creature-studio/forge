@@ -37,11 +37,37 @@ impl App {
         }
     }
 
+    /// Restore a previously visible panel only at initial workspace startup.
+    /// Respect the existing shell confirmation policy; hidden panels stay dormant.
+    pub(super) fn restore_initial_terminal_panel(&mut self) {
+        if !self.terminals.saved_panel_visible(self.files.root()) {
+            return;
+        }
+        match self.config.terminal_restore {
+            forge_config::TerminalRestoreMode::Auto => self.restore_saved_shells(),
+            forge_config::TerminalRestoreMode::Ask => self.open_saved_terminals_menu(),
+            forge_config::TerminalRestoreMode::Manual => {}
+        }
+    }
+
     fn toggle_terminal_panel(&mut self) {
         let restart = self.terminals.active.as_ref().is_none_or(|term| {
             !term.is_visible() && term.ended.load(std::sync::atomic::Ordering::Acquire)
         });
         if restart {
+            if !self.terminals.saved_tabs(self.files.root()).is_empty() {
+                match self.config.terminal_restore {
+                    forge_config::TerminalRestoreMode::Auto => {
+                        self.restore_saved_shells();
+                        return;
+                    }
+                    forge_config::TerminalRestoreMode::Ask => {
+                        self.open_saved_terminals_menu();
+                        return;
+                    }
+                    forge_config::TerminalRestoreMode::Manual => {}
+                }
+            }
             let was_opened = self.terminals.active.is_some();
             self.open_terminal_tab();
             if was_opened
@@ -64,6 +90,25 @@ impl App {
     }
 
     fn open_terminal_tab(&mut self) {
+        self.open_default_terminal(None);
+    }
+
+    /// An explicit file action chooses only the new PTY's initial directory.
+    /// It does not change the workspace root, selected file or preview.
+    pub(super) fn open_terminal_here(&mut self, path: &Path) {
+        let directory = if path.is_dir() {
+            path
+        } else if path.is_file() {
+            let Some(parent) = path.parent() else { return };
+            parent
+        } else {
+            self.session.status = "Terminal location no longer exists".into();
+            return;
+        };
+        self.open_default_terminal(Some(directory));
+    }
+
+    fn open_default_terminal(&mut self, directory: Option<&Path>) {
         let local;
         let profiles = if let Some(profiles) = &self.shell_profiles {
             profiles
@@ -72,10 +117,18 @@ impl App {
             &local
         };
         match embedded_terminal::shell::resolve_default(&self.config.terminal, profiles) {
-            Ok(profile) => self.open_terminal_with_profile(profile.as_ref()),
+            Ok(mut profile) => {
+                if let (Some(profile), Some(directory)) = (&mut profile, directory) {
+                    // An explicit launch location wins over a profile's default cwd.
+                    profile.cwd = Some(directory.to_path_buf());
+                }
+                self.open_terminal_at(profile.as_ref(), directory);
+            }
             Err(error) => {
                 self.session.status = error.to_string();
-                self.open_shell_profiles(false);
+                if directory.is_none() {
+                    self.open_shell_profiles(false);
+                }
             }
         }
     }
@@ -134,6 +187,12 @@ impl App {
             });
         }
         if !set_default {
+            if !self.terminals.saved_tabs(self.files.root()).is_empty() {
+                items.push(ContextMenuItem {
+                    action: ContextAction::ShowSavedTerminals,
+                    enabled: true,
+                });
+            }
             items.push(ContextMenuItem {
                 action: ContextAction::ShellDefaultMenu,
                 enabled: true,
@@ -218,37 +277,191 @@ impl App {
             "Edit [terminal.profiles] in config.toml; changes reload on save".into();
     }
 
+    /// Only called on an explicit Terminal open. Failure leaves the
+    /// corresponding descriptor dormant; do not loop or silently substitute.
+    fn restore_saved_shells(&mut self) {
+        let root = self.files.root().to_path_buf();
+        let count = self.terminals.saved_tabs(&root).len();
+        let mut index = 0;
+        let mut restored = 0;
+        for _ in 0..count {
+            let Some(tab) = self.terminals.take_saved(&root, index) else {
+                break;
+            };
+            match self.restore_terminal_descriptor(&tab) {
+                Ok(()) => restored += 1,
+                Err(_) => {
+                    self.terminals.put_saved_back(&root, index, tab);
+                    index += 1;
+                }
+            }
+        }
+        if restored != count {
+            self.session.status =
+                format!("Restored {restored}/{count} shells; remaining tabs need attention");
+            self.open_saved_terminals_menu();
+        } else {
+            self.session.status = format!("Restored {restored} terminal shells");
+        }
+    }
+
+    pub(super) fn open_saved_terminals_menu(&mut self) {
+        let root = self.files.root().to_path_buf();
+        let mut items = Vec::new();
+        let mut labels = std::collections::HashMap::new();
+        for (index, tab) in self.terminals.saved_tabs(&root).iter().enumerate() {
+            let action = ContextAction::RestoreTerminal(index);
+            items.push(forge_ui::ContextMenuItem {
+                action,
+                enabled: true,
+            });
+            labels.insert(action, tab.menu_label());
+        }
+        items.push(forge_ui::ContextMenuItem {
+            action: ContextAction::NewTerminalWithoutRestore,
+            enabled: self.terminals.project_tab_count(&root) < 8,
+        });
+        items.push(forge_ui::ContextMenuItem {
+            action: ContextAction::DiscardSavedTerminals,
+            enabled: !labels.is_empty(),
+        });
+        let bar = self.terminal_tab_bar;
+        let x = if bar.width == 0 { 4 } else { bar.x };
+        let y = if bar.height == 0 { 4 } else { bar.bottom() };
+        self.session.context_menu =
+            ContextMenu::new(items, x, y, ContextTarget::SavedTerminals { root });
+        if let Some(menu) = &mut self.session.context_menu {
+            menu.labels = labels;
+        }
+    }
+
+    pub(super) fn apply_saved_terminal_action(&mut self, root: PathBuf, action: ContextAction) {
+        if root != self.files.root() {
+            self.session.status = "Workspace changed; reopen saved terminals".into();
+            return;
+        }
+        match action {
+            ContextAction::NewTerminalWithoutRestore => self.open_terminal_tab(),
+            ContextAction::DiscardSavedTerminals => {
+                self.terminals.clear_saved(&root);
+                self.session.status = "Saved terminal descriptors forgotten".into();
+            }
+            ContextAction::RestoreTerminal(index) => {
+                let Some(tab) = self.terminals.take_saved(&root, index) else {
+                    return;
+                };
+                let result = self.restore_terminal_descriptor(&tab);
+                if let Err(error) = result {
+                    self.terminals.put_saved_back(&root, index, tab);
+                    self.session.status = format!("Cannot restore terminal: {error}");
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn restore_terminal_descriptor(
+        &mut self,
+        tab: &embedded_terminal::RestorableTab,
+    ) -> anyhow::Result<()> {
+        let directory = tab.directory();
+        anyhow::ensure!(
+            directory.is_absolute() && directory.is_dir(),
+            "Saved directory is unavailable"
+        );
+        // A persisted record never provides executable, arguments, or env.
+        // Resolve the exact profile against current user configuration.
+        let profile = if let Some(id) = &tab.profile_id {
+            let mut config = self.config.terminal.clone();
+            config.default_profile = Some(id.clone());
+            let profiles = self
+                .shell_profiles
+                .clone()
+                .unwrap_or_else(|| embedded_terminal::shell::local_profiles(&config));
+            let mut profile = embedded_terminal::shell::resolve_default(&config, &profiles)?
+                .ok_or_else(|| anyhow::anyhow!("Saved profile is unavailable"))?;
+            anyhow::ensure!(&profile.id == id, "Saved profile is unavailable");
+            profile.cwd = Some(directory.to_path_buf());
+            Some(profile)
+        } else {
+            None
+        };
+        anyhow::ensure!(
+            self.open_terminal_with_history(
+                profile.as_ref(),
+                Some(directory),
+                if self.config.terminal_history {
+                    tab.history.as_ref()
+                } else {
+                    None
+                }
+            ),
+            "{}",
+            self.session.status
+        );
+        self.session.status = "Restored terminal (new shell session)".into();
+        Ok(())
+    }
+
     fn open_terminal_with_profile(
         &mut self,
         profile: Option<&embedded_terminal::shell::ShellProfile>,
     ) {
-        if !self.terminals.can_open() {
-            self.session.status = "Terminal limit: 8 tabs (Ctrl+Shift+W closes one)".into();
-            return;
+        self.open_terminal_at(profile, None);
+    }
+
+    fn open_terminal_at(
+        &mut self,
+        profile: Option<&embedded_terminal::shell::ShellProfile>,
+        directory: Option<&Path>,
+    ) -> bool {
+        self.open_terminal_with_history(profile, directory, None)
+    }
+
+    fn open_terminal_with_history(
+        &mut self,
+        profile: Option<&embedded_terminal::shell::ShellProfile>,
+        directory: Option<&Path>,
+        history: Option<&embedded_terminal::HistorySnapshot>,
+    ) -> bool {
+        if !self.terminals.can_open() || self.terminals.project_tab_count(self.files.root()) >= 8 {
+            self.session.status = "Terminal limit: 8 tabs (including saved tabs)".into();
+            return false;
         }
-        let next = if let Some(profile) = profile {
-            embedded_terminal::EmbeddedTerminal::start_with_profile(
-                self.files.root(),
+        let cwd = directory.unwrap_or_else(|| self.files.root());
+        let notify = self.terminal_notify.clone();
+        let next = match (profile, history) {
+            (_, Some(history)) => embedded_terminal::EmbeddedTerminal::start_with_history(
+                cwd,
                 80,
                 12,
-                self.terminal_notify.clone(),
+                notify,
+                profile,
+                Some(history),
+            ),
+            (Some(profile), None) => embedded_terminal::EmbeddedTerminal::start_with_profile(
+                cwd,
+                80,
+                12,
+                notify,
                 Some(profile),
-            )
-        } else {
-            embedded_terminal::EmbeddedTerminal::start(
-                self.files.root(),
-                80,
-                12,
-                self.terminal_notify.clone(),
-            )
+            ),
+            (None, None) => embedded_terminal::EmbeddedTerminal::start(cwd, 80, 12, notify),
         };
         match next {
-            Ok(next) => {
+            Ok(mut next) => {
+                next.assign_workspace(terminal_sessions::TerminalSessions::root_key(
+                    self.files.root(),
+                ));
                 self.terminals.install(next);
                 self.reconcile_terminal_focus();
                 self.session.status = "New terminal tab".into();
+                true
             }
-            Err(error) => self.session.status = format!("Terminal: {error}"),
+            Err(error) => {
+                self.session.status = format!("Terminal: {error}");
+                false
+            }
         }
     }
 
@@ -315,6 +528,12 @@ impl App {
                 }
             }
             TerminalTabAction::ToggleMouseRouting => self.toggle_terminal_mouse_routing(),
+            TerminalTabAction::Search => {
+                if let Some(term) = &mut self.terminals.active {
+                    term.open_search();
+                }
+                self.focus_terminal_input();
+            }
             TerminalTabAction::Help => self.open_terminal_help(),
             TerminalTabAction::Hide => {
                 if let Some(term) = &mut self.terminals.active {
@@ -478,6 +697,35 @@ impl App {
                 return;
             }
             input_router::KeyOwner::Terminal | input_router::KeyOwner::Workspace => {}
+        }
+        // Terminal search is a host overlay inside the existing Terminal owner.
+        // Modal owners have already returned, so it cannot steal dialog input.
+        if owner == input_router::KeyOwner::Terminal {
+            if let Some(term) = &mut self.terminals.active {
+                if key
+                    .modifiers
+                    .contains(KeyModifiers::CONTROL | KeyModifiers::SHIFT)
+                    && matches!(key.code, KeyCode::Char('f' | 'F'))
+                {
+                    term.open_search();
+                    return;
+                }
+                if term.search_open() {
+                    if key
+                        .modifiers
+                        .contains(KeyModifiers::CONTROL | KeyModifiers::SHIFT)
+                        && matches!(key.code, KeyCode::Char('v' | 'V'))
+                    {
+                        if let Ok(text) = arboard::Clipboard::new().and_then(|mut cb| cb.get_text())
+                        {
+                            let _ = term.paste(&text);
+                        }
+                    } else {
+                        term.search_key(key);
+                    }
+                    return;
+                }
+            }
         }
         // Passive Find leaves workspace navigation available.
         if self.preview_state.find.open && matches!(key.code, KeyCode::F(1) | KeyCode::F(2)) {
@@ -1418,6 +1666,23 @@ impl App {
         // Otherwise scroll/drag select in the host and copy on release.
         // Shift always overrides child tracking for host text selection.
         if !modal && terminal_hit == TerminalHit::Body {
+            // Ctrl+right-click is an explicit host action, not the child's
+            // normal click or Ctrl+drag protocol. The menu makes the path
+            // base explicit, especially for historical relative output.
+            if mouse.kind == MouseEventKind::Down(MouseButton::Right)
+                && mouse.modifiers == KeyModifiers::CONTROL
+            {
+                if let Some((path, line, _column)) = self
+                    .terminals
+                    .active
+                    .as_ref()
+                    .and_then(|term| term.location_at(mouse.column, mouse.row))
+                {
+                    self.open_terminal_location_menu(path, line, mouse.column, mouse.row);
+                    return;
+                }
+                // No host target: preserve the existing native mouse route.
+            }
             if let Some(term) = &mut self.terminals.active {
                 match term.mouse(mouse) {
                     Ok(Some(text)) if !text.is_empty() => self.copy_terminal_text(&text),
@@ -1637,7 +1902,11 @@ impl App {
         match mouse.kind {
             MouseEventKind::Down(MouseButton::Right) => {
                 if over_preview && matches!(self.preview_state.preview_mode, PreviewMode::Diff) {
-                    self.open_diff_context_menu(col, row);
+                    if mouse.modifiers == KeyModifiers::CONTROL {
+                        self.open_live_diff_line(point);
+                    } else {
+                        self.open_diff_context_menu(col, row);
+                    }
                 } else if over_list && git {
                     let rows = self.scm_rows();
                     if let Some(RowHit {
@@ -2508,6 +2777,62 @@ changed
         assert_eq!(app.workspace_escape(), input_router::WorkspaceEscape::None);
         app.handle_key(esc());
         assert_eq!(app.tools.marks.git.len(), 1);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn open_terminal_here_uses_explicit_directory_without_navigating_files() {
+        use std::time::{Duration, Instant};
+        let dir = tempfile::tempdir().unwrap();
+        let child = dir.path().join("nested directory");
+        std::fs::create_dir(&child).unwrap();
+        let file = child.join("source.rs");
+        std::fs::write(&file, "fn main() {}").unwrap();
+        let mut app = create_workspace_at(ColorMode::Ansi16, dir.path().to_path_buf());
+        app.config.terminal = forge_config::TerminalConfig::default();
+        app.shell_profiles = None;
+        let root = app.files.root().to_path_buf();
+        let selection = app.files.selected;
+        app.open_terminal_here(&file);
+        assert_eq!(app.files.root(), root);
+        assert_eq!(app.files.selected, selection);
+        assert!(app.preview_state.preview.is_none());
+        let term = app.terminals.active.as_mut().expect("new PTY");
+        term.paste(r#"printf '\033]2;%s\007' "$PWD""#).unwrap();
+        term.send(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE))
+            .unwrap();
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while term.display_title() != child.to_string_lossy() {
+            assert!(
+                Instant::now() < deadline,
+                "PTY cwd title: {}",
+                term.display_title()
+            );
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        // An OSC 7 from a cwd outside the workspace updates only PTY facts.
+        term.paste(r"cd /; printf '\033]7;file:///\007'; sleep 1")
+            .unwrap();
+        term.send(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE))
+            .unwrap();
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while term.reported_cwd().as_deref() != Some(Path::new("/")) {
+            assert!(Instant::now() < deadline, "missing OSC 7 cwd report");
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        let first_id = term.id;
+        assert_eq!(app.files.root(), root);
+        assert_eq!(app.files.selected, selection);
+        assert!(app.preview_state.preview.is_none());
+        app.open_terminal_here(&root);
+        assert_ne!(app.terminals.active.as_ref().unwrap().id, first_id);
+        assert_eq!(app.terminals.inactive().len(), 1);
+        assert_eq!(app.files.root(), root);
+        assert_eq!(app.files.selected, selection);
+        assert!(app.preview_state.preview.is_none());
+        let id = app.terminals.active.as_ref().unwrap().id;
+        app.open_terminal_here(&root.join("missing"));
+        assert_eq!(app.terminals.active.as_ref().unwrap().id, id);
     }
 
     #[tokio::test]

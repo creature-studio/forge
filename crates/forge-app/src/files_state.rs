@@ -20,7 +20,7 @@ pub(super) struct FilesState {
     pub(super) sticky_headers: Vec<usize>,
 }
 
-#[derive(Clone)]
+#[derive(Clone, serde::Serialize, serde::Deserialize)]
 pub(super) struct FileNavigation {
     selected_path: Option<PathBuf>,
     scroll: usize,
@@ -80,10 +80,35 @@ impl FilesState {
 
     pub(super) fn navigation_snapshot(&self) -> FileNavigation {
         FileNavigation {
-            selected_path: self.selected_entry().map(|entry| entry.path.clone()),
-            scroll: self.scroll,
+            selected_path: self
+                .external_anchor
+                .as_ref()
+                .map(|(path, _)| path.clone())
+                .or_else(|| self.selected_entry().map(|entry| entry.path.clone())),
+            scroll: self
+                .external_anchor
+                .as_ref()
+                .map_or(self.scroll, |(_, scroll)| *scroll),
             expanded: self.expanded.clone(),
         }
+    }
+
+    /// Revalidate persisted identities; never restore paths outside this project.
+    pub(super) fn validate_navigation(root: &Path, mut snapshot: FileNavigation) -> FileNavigation {
+        let canonical = root.canonicalize().ok();
+        let valid = |path: &Path| {
+            path.starts_with(root)
+                && canonical
+                    .as_ref()
+                    .is_some_and(|base| path.canonicalize().is_ok_and(|p| p.starts_with(base)))
+        };
+        snapshot.expanded.retain(|p| valid(p) && p.is_dir());
+        if snapshot.expanded.len() > 2048 {
+            snapshot.expanded.clear();
+        }
+        snapshot.selected_path = snapshot.selected_path.filter(|p| valid(p));
+        snapshot.scroll = snapshot.scroll.min(1_000_000);
+        snapshot
     }
 
     pub(super) fn restore_workspace(&mut self, root: PathBuf, restore: Option<&FileNavigation>) {

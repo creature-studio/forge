@@ -674,6 +674,47 @@ mod selection_tests {
         }
     }
 
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn external_refresh_does_not_take_terminal_input_or_change_document() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("source.rs");
+        let other = dir.path().join("unrelated.txt");
+        std::fs::write(&file, "original").unwrap();
+        let mut app = create_workspace_at(ColorMode::Ansi16, dir.path().to_owned());
+        app.config.terminal = forge_config::TerminalConfig::default();
+        app.shell_profiles = None;
+        flush_lists(&mut app).await;
+        app.files.selected = app
+            .files
+            .visible
+            .iter()
+            .position(|row| row.entry.path == file)
+            .unwrap();
+        app.request_preview_for_selection();
+        flush_preview(&mut app).await;
+        app.open_terminal_here(dir.path());
+        let terminal_id = app.terminals.active.as_ref().unwrap().id;
+        let root = app.files.root().to_path_buf();
+        let pane_focus = app.session.focus;
+        assert_eq!(app.typing_owner(), input_router::KeyOwner::Terminal);
+
+        std::fs::write(&other, "external addition").unwrap();
+        app.on_workspace_change(crate::workspace_changes::WorkspaceChange::External {
+            git_metadata_changed: false,
+            changed_paths: vec![other.clone()],
+            overflowed: false,
+        });
+        flush_lists(&mut app).await;
+        assert!(app.files.visible.iter().any(|row| row.entry.path == other));
+        assert_eq!(app.files.root(), root);
+        assert_eq!(app.selected_entry().unwrap().path, file);
+        assert_eq!(app.preview_state.preview.as_ref().unwrap().path, file);
+        assert_eq!(app.session.focus, pane_focus);
+        assert_eq!(app.terminals.active.as_ref().unwrap().id, terminal_id);
+        assert_eq!(app.typing_owner(), input_router::KeyOwner::Terminal);
+    }
+
     #[tokio::test]
     async fn irrelevant_watcher_paths_do_not_re_request_preview() {
         let dir = tempfile::tempdir().unwrap();
