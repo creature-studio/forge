@@ -1572,7 +1572,8 @@ async fn activity_bar_hover_and_search_settings_are_separate_from_terminal_pty()
     click(&mut app, terminal_icon);
     let session_id = app.terminals.active.as_ref().expect("terminal opened").id;
     assert!(app.terminals.active.as_ref().unwrap().is_visible());
-    click(&mut app, terminal_icon);
+    assert!(app.agent_desktop());
+    app.switch_desktop(crate::desktop::Desktop::Files);
     assert!(!app.terminals.active.as_ref().unwrap().is_visible());
     assert_eq!(
         app.terminals.active.as_ref().unwrap().id,

@@ -7,7 +7,6 @@ pub(super) fn draw_workspace_header(
     model: &mut App,
     p: Palette,
 ) {
-    model.layout_header_hits.clear();
     model.desktop_hits.clear();
     let desktop_width = if area.width >= 32 { 15 } else { 0 };
     if desktop_width > 0 {
@@ -39,24 +38,7 @@ pub(super) fn draw_workspace_header(
         area.width.saturating_sub(desktop_width),
         area.height,
     );
-    // Keep the existing one-row header. Dedicated layout controls never
-    // obscure the workspace path/counts and do not change PTY geometry.
-    let custom = model.layout_state.terminal_position() == layout_state::TerminalPosition::Custom;
-    let dock_width = if !model.agent_desktop() && area.width >= 63 {
-        if custom {
-            62
-        } else {
-            43
-        }
-    } else {
-        0
-    };
-    let title_area = Rect::new(
-        area.x,
-        area.y,
-        area.width.saturating_sub(dock_width),
-        area.height,
-    );
+    let title_area = area;
     let rows = Layout::vertical([Constraint::Length(1), Constraint::Min(0)]).split(title_area);
     // The footer owns the branch and upstream divergence. Use the header
     // for complementary workspace counts instead of duplicating or cropping
@@ -101,67 +83,6 @@ pub(super) fn draw_workspace_header(
         branch,
         p,
     );
-    if dock_width > 0 && area.height > 0 {
-        use layout_state::{LayoutHeaderAction, SplitAxis, TerminalPosition};
-        let x = area.right() - dock_width;
-        frame.render_widget(
-            Paragraph::new(" Terminal: ").style(Style::default().fg(p.fg_dim)),
-            Rect::new(x, area.y, 11, 1),
-        );
-        for (offset, width, position, label) in [
-            (11, 8, TerminalPosition::Bottom, " Bottom "),
-            (
-                19,
-                8,
-                TerminalPosition::Right,
-                if area.width + desktop_width < 110 {
-                    " Right* "
-                } else {
-                    " Right  "
-                },
-            ),
-            (27, 7, TerminalPosition::Main, " Tabs  "),
-            (34, 9, TerminalPosition::Custom, " Custom  "),
-        ] {
-            let normal = if model.layout_state.terminal_position() == position {
-                Style::default()
-                    .fg(p.on_accent)
-                    .bg(p.selection)
-                    .add_modifier(Modifier::BOLD)
-            } else {
-                Style::default().fg(p.accent).bg(p.bg)
-            };
-            model.layout_header_hits.draw_text(
-                frame,
-                Rect::new(x + offset, area.y, width, 1),
-                LayoutHeaderAction::Position(position),
-                label,
-                normal,
-                Style::default().fg(p.on_accent).bg(p.accent),
-            );
-        }
-        if custom {
-            let config = model.layout_state.custom();
-            let axis = match config.axis {
-                SplitAxis::Columns => " Cols ",
-                SplitAxis::Rows => " Rows ",
-            };
-            for (offset, width, action, label) in [
-                (43, 6, LayoutHeaderAction::Rotate, axis),
-                (49, 6, LayoutHeaderAction::Swap, " Swap "),
-                (55, 7, LayoutHeaderAction::Reset, " Reset "),
-            ] {
-                model.layout_header_hits.draw_text(
-                    frame,
-                    Rect::new(x + offset, area.y, width, 1),
-                    action,
-                    label,
-                    Style::default().fg(p.accent).bg(p.bg),
-                    Style::default().fg(p.on_accent).bg(p.accent),
-                );
-            }
-        }
-    }
 }
 
 pub(super) fn draw_pane_heading(

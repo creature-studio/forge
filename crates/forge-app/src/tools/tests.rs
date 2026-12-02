@@ -9,6 +9,7 @@ async fn layout_and_terminal_perturbation_preserves_file_git_and_search_state() 
     finish(&mut app).await;
     app.handle_key(KeyEvent::new(KeyCode::F(8), KeyModifiers::NONE));
     let terminal_id = app.terminals.active.as_ref().expect("PTY").id;
+    app.switch_desktop(crate::desktop::Desktop::Files);
     app.open_tools(PanelKind::Files);
     finish(&mut app).await;
 
@@ -42,7 +43,8 @@ async fn layout_and_terminal_perturbation_preserves_file_git_and_search_state() 
     // F8 is owned by the open search modal, not the background terminal.
     app.handle_key(KeyEvent::new(KeyCode::F(8), KeyModifiers::NONE));
     assert_eq!(app.terminals.active.as_ref().unwrap().id, terminal_id);
-    assert!(app.terminals.active.as_ref().unwrap().is_visible());
+    assert!(!app.terminals.active.as_ref().unwrap().is_visible());
+    assert!(!app.agent_desktop());
     assert_eq!(app.files.root(), root);
     assert_eq!(app.selected_entry().map(|e| e.path.clone()), selection);
     assert_eq!(app.scm.branch, branch);
@@ -62,8 +64,12 @@ async fn layout_and_terminal_perturbation_preserves_file_git_and_search_state() 
 
     app.close_tools();
     app.handle_key(KeyEvent::new(KeyCode::F(8), KeyModifiers::NONE));
-    assert!(!app.terminals.active.as_ref().unwrap().is_visible());
+    assert!(app.agent_desktop());
+    assert!(app.terminals.active.as_ref().unwrap().is_visible());
     assert_eq!(app.terminals.active.as_ref().unwrap().id, terminal_id);
+    app.handle_key(KeyEvent::new(KeyCode::F(8), KeyModifiers::NONE));
+    assert!(!app.agent_desktop());
+    assert!(!app.terminals.active.as_ref().unwrap().is_visible());
     assert_eq!(app.scm.status().as_ref().unwrap().entries, git_before);
     assert_eq!(app.selected_entry().map(|e| e.path.clone()), selection);
     assert_eq!(

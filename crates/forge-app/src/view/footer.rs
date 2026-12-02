@@ -998,60 +998,22 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn mouse_clicks_transfer_keyboard_focus_between_terminal_and_workspace() {
-        use crossterm::event::{MouseButton, MouseEvent, MouseEventKind};
+    async fn desktop_switch_transfers_keyboard_focus_without_closing_session() {
         let dir = tempfile::tempdir().unwrap();
         let mut app = create_workspace_at(ColorMode::Ansi16, dir.path().to_owned());
-        app.layout_state
-            .set_terminal_position(crate::layout_state::TerminalPosition::Bottom);
-        app.handle_key(KeyEvent::new(KeyCode::F(8), KeyModifiers::NONE));
-        app.layout_state.geometry.list = Rect::new(0, 2, 26, 20);
-        app.layout_state.geometry.list_inner = Rect::new(1, 3, 24, 18);
-        app.layout_state.geometry.preview = Rect::new(27, 2, 70, 20);
-        app.layout_state.geometry.preview_inner = Rect::new(29, 3, 66, 18);
-        app.layout_state.geometry.files_tab = Rect::new(1, 1, 12, 1);
-        app.layout_state.geometry.git_tab = Rect::new(13, 1, 12, 1);
-        let term = app.terminals.active.as_mut().unwrap();
-        term.area = Rect::new(0, 23, 96, 8);
-        app.terminal_tab_bar = Rect::new(0, 22, 96, 1);
-        let click = |app: &mut App, x, y| {
-            app.handle_mouse(MouseEvent {
-                kind: MouseEventKind::Down(MouseButton::Left),
-                column: x,
-                row: y,
-                modifiers: KeyModifiers::NONE,
-            });
-            app.handle_mouse(MouseEvent {
-                kind: MouseEventKind::Up(MouseButton::Left),
-                column: x,
-                row: y,
-                modifiers: KeyModifiers::NONE,
-            });
-        };
+        app.open_terminal_tab();
+        let id = app.terminals.active.as_ref().unwrap().id;
         assert_eq!(FooterContext::resolve(&app), FooterContext::Terminal);
-        click(&mut app, 4, 5); // Files sidebar
+        app.switch_desktop(crate::desktop::Desktop::Files);
         assert_eq!(FooterContext::resolve(&app), FooterContext::FilesList);
-        assert!(!app.terminals.active.as_ref().unwrap().is_focused());
-        assert!(app.terminals.active.as_ref().unwrap().is_visible());
-        click(&mut app, 35, 6); // Preview pane
-        assert_eq!(FooterContext::resolve(&app), FooterContext::FilesPreview);
-        click(&mut app, 5, 25); // Terminal body
+        assert!(!app.terminals.active.as_ref().unwrap().is_visible());
+        app.switch_desktop(crate::desktop::Desktop::Agent);
         assert_eq!(FooterContext::resolve(&app), FooterContext::Terminal);
-        click(&mut app, 5, 1); // active Files collapses Sidebar
-        assert!(!app.terminals.active.as_ref().unwrap().is_focused());
-        assert_eq!(FooterContext::resolve(&app), FooterContext::FilesPreview);
-        click(&mut app, 5, 1); // second click restores Files Sidebar
-        assert_eq!(FooterContext::resolve(&app), FooterContext::FilesList);
-        click(&mut app, 17, 1); // Switch to Git via tab click
-        assert_eq!(FooterContext::resolve(&app), FooterContext::GitList);
-
-        // No foreground PTY may swallow clicks while an overlay is active.
+        assert_eq!(app.terminals.active.as_ref().unwrap().id, id);
         app.session.help_open = true;
-        app.session.help_area = Rect::new(0, 0, 100, 35);
-        app.terminals.active.as_mut().unwrap().set_focused(false);
-        click(&mut app, 5, 25);
+        app.switch_desktop(crate::desktop::Desktop::Files);
+        assert!(app.agent_desktop());
         assert_eq!(FooterContext::resolve(&app), FooterContext::Help);
-        assert!(!app.terminals.active.as_ref().unwrap().is_focused());
     }
 
     #[tokio::test]

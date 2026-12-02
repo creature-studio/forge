@@ -89,8 +89,20 @@ with tempfile.TemporaryDirectory(prefix="forge-desktops-") as tmp:
         marker("cwd", str(external))
         assert "EXPLORER" not in terminal.capture()
         header(" Files ")
-        wait(lambda s: "EXPLORER" in s and first_line(s) == scrolled and "Terminal:" in s.splitlines()[0], "files after mouse switch")
+        wait(lambda s: "EXPLORER" in s and first_line(s) == scrolled and "Terminal:" not in s.splitlines()[0] and ">_" not in s.splitlines()[1] and "AGENT SESSIONS" not in s, "files after mouse switch")
         assert "beta.txt" in terminal.capture()
+        # F8 returns to the same Agent session, then back to the file desktop.
+        terminal.send(b"\x1b[19~")
+        has("AGENT SESSIONS")
+        shell("printf '%s' \"$DESKTOP_TOKEN\" > " + shlex.quote(str(Path(tmp,"f8-retained"))))
+        marker("f8-retained", "alive")
+        terminal.send(b"\x1b[19~")
+        wait(lambda s: "EXPLORER" in s and first_line(s) == scrolled and "Terminal:" not in s.splitlines()[0] and ">_" not in s.splitlines()[1], "F8 files without terminal")
+        # Hidden session shortcuts cannot close the background shell.
+        terminal.send(b"\x1b[119;6u")
+        header(" Agent ")
+        shell("printf '%s' \"$DESKTOP_TOKEN\" > " + shlex.quote(str(Path(tmp,"not-closed"))))
+        marker("not-closed", "alive")
         print(f"PASS: keyboard + mouse desktop switching; pinned file row {scrolled} retained; shell token and external cwd retained; background work completed")
     finally:
         terminal.close()

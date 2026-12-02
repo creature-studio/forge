@@ -173,11 +173,12 @@ impl App {
             modal: self.modal_owner(),
             find_open: !self.agent_desktop() && self.preview_state.find.open,
             find_active: !self.agent_desktop() && self.preview_state.find.input_active,
-            terminal_focused: self
-                .terminals
-                .active
-                .as_ref()
-                .is_some_and(|t| t.is_visible() && t.is_focused()),
+            terminal_focused: self.agent_desktop()
+                && self
+                    .terminals
+                    .active
+                    .as_ref()
+                    .is_some_and(|t| t.is_visible() && t.is_focused()),
         }
     }
 

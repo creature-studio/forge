@@ -226,7 +226,6 @@ struct App {
     desktop: desktop::DesktopState,
     desktop_hits: HoverTargets<desktop::Desktop>,
     agent_hits: HoverTargets<desktop::AgentAction>,
-    layout_header_hits: HoverTargets<layout_state::LayoutHeaderAction>,
     // Preserve the previous Files preview while the Git tab owns the viewer.
     // A directory selection must not initiate a new preview.
     files_preview: Option<(Option<Preview>, usize, bool, EntryKind)>,
@@ -478,7 +477,7 @@ fn create_workspace(color_mode: ColorMode) -> App {
     if !cfg!(test) {
         app.workspace_storage = workspace_storage::Store::user();
         app.restore_workspace_state();
-        app.restore_initial_terminal_panel();
+        // Saved terminals remain dormant until an explicit Agent/session action.
     }
     app
 }
@@ -507,7 +506,6 @@ fn create_workspace_at(color_mode: ColorMode, cwd: PathBuf) -> App {
         desktop: desktop::DesktopState::default(),
         desktop_hits: HoverTargets::default(),
         agent_hits: HoverTargets::default(),
-        layout_header_hits: HoverTargets::default(),
         files_preview: None,
         session: SessionState {
             status: config_warning.unwrap_or_else(|| format!("palette:{}", color_mode.as_str())),

@@ -2620,6 +2620,10 @@ mod tests {
             &mut term.writer,
             Arc::new(InputWriter::capture(Box::new(Capture(recorded.clone())))),
         );
+        app.change_desktop(crate::desktop::Desktop::Agent);
+        term.assign_workspace(crate::terminal_sessions::TerminalSessions::root_key(
+            dir.path(),
+        ));
         app.terminals.active = Some(term);
         app.handle_key(KeyEvent::new(
             KeyCode::Char('f'),
@@ -2720,6 +2724,10 @@ mod tests {
             &mut term.writer,
             Arc::new(InputWriter::capture(Box::new(Capture(recorded.clone())))),
         );
+        app.change_desktop(crate::desktop::Desktop::Agent);
+        term.assign_workspace(crate::terminal_sessions::TerminalSessions::root_key(
+            dir.path(),
+        ));
         app.terminals.active = Some(term);
 
         // Forge cannot infer the child's own selection state. Let Codex (or

@@ -38,88 +38,34 @@ impl App {
         }
     }
 
-    /// Restore a previously visible panel only at initial workspace startup.
-    /// Respect the existing shell confirmation policy; hidden panels stay dormant.
-    pub(super) fn restore_initial_terminal_panel(&mut self) {
-        if !self.terminals.saved_panel_visible(self.files.root()) {
-            return;
-        }
-        match self.config.terminal_restore {
-            forge_config::TerminalRestoreMode::Auto => self.restore_saved_shells(),
-            forge_config::TerminalRestoreMode::Ask => self.open_saved_terminals_menu(),
-            forge_config::TerminalRestoreMode::Manual => {}
-        }
-    }
-
     fn toggle_terminal_panel(&mut self) {
-        if self.agent_desktop() {
-            if self.agent_session_ids().is_empty() {
-                self.open_terminal_tab();
-            } else {
-                self.select_agent_session();
-            }
+        if self.agent_desktop()
+            && self
+                .terminals
+                .active
+                .as_ref()
+                .is_some_and(|t| t.is_visible())
+        {
+            self.switch_desktop(desktop::Desktop::Files);
             return;
         }
-        if let Some(detached) = self.detached_terminal_id() {
-            if self.main_terminal_id().is_some()
-                && self
-                    .terminals
-                    .active
-                    .as_ref()
-                    .is_some_and(|term| term.id != detached && term.is_focused())
-            {
-                self.focus_workspace_input();
-            } else if let Some(id) = self.main_terminal_id().or_else(|| {
-                self.terminal_tab_group()
-                    .items
-                    .iter()
-                    .find_map(|item| match item.key {
-                        tab_group::TabKey::Terminal(id) if id != detached => Some(id),
-                        _ => None,
-                    })
-            }) {
-                self.activate_terminal_tab(id);
-            } else {
-                self.open_terminal_tab();
+        if !self.agent_desktop() {
+            self.switch_desktop(desktop::Desktop::Agent);
+            if !self.agent_desktop() {
+                return;
             }
-            return;
         }
-        let restart = self.terminals.active.as_ref().is_none_or(|term| {
-            !term.is_visible() && term.ended.load(std::sync::atomic::Ordering::Acquire)
-        });
-        if restart {
-            if !self.terminals.saved_tabs(self.files.root()).is_empty() {
-                match self.config.terminal_restore {
-                    forge_config::TerminalRestoreMode::Auto => {
-                        self.restore_saved_shells();
-                        return;
-                    }
-                    forge_config::TerminalRestoreMode::Ask => {
-                        self.open_saved_terminals_menu();
-                        return;
-                    }
-                    forge_config::TerminalRestoreMode::Manual => {}
-                }
+        if !self.agent_session_ids().is_empty() {
+            self.select_agent_session();
+        } else if !self.terminals.saved_tabs(self.files.root()).is_empty() {
+            match self.config.terminal_restore {
+                forge_config::TerminalRestoreMode::Auto => self.restore_saved_shells(),
+                forge_config::TerminalRestoreMode::Ask => self.open_saved_terminals_menu(),
+                forge_config::TerminalRestoreMode::Manual => self.open_terminal_tab(),
             }
-            let was_opened = self.terminals.active.is_some();
+        } else {
             self.open_terminal_tab();
-            if was_opened
-                && self
-                    .terminals
-                    .active
-                    .as_ref()
-                    .is_some_and(|t| t.is_visible())
-            {
-                self.session.status = "Terminal restarted".into();
-            }
-        } else if let Some(term) = &mut self.terminals.active {
-            if term.is_visible() {
-                term.set_visible(false);
-            } else {
-                term.activate();
-            }
         }
-        self.reconcile_terminal_focus();
     }
 
     pub(super) fn open_terminal_tab(&mut self) {
@@ -142,6 +88,12 @@ impl App {
     }
 
     fn open_default_terminal(&mut self, directory: Option<&Path>) {
+        if !self.agent_desktop() {
+            self.switch_desktop(desktop::Desktop::Agent);
+            if !self.agent_desktop() {
+                return;
+            }
+        }
         let local;
         let profiles = if let Some(profiles) = &self.shell_profiles {
             profiles
@@ -167,6 +119,12 @@ impl App {
     }
 
     pub(super) fn open_shell_profiles(&mut self, set_default: bool) {
+        if !set_default && !self.agent_desktop() {
+            self.switch_desktop(desktop::Desktop::Agent);
+            if !self.agent_desktop() {
+                return;
+            }
+        }
         use std::sync::{Arc, Mutex};
         if self.shell_profiles.is_none() && self.shell_discovery.is_none() {
             let result = Arc::new(Mutex::new(None));
@@ -535,8 +493,14 @@ impl App {
     }
 
     pub(super) fn activate_terminal_tab(&mut self, id: u64) {
-        if self.agent_desktop() && !self.agent_session_ids().contains(&id) {
+        if !self.agent_session_ids().contains(&id) {
             return;
+        }
+        if !self.agent_desktop() {
+            self.switch_desktop(desktop::Desktop::Agent);
+            if !self.agent_desktop() {
+                return;
+            }
         }
         self.terminals.activate(id);
         self.reconcile_terminal_focus();
@@ -923,7 +887,7 @@ impl App {
                 }
                 KeyCode::Char('W' | 'w')
                     if self.terminals.active.as_ref().is_some_and(|t| {
-                        !self.agent_desktop() || self.agent_session_ids().contains(&t.id)
+                        self.agent_desktop() && self.agent_session_ids().contains(&t.id)
                     }) =>
                 {
                     self.close_terminal_tab();
@@ -939,15 +903,17 @@ impl App {
                     self.toggle_terminal_mouse_routing();
                     return;
                 }
-                KeyCode::Left if self.terminals.active.is_some() => {
+                KeyCode::Left if self.agent_desktop() && self.terminals.active.is_some() => {
                     self.switch_terminal_tab(true);
                     return;
                 }
-                KeyCode::Right if self.terminals.active.is_some() => {
+                KeyCode::Right if self.agent_desktop() && self.terminals.active.is_some() => {
                     self.switch_terminal_tab(false);
                     return;
                 }
-                KeyCode::Char('C' | 'c') if self.terminals.active.is_some() => {
+                KeyCode::Char('C' | 'c')
+                    if self.agent_desktop() && self.terminals.active.is_some() =>
+                {
                     let selected = self
                         .terminals
                         .active
@@ -1039,19 +1005,21 @@ impl App {
             self.toggle_terminal_panel();
             return;
         }
-        if let Some(term) = &mut self.terminals.active {
-            if term.is_visible() && term.is_focused() {
-                // Ctrl+Shift+Tab returns focus to Forge without hiding PTY.
-                if key.code == KeyCode::BackTab && key.modifiers.contains(KeyModifiers::CONTROL) {
-                    term.set_focused(false);
-                } else if let Err(error) = term.send(key) {
-                    self.session.status = format!("Terminal input failed: {error}");
-                    term.set_focused(false);
+        if self.agent_desktop() {
+            if let Some(term) = &mut self.terminals.active {
+                if term.is_visible() && term.is_focused() {
+                    // Ctrl+Shift+Tab returns focus to Forge without hiding PTY.
+                    if key.code == KeyCode::BackTab && key.modifiers.contains(KeyModifiers::CONTROL)
+                    {
+                        term.set_focused(false);
+                    } else if let Err(error) = term.send(key) {
+                        self.session.status = format!("Terminal input failed: {error}");
+                        term.set_focused(false);
+                    }
+                    return;
                 }
-                return;
             }
         }
-
         if self.agent_desktop() {
             // The desktop has no file or Git selection to act on.
             return;
@@ -1664,7 +1632,6 @@ impl App {
             self.desktop_hits.hover_at(mouse.column, mouse.row);
             self.agent_hits.hover_at(mouse.column, mouse.row);
             self.workspace_tab_hits.hover_at(mouse.column, mouse.row);
-            self.layout_header_hits.hover_at(mouse.column, mouse.row);
             self.terminal_tab_hits.hover_at(mouse.column, mouse.row);
             self.activity_hits.hover_at(mouse.column, mouse.row);
             self.commit_file_links.hover_at(mouse.column, mouse.row);
@@ -1792,36 +1759,6 @@ impl App {
             self.session.activity_pressed = None;
         }
         if !modal {
-            if let Some(action) = self.layout_header_hits.action_at(mouse.column, mouse.row) {
-                if matches!(mouse.kind, MouseEventKind::Down(MouseButton::Left)) {
-                    let layout_state::LayoutHeaderAction::Position(position) = action else {
-                        self.layout_state.edit_custom(action);
-                        return;
-                    };
-                    if position != self.layout_state.terminal_position() {
-                        self.clear_detached_terminal();
-                    }
-                    self.layout_state.set_terminal_position(position);
-                    if position != layout_state::TerminalPosition::Main
-                        && !self
-                            .terminals
-                            .active
-                            .as_ref()
-                            .is_some_and(|t| t.is_visible())
-                    {
-                        self.toggle_terminal_panel();
-                    }
-                    self.session.status = match position {
-                        layout_state::TerminalPosition::Bottom => "Terminal dock: bottom".into(),
-                        layout_state::TerminalPosition::Main => "Terminal in workspace tabs".into(),
-                        layout_state::TerminalPosition::Custom => "Custom layout".into(),
-                        layout_state::TerminalPosition::Right => {
-                            "Terminal dock: right (bottom on narrow screens)".into()
-                        }
-                    };
-                }
-                return;
-            }
             if let Some(action) = self.workspace_tab_hits.action_at(mouse.column, mouse.row) {
                 if matches!(mouse.kind, MouseEventKind::Down(MouseButton::Left)) {
                     match action {
@@ -3082,31 +3019,30 @@ changed
     }
 
     #[tokio::test]
-    async fn passive_file_find_does_not_steal_terminal_escape() {
+    async fn files_find_is_preserved_and_cannot_steal_agent_escape() {
         let dir = tempfile::tempdir().unwrap();
         let mut app = create_workspace_at(ColorMode::Ansi16, dir.path().to_path_buf());
-        app.handle_key(KeyEvent::new(KeyCode::F(8), KeyModifiers::NONE));
         app.preview_state.find.open = true;
-        app.preview_state.find.input_active = false;
+        app.focus_find_input();
+        app.switch_desktop(desktop::Desktop::Agent);
+        app.open_terminal_tab();
         assert_eq!(app.key_owner(esc()), input_router::KeyOwner::Terminal);
         app.handle_key(esc());
-        assert!(
-            app.preview_state.find.open,
-            "passive Find must not receive PTY Esc"
-        );
-        app.preview_state.find.input_active = true;
+        assert!(app.preview_state.find.open);
+        app.switch_desktop(desktop::Desktop::Files);
         assert_eq!(app.key_owner(esc()), input_router::KeyOwner::Find);
         app.handle_key(esc());
         assert!(!app.preview_state.find.open);
     }
 
     #[tokio::test]
-    async fn preview_and_scrollbar_capture_survive_drag_into_terminal() {
+    async fn preview_and_scrollbar_capture_ignore_hidden_terminal_and_cancel_on_switch() {
         let dir = tempfile::tempdir().unwrap();
         let mut app = create_workspace_at(ColorMode::Ansi16, dir.path().to_path_buf());
         app.layout_state
             .set_terminal_position(crate::layout_state::TerminalPosition::Bottom);
         app.handle_key(KeyEvent::new(KeyCode::F(8), KeyModifiers::NONE));
+        app.switch_desktop(desktop::Desktop::Files);
         let preview = Rect::new(30, 2, 60, 15);
         let terminal = Rect::new(30, 20, 60, 10);
         app.terminals.active.as_mut().unwrap().area = terminal;
@@ -3153,7 +3089,7 @@ changed
         // A new press supersedes a lost release and transfers focus exactly once.
         app.handle_mouse(event(down, 36, 5));
         assert!(app.preview_state.presentation.selection.is_dragging());
-        app.handle_mouse(event(down, 36, 25));
+        app.switch_desktop(desktop::Desktop::Agent);
         assert!(!app.preview_state.presentation.selection.is_dragging());
         assert_eq!(app.typing_owner(), input_router::KeyOwner::Terminal);
         app.handle_mouse(event(up, 36, 25));
@@ -3629,22 +3565,30 @@ changed
     }
 
     #[tokio::test]
-    async fn command_palette_alias_overrides_terminal_only_for_registered_chord() {
+    async fn command_palette_alias_is_scoped_to_files_desktop() {
         let root = tempfile::tempdir().unwrap();
         let mut app = create_workspace_at(ColorMode::Ansi16, root.path().to_path_buf());
         app.handle_key(KeyEvent::new(KeyCode::F(8), KeyModifiers::NONE));
+        let id = app.terminals.active.as_ref().unwrap().id;
         assert!(app.terminals.active.as_ref().unwrap().is_focused());
         for letter in ['p', 'P'] {
-            app.handle_key(KeyEvent::new(
+            let key = KeyEvent::new(
                 KeyCode::Char(letter),
                 KeyModifiers::CONTROL | KeyModifiers::SHIFT,
-            ));
+            );
+            app.handle_key(key);
+            assert!(app.tools.panel.is_none());
+            app.switch_desktop(desktop::Desktop::Files);
+            app.handle_key(key);
             assert!(matches!(
                 app.tools.panel.as_ref().map(|p| &p.kind),
                 Some(tools::PanelKind::Commands)
             ));
             app.handle_key(esc());
             assert!(app.tools.panel.is_none());
+            assert!(!app.terminals.active.as_ref().unwrap().is_visible());
+            app.switch_desktop(desktop::Desktop::Agent);
+            assert_eq!(app.terminals.active.as_ref().unwrap().id, id);
             assert!(app.terminals.active.as_ref().unwrap().is_focused());
         }
     }
@@ -3698,47 +3642,25 @@ changed
     }
 
     #[tokio::test]
-    async fn find_terminal_pointer_handoff_has_one_typing_owner() {
+    async fn find_and_agent_desktops_have_one_typing_owner() {
         let dir = tempfile::tempdir().unwrap();
         let mut app = create_workspace_at(ColorMode::Ansi16, dir.path().to_owned());
-        app.handle_key(KeyEvent::new(KeyCode::F(8), KeyModifiers::NONE));
+        app.open_terminal_tab();
         let id = app.terminals.active.as_ref().unwrap().id;
-        app.terminals.active.as_mut().unwrap().area = Rect::new(0, 24, 100, 10);
-        app.layout_state.geometry.file_find_rect = Rect::new(40, 2, 35, 4);
+        app.switch_desktop(desktop::Desktop::Files);
         app.preview_state.find.open = true;
         app.focus_find_input();
         assert_eq!(app.typing_owner(), input_router::KeyOwner::Find);
-        assert!(!app.terminals.active.as_ref().unwrap().is_focused());
         assert!(app.handle_paste("needle"));
-
-        let click = |column, row| MouseEvent {
-            kind: MouseEventKind::Down(MouseButton::Left),
-            column,
-            row,
-            modifiers: KeyModifiers::NONE,
-        };
-        app.handle_mouse(click(10, 26));
+        app.switch_desktop(desktop::Desktop::Agent);
         assert_eq!(app.typing_owner(), input_router::KeyOwner::Terminal);
-        assert!(app.preview_state.find.open);
-        assert!(!app.preview_state.find.input_active);
         assert!(app.handle_paste("terminal-only"));
         assert_eq!(app.preview_state.find.query, "needle");
-        app.handle_mouse(MouseEvent {
-            kind: MouseEventKind::Up(MouseButton::Left),
-            ..click(10, 26)
-        });
-
-        app.handle_mouse(click(45, 3));
+        app.switch_desktop(desktop::Desktop::Files);
         assert_eq!(app.typing_owner(), input_router::KeyOwner::Find);
         assert!(!app.terminals.active.as_ref().unwrap().is_focused());
         assert!(app.handle_paste("-again"));
         assert_eq!(app.preview_state.find.query, "needle-again");
-        assert_eq!(app.terminals.active.as_ref().unwrap().id, id);
-        app.activity_action(ActivityAction::Terminal);
-        assert!(!app.terminals.active.as_ref().unwrap().is_visible());
-        app.activity_action(ActivityAction::Terminal);
-        assert_eq!(app.typing_owner(), input_router::KeyOwner::Terminal);
-        assert!(!app.preview_state.find.input_active);
         assert_eq!(app.terminals.active.as_ref().unwrap().id, id);
     }
 
@@ -3763,14 +3685,17 @@ changed
     }
 
     #[tokio::test]
-    async fn file_find_takes_esc_before_focused_terminal() {
+    async fn files_escape_never_reaches_hidden_terminal() {
         let dir = tempfile::tempdir().unwrap();
         let mut app = create_workspace_at(ColorMode::Ansi16, dir.path().to_owned());
-        app.handle_key(KeyEvent::new(KeyCode::F(8), KeyModifiers::NONE));
+        app.open_terminal_tab();
+        let id = app.terminals.active.as_ref().unwrap().id;
+        app.switch_desktop(desktop::Desktop::Files);
         app.preview_state.find.open = true;
-        app.preview_state.find.input_active = true;
+        app.focus_find_input();
         app.handle_key(esc());
         assert!(!app.preview_state.find.open);
-        assert!(app.terminals.active.as_ref().unwrap().is_visible());
+        assert!(!app.terminals.active.as_ref().unwrap().is_visible());
+        assert_eq!(app.terminals.active.as_ref().unwrap().id, id);
     }
 }

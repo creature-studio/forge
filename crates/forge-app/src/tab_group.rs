@@ -128,21 +128,9 @@ impl App {
         self.tab_interaction.drag = None;
     }
 
-    pub(super) fn reconcile_desktop_split(&mut self) {
-        if self.tab_interaction.detached.is_some() && self.detached_terminal_id().is_none() {
-            self.clear_detached_terminal();
-            self.layout_state
-                .set_terminal_position(layout_state::TerminalPosition::Main);
-        }
-    }
-
     pub(super) fn detached_terminal_id(&self) -> Option<u64> {
-        if self.agent_desktop() {
-            return None;
-        }
-        self.tab_interaction
-            .detached
-            .filter(|id| self.terminals.get(*id).is_some())
+        // Reserved for a future independent split in the Agent desktop.
+        None
     }
 
     pub(super) fn main_terminal_id(&self) -> Option<u64> {
@@ -371,9 +359,8 @@ impl App {
     }
 
     pub(super) fn terminals_in_main_group(&self) -> bool {
-        !self.agent_desktop()
-            && (self.layout_state.terminal_position() == layout_state::TerminalPosition::Main
-                || self.detached_terminal_id().is_some())
+        // Documents and PTYs are now presented on separate desktops.
+        false
     }
 
     pub(super) fn terminal_tab_group(&self) -> TabGroup {

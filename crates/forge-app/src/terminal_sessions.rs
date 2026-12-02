@@ -39,12 +39,6 @@ impl TerminalSessions {
         self.dormant.entry(Self::root_key(root)).or_insert(group);
     }
 
-    pub(super) fn saved_panel_visible(&self, root: &Path) -> bool {
-        self.dormant
-            .get(&Self::root_key(root))
-            .is_some_and(|group| group.visible && !group.tabs.is_empty())
-    }
-
     pub(super) fn saved_tabs(&self, root: &Path) -> &[RestorableTab] {
         self.dormant
             .get(&Self::root_key(root))

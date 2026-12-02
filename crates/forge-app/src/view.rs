@@ -524,20 +524,16 @@ pub fn Workspace(props: &mut WorkspaceProps, mut hooks: Hooks) -> impl Into<AnyE
         terminal_size.1
     };
     let agent_desktop = model.agent_desktop();
-    let detached = model.detached_terminal_id().is_some();
-    let terminal_open = detached
-        || model
-            .terminals
-            .active
-            .as_ref()
-            .is_some_and(|t| t.is_visible());
-    let main_terminal = model.main_terminal_id().is_some();
+    let detached = false;
+    let terminal_open = false;
+    let main_terminal = false;
     let focus = if main_terminal {
         PaneFocus::Preview
     } else {
         focus
     };
-    let terminal_maximized = !detached
+    let terminal_maximized = agent_desktop
+        && !detached
         && model
             .terminals
             .active
@@ -577,7 +573,6 @@ pub fn Workspace(props: &mut WorkspaceProps, mut hooks: Hooks) -> impl Into<AnyE
         model.workspace_tab_hits.clear();
         model.desktop_hits.clear();
         model.agent_hits.clear();
-        model.layout_header_hits.clear();
         model.terminal_tab_hits.clear();
         model.terminal_tab_bar = Rect::default();
         model.tab_interaction.clear_rendered();
@@ -1565,7 +1560,7 @@ impl Component for NativePane {
                 if model.agent_desktop() {
                     drawer.frame.render_widget(
                         Paragraph::new(
-                            " Alt+Shift+Left: Files  |  F8: Session  |  + New  |  Alt+1..8: Switch",
+                            " Alt+Shift+Left / F8: Files  |  + New  |  Alt+1..8: Switch",
                         )
                         .style(Style::default().fg(self.palette.fg_dim)),
                         area,

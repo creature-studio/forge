@@ -232,21 +232,7 @@ impl App {
         }
         // Independently persist all visited PTY groups, never move a live
         // terminal to the currently visible project's identity.
-        let mut groups = self.terminals.snapshot_groups(self.config.terminal_history);
-        if let Some(saved) = self.desktop.files {
-            for group in groups.values_mut() {
-                group.visible = false;
-            }
-            if let Some(term) = saved.terminal.and_then(|id| self.terminals.get(id)) {
-                if let Some(root) = term.workspace_origin() {
-                    if let Some(group) = groups.get_mut(root) {
-                        group.visible =
-                            saved.visible && !term.ended.load(std::sync::atomic::Ordering::Acquire);
-                        group.maximized = saved.maximized;
-                    }
-                }
-            }
-        }
+        let groups = self.terminals.snapshot_groups(self.config.terminal_history);
         for (root, group) in groups {
             if let Err(error) = store
                 .claim(&root)

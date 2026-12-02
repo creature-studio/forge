@@ -18,10 +18,6 @@ pub(super) enum AgentAction {
 
 #[derive(Clone, Copy)]
 pub(super) struct FilesPresentation {
-    pub(super) terminal: Option<u64>,
-    pub(super) visible: bool,
-    pub(super) focused: bool,
-    pub(super) maximized: bool,
     focus: PaneFocus,
     find_active: bool,
 }
@@ -132,18 +128,12 @@ impl App {
         self.terminal_tab_bar = ratatui::layout::Rect::default();
         self.terminal_tab_hits.clear();
         self.workspace_tab_hits.clear();
-        self.layout_header_hits.clear();
         self.desktop_hits.clear();
         self.agent_hits.clear();
         self.activity_hits.clear();
         self.tab_interaction.clear_rendered();
         if desktop == Desktop::Agent {
-            let term = self.terminals.active.as_ref();
             self.desktop.files = Some(FilesPresentation {
-                terminal: term.map(|t| t.id),
-                visible: term.is_some_and(|t| t.is_visible()),
-                focused: term.is_some_and(|t| t.is_focused()),
-                maximized: term.is_some_and(|t| t.maximized),
                 focus: self.session.focus,
                 find_active: self.preview_state.find.input_active,
             });
@@ -167,22 +157,17 @@ impl App {
             self.desktop.active = Desktop::Files;
             self.desktop.project_key = None;
             if let Some(saved) = self.desktop.files.take() {
-                let restored = saved
-                    .terminal
-                    .filter(|id| self.terminals.get(*id).is_some());
-                if let Some(id) = restored {
-                    self.terminals.activate(id);
-                }
-                if let Some(term) = &mut self.terminals.active {
-                    term.set_visible(restored.is_some() && saved.visible);
-                    term.set_focused(restored.is_some() && saved.focused);
-                    term.maximized = restored.is_some() && saved.maximized;
-                }
                 self.session.focus = saved.focus;
                 self.preview_state.find.input_active =
                     saved.find_active && self.preview_state.find.open;
             }
-            self.reconcile_desktop_split();
+            // Files never owns a terminal view or keyboard focus. The session
+            // remains alive and selected for the next Agent desktop visit.
+            if let Some(term) = &mut self.terminals.active {
+                term.set_visible(false);
+                term.maximized = false;
+            }
+            self.clear_detached_terminal();
         }
     }
 }

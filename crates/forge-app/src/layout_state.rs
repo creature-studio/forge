@@ -113,9 +113,9 @@ pub(super) struct WorkspaceSplit {
     pub(super) terminal_size: u16,
 }
 
+#[cfg(test)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum LayoutHeaderAction {
-    Position(TerminalPosition),
     Rotate,
     Swap,
     Reset,
@@ -183,10 +183,12 @@ impl LayoutState {
         self.custom.terminal_first = terminal_first;
     }
 
+    #[cfg(test)]
     pub(super) fn custom(&self) -> CustomLayout {
         self.custom
     }
 
+    #[cfg(test)]
     pub(super) fn edit_custom(&mut self, action: LayoutHeaderAction) {
         self.splitter.cancel();
         match action {
@@ -198,7 +200,6 @@ impl LayoutState {
             }
             LayoutHeaderAction::Swap => self.custom.terminal_first = !self.custom.terminal_first,
             LayoutHeaderAction::Reset => self.custom = CustomLayout::default(),
-            LayoutHeaderAction::Position(_) => {}
         }
     }
 

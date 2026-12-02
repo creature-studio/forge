@@ -422,28 +422,23 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn docking_keeps_live_tab_identity_and_focus() {
+    async fn agent_toolbar_has_no_docking_controls_and_preserves_session() {
         let dir = tempfile::tempdir().unwrap();
         let mut app = create_workspace_at(ColorMode::Ansi16, dir.path().to_owned());
-        app.layout_state
-            .set_terminal_position(crate::layout_state::TerminalPosition::Bottom);
-        app.handle_key(KeyEvent::new(KeyCode::F(8), KeyModifiers::NONE));
+        app.open_terminal_tab();
         let id = app.terminals.active.as_ref().unwrap().id;
-        let focus = app.terminals.active.as_ref().unwrap().is_focused();
-        paint(&mut app, 120);
-        click(&mut app, TerminalTabAction::TogglePosition);
-        assert_eq!(
-            app.layout_state.terminal_position(),
-            layout_state::TerminalPosition::Right
-        );
-        assert_eq!(app.terminals.active.as_ref().unwrap().id, id);
-        assert_eq!(app.terminals.active.as_ref().unwrap().is_focused(), focus);
-        paint(&mut app, 44);
-        click(&mut app, TerminalTabAction::TogglePosition);
-        assert_eq!(
-            app.layout_state.terminal_position(),
-            layout_state::TerminalPosition::Bottom
-        );
+        for width in [120, 44] {
+            paint(&mut app, width);
+            assert!(!app
+                .terminal_tab_hits
+                .iter()
+                .any(|(_, a)| *a == TerminalTabAction::TogglePosition));
+            assert_eq!(app.terminals.active.as_ref().unwrap().id, id);
+            assert!(app.terminals.active.as_ref().unwrap().is_focused());
+        }
+        app.switch_desktop(crate::desktop::Desktop::Files);
+        assert!(!app.terminals.active.as_ref().unwrap().is_visible());
+        app.switch_desktop(crate::desktop::Desktop::Agent);
         assert_eq!(app.terminals.active.as_ref().unwrap().id, id);
     }
 
@@ -794,7 +789,11 @@ mod tests {
         assert_ne!(app.terminals.active.as_ref().unwrap().id, first);
         assert_eq!(app.terminals.inactive().len(), 1);
         paint(&mut app, 95);
-        click(&mut app, TerminalTabAction::Hide);
+        assert!(!app
+            .terminal_tab_hits
+            .iter()
+            .any(|(_, a)| *a == TerminalTabAction::Hide));
+        app.switch_desktop(crate::desktop::Desktop::Files);
         assert!(!app.terminals.active.as_ref().unwrap().is_visible());
     }
 

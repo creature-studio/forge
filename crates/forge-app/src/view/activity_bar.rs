@@ -32,16 +32,7 @@ pub(super) fn draw_activity_bar(frame: &mut Frame<'_>, area: Rect, model: &mut A
             model.session.activity == ActivityTab::Git && model.layout_state.sidebar_visible(),
         ),
         (ActivityAction::Search, ActivityIcon::Search, 5, false),
-        (
-            ActivityAction::Terminal,
-            ActivityIcon::Terminal,
-            7,
-            model
-                .terminals
-                .active
-                .as_ref()
-                .is_some_and(|t| t.is_visible()),
-        ),
+        (ActivityAction::Terminal, ActivityIcon::Terminal, 7, false),
     ];
     let settings_y = area.bottom().saturating_sub(2);
     for (action, icon, offset, active) in entries {

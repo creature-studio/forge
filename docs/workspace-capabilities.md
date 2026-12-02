@@ -6,15 +6,15 @@
 
 Git 变更文件可以按 `o`、双击，或在 Git/Diff 右键菜单选择 **Open file in Files**，跳转到 Files 文件树并加载工作区版本；单击仍显示 Diff，缺失文件不会创建。Git CHANGES 目录或 Files 目录的 **Discard changes…** 只覆盖范围内的已跟踪未暂存改动，并列出文件等待确认；未跟踪、冲突以及已暂存内容保留。
 
-顶部 **Files / Agent** 是同一项目内的桌面切换（`Alt+Shift+Left/Right`，支持时也可用 `Alt+Shift+1/2`）。Files 保留原来的文件、Git、Tab 与布局；Agent 使用专注会话的全宽终端视图，列出当前项目拥有的实时 PTY 会话。切换不会创建进程、改变项目根目录或中断后台任务；+ / F8 可显式新建会话，▾ 可选择配置的 Shell profile（包括用户配置的 Agent 启动命令）。Agent 中 Ctrl+右键打开有效项目文件位置时返回 Files。编辑器、模态对话框和进行中的写入暂时阻止桌面切换。关闭 Terminal Tab 仍会结束对应会话。桌面选择和每项目最近 Agent 会话目前仅在本次运行中保存，重启默认进入 Files；既有布局与终端恢复规则不变。Agent 桌面在宽度至少 80 列时显示会话侧栏，按明确启动的 CLI 可执行文件区分 AGENTS / SHELLS，不根据 OSC 标题或输出猜测。+ New agent / profile 打开现有启动配置选择器，自动发现 PATH 中的 Codex、Claude Code、OpenCode（Windows 脚本包装器可通过配置启动）；+ New shell 启动默认 Shell。普通 Shell 内手工执行 Agent 不会被自动重新分类。Review changes 显示项目 Git 变更数量并跳转 Files 的 Git 审查，不将修改归因于特定 Agent。已识别的 Agent 配置即使在 Auto 恢复模式也需要明确选择恢复；恢复是新进程，不是恢复模型上下文。暂无独立 Agent 协议状态、任务完成检测、上下文传递或用户自定义桌面。
+顶部 **Files / Agent** 是同一项目内的桌面切换（`Alt+Shift+Left/Right`，支持时也可用 `Alt+Shift+1/2`）。Files 只显示文件、Git、文档 Tab 和搜索，不展示 Terminal；Agent 使用专注会话的终端视图，列出当前项目拥有的实时 PTY 会话。切换不会创建进程、改变项目根目录或中断后台任务；+ 可显式新建会话；F8 从 Files 跳转 Agent（没有会话时按恢复策略打开），在有活动会话的 Agent 中返回 Files，▾ 可选择配置的 Shell profile（包括用户配置的 Agent 启动命令）。Agent 中 Ctrl+右键打开有效项目文件位置时返回 Files。编辑器、模态对话框和进行中的写入暂时阻止桌面切换。关闭 Terminal Tab 仍会结束对应会话。桌面选择和每项目最近 Agent 会话目前仅在本次运行中保存，重启默认进入 Files；已保存的终端启动时保持休眠，在显式打开会话时按恢复策略处理。Agent 桌面在宽度至少 80 列时显示会话侧栏，按明确启动的 CLI 可执行文件区分 AGENTS / SHELLS，不根据 OSC 标题或输出猜测。+ New agent / profile 打开现有启动配置选择器，自动发现 PATH 中的 Codex、Claude Code、OpenCode（Windows 脚本包装器可通过配置启动）；+ New shell 启动默认 Shell。普通 Shell 内手工执行 Agent 不会被自动重新分类。Review changes 显示项目 Git 变更数量并跳转 Files 的 Git 审查，不将修改归因于特定 Agent。已识别的 Agent 配置即使在 Auto 恢复模式也需要明确选择恢复；恢复是新进程，不是恢复模型上下文。暂无独立 Agent 协议状态、任务完成检测、上下文传递或用户自定义桌面。
 
 左侧 Activity Bar 的 Files / Git 图标可点击切换，也支持 `F1` / `F2`。Files 负责浏览、搜索和文件操作，Stage / Unstage 的菜单、快捷键及命令入口仅出现在 Git 页。两页切换时保留各自的选中位置，并清空多选标记。
 
 主工作区标题栏的 **[Pin]**（窄屏下可能显示为 **+**）可固定源码文件和工作区 Git Diff。普通文件选择仍是临时预览。Tab 栏中 **U** 表示未暂存 Diff、**S** 表示已暂存 Diff；同一路径的源码、U、S 分别拥有独立 Tab。鼠标点击切换，× 或中键关闭，‹ / › 循环切换。重新激活会按原始路径、仓库和 Git side 重新读取，并恢复浏览位置；当前 Diff Tab 会同步 Git 侧栏到准确的变更行，源码 Tab 会切回 Files。已消失的变更不会被重定向到另一侧或另一文件。历史 commit Diff 暂不支持固定；Tab 暂不跨工作区切换或应用重启保存。
 
-新工作区默认采用 **Tabs** 统一布局：文件、Diff 与终端默认显示在同一主工作区 Tab 组。窗口顶部可选择 Bottom / Right / Tabs / Custom 布局预设。已有显式保存的布局保持不变，未保存位置的旧工作区使用 Tabs。Tabs 模式下，主工作区 Tab 组容纳源码、已暂存/未暂存 Diff 与现有 PTY 会话；终端 Tab 使用 >_ 前缀及实际会话标题，右侧 + 新建终端。点击源码或 Diff Tab 时仅隐藏终端显示，后台 PTY 继续运行。点击对应终端 Tab、F8 或终端快捷键可重新显示。‹ / › 循环切换当前组，× 或中键关闭对应 Tab。Bottom / Right 将终端组恢复到独立停靠区域，保留原会话和尺寸偏好。布局位置随现有工作空间设置保存；重启时仍遵循现有终端恢复策略，不保证恢复原进程。双击文件树中的文件可固定 Tab；拖动已固定的文件/Diff 或终端 Tab 到同组另一个 Tab 可以重排（顺序暂不跨重启保存）。从统一 Tab 组拖动任意一个终端 Tab 到主区域边缘，可创建独立的 Custom 分屏，仅移动该会话。主组可继续显示文件、Diff 或另一个终端；两侧 PTY 同时运行，点击各自正文或 Tab 切换输入焦点，后台可见 PTY 的输出也会刷新。将独立终端拖回主组 Tab 栏或关闭它可合并分屏，其他会话不重启。
+Files 的 Tab 只容纳文件与 Diff：单击文件临时打开，双击固定，可拖动已固定文档 Tab 重排。Terminal 与 Agent 会话统一由 Agent 桌面展示。文件侧的 F8 或 Open Terminal Here 会进入 Agent，保留项目根目录与指定启动目录。
 
-**Custom** 为可编辑的双组布局，文件/Diff 组与终端组位于侧栏右侧的主工作区内。顶部 **Cols / Rows** 切换左右或上下分屏，**Swap** 交换两个组的位置，拖动中间分割线调整比例，**Reset** 仅重置自定义布局。横向与纵向比例独立保存，切换到 Bottom / Right / Tabs 再回到 Custom 时恢复之前的方向、顺序及比例。窗口空间不足时自动使用上下分屏，极窄窗口回退为底部停靠，不改变保存的方向。各项目通过现有 workspace snapshot 独立保存自定义配置，终端继续复用当前 PTY；重启时沿用原有终端恢复策略。当前 Custom 仍限制为两组：预设 Custom 将所有终端放在独立组，拖拽生成的 Custom 则将单个终端独立显示，其余 Tab 保留在主组。后者的会话归属只在本次运行中有效，重启恢复的是已有布局配置和会话描述，不恢复独立归属。暂不支持第三组、任意文件分屏、递归布局树及独立分组最大化；可先合并后使用 F11。
+旧 Bottom / Right / Tabs / Custom 混合终端布局入口不再展示。已有布局比例和分屏底层仍保留，以便后续扩展 Agent 桌面的独立分组；本版不再支持文件与终端混合分屏。
 
 Compact Folders 默认开启，Files、Git CHANGES / STAGED 和 HISTORY 将已展开、只有一个子目录的连续目录链压缩为一行（遇到分叉或直接文件即停止）；真实目录及 Git 操作范围不改变。Settings / 命令面板可独立开关，保存为 `compact_folders = true`；窄侧栏保留路径首尾组件。
 
