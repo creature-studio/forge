@@ -96,6 +96,128 @@ pub(super) fn draw_pane_heading(
     )
 }
 
+/// Render only pinned tabs. The existing Preview remains the transient tab;
+/// selecting a file does not create an unbounded list of tabs.
+pub(super) fn draw_workspace_tab_strip(
+    frame: &mut Frame<'_>,
+    area: Rect,
+    model: &mut App,
+    p: Palette,
+) -> Rect {
+    use crate::workspace_tabs::TabAction;
+    use unicode_width::UnicodeWidthStr;
+    if model.in_git_sidebar()
+        || model.workspace_tabs.tabs().is_empty()
+        || area.width < 12
+        || area.height < 3
+    {
+        return area;
+    }
+    let active = model
+        .workspace_document()
+        .and_then(|path| model.workspace_tabs.for_path(path))
+        .map(|tab| tab.id);
+    let mut name_counts = HashMap::new();
+    for tab in model.workspace_tabs.tabs() {
+        *name_counts.entry(tab.path().file_name()).or_insert(0usize) += 1;
+    }
+    let tabs: Vec<_> = model
+        .workspace_tabs
+        .tabs()
+        .iter()
+        .map(|tab| {
+            let path = tab.path();
+            let name = path
+                .file_name()
+                .unwrap_or(path.as_os_str())
+                .to_string_lossy();
+            let duplicate = name_counts.get(&path.file_name()).copied().unwrap_or(0) > 1;
+            let label = if duplicate {
+                path.strip_prefix(model.files.root())
+                    .unwrap_or(path)
+                    .display()
+                    .to_string()
+            } else {
+                name.into_owned()
+            };
+            (tab.id, label)
+        })
+        .collect();
+    let controls = if tabs.len() > 1 { 6 } else { 0 };
+    let available = area.width.saturating_sub(controls);
+    let tab_width = |label: &str| (label.width() as u16 + 4).min(24).min(available);
+    let active_index = tabs
+        .iter()
+        .position(|(id, _)| Some(*id) == active)
+        .unwrap_or(0);
+    let mut start = 0;
+    let mut used: u32 = tabs[..=active_index]
+        .iter()
+        .map(|(_, label)| u32::from(tab_width(label)))
+        .sum();
+    while start < active_index && used > u32::from(available) {
+        used -= u32::from(tab_width(&tabs[start].1));
+        start += 1;
+    }
+    let normal = Style::default().fg(p.fg_dim).bg(p.bg);
+    let hover = Style::default().fg(p.on_accent).bg(p.selection);
+    let active_style = Style::default()
+        .fg(p.fg)
+        .bg(p.selection)
+        .add_modifier(Modifier::BOLD);
+    let mut x = area.x;
+    let limit = area.x + available;
+    for (id, label) in tabs.iter().skip(start) {
+        let width = tab_width(label);
+        if width < 4 || x.saturating_add(width) > limit {
+            break;
+        }
+        let style = if active == Some(*id) {
+            active_style
+        } else {
+            normal
+        };
+        let body = Rect::new(x, area.y, width - 2, 1);
+        let text = format!(" {}", fit_label(label, usize::from(width - 3), true));
+        model.workspace_tab_hits.draw_text(
+            frame,
+            body,
+            TabAction::Activate(*id),
+            &text,
+            style,
+            hover,
+        );
+        model.workspace_tab_hits.draw_text(
+            frame,
+            Rect::new(body.right(), area.y, 2, 1),
+            TabAction::Close(*id),
+            "× ",
+            style,
+            hover,
+        );
+        x += width;
+    }
+    if controls > 0 {
+        for (i, (label, action)) in [
+            (" ‹ ", TabAction::Cycle(true)),
+            (" › ", TabAction::Cycle(false)),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            model.workspace_tab_hits.draw_text(
+                frame,
+                Rect::new(area.right() - 6 + i as u16 * 3, area.y, 3, 1),
+                action,
+                label,
+                normal,
+                hover,
+            );
+        }
+    }
+    Rect::new(area.x, area.y + 1, area.width, area.height - 1)
+}
+
 pub(super) fn draw_preview_heading(
     frame: &mut Frame<'_>,
     area: Rect,
@@ -119,6 +241,15 @@ pub(super) fn draw_preview_heading(
     } else {
         0
     };
+    let pin_width = if area.width >= 20 && model.can_pin_workspace_document() {
+        if tabs_width > 0 && area.width < 43 {
+            3
+        } else {
+            7
+        }
+    } else {
+        0
+    };
     let (mut detail, _) = preview_content(model);
     if model.inline_diff_hint() {
         detail = format!("F7 Peek · {detail}");
@@ -128,7 +259,8 @@ pub(super) fn draw_preview_heading(
         Rect::new(
             area.x,
             area.y,
-            area.width.saturating_sub(tabs_width + open_file_chip),
+            area.width
+                .saturating_sub(tabs_width + open_file_chip + pin_width),
             area.height,
         ),
         p,
@@ -157,6 +289,17 @@ pub(super) fn draw_preview_heading(
             rect,
         );
         model.layout_state.geometry.open_file_tab = rect;
+    }
+    if pin_width > 0 {
+        let rect = Rect::new(area.right() - tabs_width - pin_width, area.y, pin_width, 1);
+        model.workspace_tab_hits.draw_text(
+            frame,
+            rect,
+            workspace_tabs::TabAction::Pin,
+            if pin_width == 3 { " + " } else { " [Pin] " },
+            Style::default().fg(p.accent),
+            Style::default().fg(p.on_accent).bg(p.accent),
+        );
     }
     if tabs_width > 0 {
         draw_markdown_tabs(

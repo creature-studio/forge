@@ -258,6 +258,9 @@ impl App {
     }
 
     pub(super) fn reveal_file_with_focus(&mut self, path: PathBuf, line: usize, focus: PaneFocus) {
+        // A fresh explicit location (e.g. a search result) supersedes a
+        // previously requested tab bookmark, even for the same path.
+        self.workspace_tabs.cancel_unrelated_restore(None);
         // Git may discover a repository above the current Files root. The
         // target cannot appear in that narrower tree until it is rooted at
         // the repository, so switch only when the target is actually outside.

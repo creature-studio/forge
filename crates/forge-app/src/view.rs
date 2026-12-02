@@ -549,6 +549,7 @@ pub fn Workspace(props: &mut WorkspaceProps, mut hooks: Hooks) -> impl Into<AnyE
         // a previously painted Activity Bar or Sidebar collapse button.
         model.activity_hits.clear();
         model.commit_file_links.clear();
+        model.workspace_tab_hits.clear();
     }
     element!(PaletteProvider(palette: palette) {
         ContextProvider(value: Context::owned(app)) {
@@ -1000,6 +1001,7 @@ impl Component for NativePane {
                 // previous file, diff, or wrap setting.
                 model.layout_state.geometry.preview_horizontal_scrollbar = Rect::default();
                 model.layout_state.geometry.preview_horizontal_max = 0;
+                area = draw_workspace_tab_strip(drawer.frame, area, &mut model, self.palette);
                 area = draw_preview_heading(drawer.frame, area, &mut model, self.palette);
                 if commit_detail::draw(drawer.frame, area, &mut model, self.palette) {
                     model.layout_state.geometry.overview_ruler = Rect::default();

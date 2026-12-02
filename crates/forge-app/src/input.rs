@@ -1550,6 +1550,7 @@ impl App {
             // A pointer move is presentation-only. Never let Hover events
             // reach the generic click/drag/selection router: after repeated
             // Esc the cursor moving must not silently switch pane or Activity.
+            self.workspace_tab_hits.hover_at(mouse.column, mouse.row);
             self.terminal_tab_hits.hover_at(mouse.column, mouse.row);
             self.activity_hits.hover_at(mouse.column, mouse.row);
             self.commit_file_links.hover_at(mouse.column, mouse.row);
@@ -1656,6 +1657,18 @@ impl App {
             }
         } else {
             self.session.activity_pressed = None;
+        }
+        if !modal {
+            if let Some(action) = self.workspace_tab_hits.action_at(mouse.column, mouse.row) {
+                if matches!(mouse.kind, MouseEventKind::Down(MouseButton::Left)) {
+                    self.handle_workspace_tab_action(action);
+                } else if matches!(mouse.kind, MouseEventKind::Down(MouseButton::Middle)) {
+                    if let workspace_tabs::TabAction::Activate(id) = action {
+                        self.handle_workspace_tab_action(workspace_tabs::TabAction::Close(id));
+                    }
+                }
+                return;
+            }
         }
         let terminal_hit = terminal_at(
             point,

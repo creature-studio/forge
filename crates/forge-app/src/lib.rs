@@ -32,6 +32,7 @@ mod layout_state;
 mod navigation;
 mod preview_state;
 mod workspace_storage;
+mod workspace_tabs;
 use preview_state::PreviewState;
 mod scm_state;
 use scm_state::ScmState;
@@ -217,6 +218,8 @@ struct App {
     files: FilesState,
     scm: ScmState,
     preview_state: PreviewState,
+    workspace_tabs: workspace_tabs::WorkspaceTabs,
+    workspace_tab_hits: HoverTargets<workspace_tabs::TabAction>,
     // Preserve the previous Files preview while the Git tab owns the viewer.
     // A directory selection must not initiate a new preview.
     files_preview: Option<(Option<Preview>, usize, bool, EntryKind)>,
@@ -491,6 +494,8 @@ fn create_workspace_at(color_mode: ColorMode, cwd: PathBuf) -> App {
         files: FilesState::new(tree_root),
         scm: ScmState::new(),
         preview_state: PreviewState::new(),
+        workspace_tabs: workspace_tabs::WorkspaceTabs::default(),
+        workspace_tab_hits: HoverTargets::default(),
         files_preview: None,
         session: SessionState {
             status: config_warning.unwrap_or_else(|| format!("palette:{}", color_mode.as_str())),
@@ -949,6 +954,8 @@ impl App {
         self.reset_blame();
         self.reset_inline_diff();
         self.preview_state = PreviewState::new();
+        self.workspace_tabs.reset();
+        self.workspace_tab_hits.clear();
         self.request_dir(self.files.root().to_path_buf());
     }
 
@@ -1098,6 +1105,9 @@ impl App {
         {
             self.reset_file_find();
         }
+        self.remember_workspace_tab();
+        self.workspace_tabs
+            .cancel_unrelated_restore(target.as_ref().map(|(path, _)| path.as_path()));
         self.cancel_preview_page();
         self.preview_state.presentation.preview_scroll_x = 0;
         self.reset_blame();
@@ -2090,14 +2100,20 @@ impl App {
                 if self.preview_state.install_file_preview(&path, preview) {
                     self.start_file_find();
                 }
+                let bookmark = self.workspace_tabs.take_restore(&path);
                 if let Some((line, focus)) = self.navigation.take_for(&path) {
-                    let markdown_available = self.markdown_available();
-                    self.preview_state
-                        .reveal_source_line(line, markdown_available);
+                    if let Some(bookmark) = bookmark {
+                        self.apply_workspace_bookmark(bookmark);
+                    } else {
+                        let markdown_available = self.markdown_available();
+                        self.preview_state
+                            .reveal_source_line(line, markdown_available);
+                    }
                     self.session.focus = focus;
                 }
             }
             Ok(Err(err)) => {
+                self.workspace_tabs.take_restore(&path);
                 self.navigation.take_for(&path);
                 self.preview_state.install_file_error(path, err.to_string());
             }
@@ -2114,6 +2130,10 @@ impl App {
         // Entering Source Control must reconcile changes missed by the shallow
         // file watcher, including edits in collapsed directories.
         let refresh_on_entry = !self.in_git_sidebar();
+        if refresh_on_entry {
+            self.remember_workspace_tab();
+            self.workspace_tabs.cancel_unrelated_restore(None);
+        }
         if !self.in_git_sidebar() {
             let caller = std::panic::Location::caller();
             input_trace::log(&format!("ENTER_GIT {}:{}", caller.file(), caller.line()));
