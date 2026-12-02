@@ -215,19 +215,33 @@ pub fn Workspace(props: &mut WorkspaceProps, mut hooks: Hooks) -> impl Into<AnyE
             }
             let changed = {
                 let model = terminal_app.read();
-                model.terminals.active.as_ref().is_some_and(|t| {
-                    t.is_visible()
-                        && (t.revision.load(std::sync::atomic::Ordering::Acquire)
-                            != t.drawn_revision
-                            || (t.ended.load(std::sync::atomic::Ordering::Acquire)
-                                && t.is_focused())
-                            || t.tab_title_changed()
-                            || model
-                                .terminals
-                                .inactive()
-                                .iter()
-                                .any(|tab| tab.tab_title_changed()))
-                })
+                let detached = model.detached_terminal_id();
+                let main = model.main_terminal_id();
+                let active = model.terminals.active.as_ref();
+                let changed = |t: &embedded_terminal::EmbeddedTerminal| {
+                    t.revision.load(std::sync::atomic::Ordering::Acquire) != t.drawn_revision
+                        || (t.ended.load(std::sync::atomic::Ordering::Acquire) && t.is_focused())
+                        || t.tab_title_changed()
+                };
+                if detached.is_some() {
+                    // Only rendered sessions can trigger output-driven frames.
+                    // The focused PTY and the other visible leaf are independent.
+                    [detached, main]
+                        .into_iter()
+                        .flatten()
+                        .filter_map(|id| model.terminals.get(id))
+                        .any(changed)
+                } else {
+                    active.is_some_and(|t| {
+                        t.is_visible()
+                            && (changed(t)
+                                || model
+                                    .terminals
+                                    .inactive()
+                                    .iter()
+                                    .any(|tab| tab.tab_title_changed()))
+                    })
+                }
             };
             if changed {
                 // A mutable state access is required to wake ratatui-kit;
@@ -509,22 +523,25 @@ pub fn Workspace(props: &mut WorkspaceProps, mut hooks: Hooks) -> impl Into<AnyE
     } else {
         terminal_size.1
     };
-    let terminal_open = model
-        .terminals
-        .active
-        .as_ref()
-        .is_some_and(|t| t.is_visible());
-    let main_terminal = terminal_open && model.terminals_in_main_group();
+    let detached = model.detached_terminal_id().is_some();
+    let terminal_open = detached
+        || model
+            .terminals
+            .active
+            .as_ref()
+            .is_some_and(|t| t.is_visible());
+    let main_terminal = model.main_terminal_id().is_some();
     let focus = if main_terminal {
         PaneFocus::Preview
     } else {
         focus
     };
-    let terminal_maximized = model
-        .terminals
-        .active
-        .as_ref()
-        .is_some_and(|t| t.is_visible() && t.maximized);
+    let terminal_maximized = !detached
+        && model
+            .terminals
+            .active
+            .as_ref()
+            .is_some_and(|t| t.is_visible() && t.maximized);
     let layout_state::PanePlan {
         dual,
         sidebar_width,
@@ -560,6 +577,7 @@ pub fn Workspace(props: &mut WorkspaceProps, mut hooks: Hooks) -> impl Into<AnyE
         model.layout_header_hits.clear();
         model.terminal_tab_hits.clear();
         model.terminal_tab_bar = Rect::default();
+        model.tab_interaction.clear_rendered();
     }
     element!(PaletteProvider(palette: palette) {
         ContextProvider(value: Context::owned(app)) {
@@ -589,7 +607,7 @@ pub fn Workspace(props: &mut WorkspaceProps, mut hooks: Hooks) -> impl Into<AnyE
                             if split.terminal_first {
                                 View(width: if split.axis == layout_state::SplitAxis::Columns { Constraint::Length(split.terminal_size) } else { Constraint::Percentage(100) },
                                      height: if split.axis == layout_state::SplitAxis::Rows { Constraint::Length(split.terminal_size) } else { Constraint::Percentage(100) }) {
-                                    NativePane(kind: PaneKind::Terminal)
+                                    NativePane(kind: if detached { PaneKind::DetachedTerminal } else { PaneKind::Terminal })
                                 }
                                 View(width: if split.axis == layout_state::SplitAxis::Columns { Constraint::Length(1) } else { Constraint::Percentage(100) },
                                      height: if split.axis == layout_state::SplitAxis::Rows { Constraint::Length(1) } else { Constraint::Percentage(100) }) {
@@ -597,7 +615,7 @@ pub fn Workspace(props: &mut WorkspaceProps, mut hooks: Hooks) -> impl Into<AnyE
                                 }
                             }
                             View(width: Constraint::Min(0), height: Constraint::Min(0)) {
-                                NativePane(kind: PaneKind::Preview)
+                                NativePane(kind: if main_terminal { PaneKind::MainTerminal } else { PaneKind::Preview })
                             }
                             if !split.terminal_first {
                                 View(width: if split.axis == layout_state::SplitAxis::Columns { Constraint::Length(1) } else { Constraint::Percentage(100) },
@@ -606,7 +624,7 @@ pub fn Workspace(props: &mut WorkspaceProps, mut hooks: Hooks) -> impl Into<AnyE
                                 }
                                 View(width: if split.axis == layout_state::SplitAxis::Columns { Constraint::Length(split.terminal_size) } else { Constraint::Percentage(100) },
                                      height: if split.axis == layout_state::SplitAxis::Rows { Constraint::Length(split.terminal_size) } else { Constraint::Percentage(100) }) {
-                                    NativePane(kind: PaneKind::Terminal)
+                                    NativePane(kind: if detached { PaneKind::DetachedTerminal } else { PaneKind::Terminal })
                                 }
                             }
                         }
@@ -623,7 +641,7 @@ pub fn Workspace(props: &mut WorkspaceProps, mut hooks: Hooks) -> impl Into<AnyE
                         NativePane(kind: PaneKind::TerminalDivider)
                     }
                     View(height: Constraint::Length(terminal_height)) {
-                        NativePane(kind: PaneKind::Terminal)
+                        NativePane(kind: if detached { PaneKind::DetachedTerminal } else { PaneKind::Terminal })
                     }
                 }
                 View(height: Constraint::Length(if height >= 12 { 3 } else if height >= 5 { 2 } else { 1 })) {
@@ -774,6 +792,7 @@ enum PaneKind {
     Preview,
     Terminal,
     MainTerminal,
+    DetachedTerminal,
     Divider,
     TerminalDivider,
     Footer,
@@ -912,6 +931,7 @@ impl Component for NativePane {
                     | PaneKind::Preview
                     | PaneKind::Terminal
                     | PaneKind::MainTerminal
+                    | PaneKind::DetachedTerminal
                     | PaneKind::Divider
                     | PaneKind::TerminalDivider
                     | PaneKind::Footer
@@ -1278,20 +1298,33 @@ impl Component for NativePane {
                 let inner = if matches!(self.kind, PaneKind::MainTerminal) {
                     let body =
                         draw_workspace_tab_strip(drawer.frame, area, &mut model, self.palette);
-                    terminal_tabs::draw_terminal_bar(
-                        drawer.frame,
-                        body,
-                        &mut model,
-                        self.palette,
-                        false,
-                    )
+                    if model.detached_terminal_id().is_some() {
+                        body
+                    } else {
+                        terminal_tabs::draw_terminal_bar(
+                            drawer.frame,
+                            body,
+                            &mut model,
+                            self.palette,
+                            false,
+                        )
+                    }
                 } else {
                     terminal_tabs::draw_tab_strip(drawer.frame, area, &mut model, self.palette)
                 };
                 // Cursor ownership follows exactly the normal text-input route;
                 // dialogs, editors and active find inputs must never inherit it.
-                let owns_keyboard = model.typing_owner() == input_router::KeyOwner::Terminal;
-                if let Some(term) = &mut model.terminals.active {
+                let id = if matches!(self.kind, PaneKind::MainTerminal) {
+                    model.main_terminal_id()
+                } else {
+                    model.terminals.active.as_ref().map(|term| term.id)
+                };
+                let owns_keyboard = model.typing_owner() == input_router::KeyOwner::Terminal
+                    && model.terminals.active.as_ref().map(|term| term.id) == id;
+                if let Some(id) = id {
+                    model.tab_interaction.record_terminal(id, inner);
+                }
+                if let Some(term) = id.and_then(|id| model.terminals.get_mut(id)) {
                     // The child PTY's default colors belong to the outer terminal, not
                     // Forge's theme. Explicit ANSI/RGB colors still come from vt100.
                     term.render(
@@ -1304,6 +1337,76 @@ impl Component for NativePane {
                 }
                 terminal_tabs::draw_copy_notice(drawer.frame, inner, &model, self.palette);
                 terminal_tabs::draw_tab_tooltip(drawer.frame, area, &model, self.palette);
+            }
+            PaneKind::DetachedTerminal => {
+                if let Some(id) = model.detached_terminal_id() {
+                    let p = self.palette;
+                    let focused = model
+                        .terminals
+                        .active
+                        .as_ref()
+                        .is_some_and(|term| term.id == id && term.is_focused());
+                    let label = model
+                        .terminals
+                        .get(id)
+                        .map(|term| format!(" 1 {} ", term.draw_tab_title()))
+                        .unwrap_or_default();
+                    let header = Rect::new(area.x, area.y, area.width, area.height.min(1));
+                    let close = header.width.min(3);
+                    let body = Rect::new(
+                        header.x,
+                        header.y,
+                        header.width.saturating_sub(close),
+                        header.height,
+                    );
+                    let normal =
+                        Style::default()
+                            .fg(p.fg)
+                            .bg(if focused { p.selection } else { p.bg });
+                    let hover = Style::default().fg(p.on_accent).bg(p.accent);
+                    let style = if model
+                        .tab_interaction
+                        .dragging(tab_group::TabKey::Terminal(id))
+                    {
+                        hover
+                    } else {
+                        normal
+                    };
+                    model.workspace_tab_hits.draw_text(
+                        drawer.frame,
+                        body,
+                        workspace_tabs::TabAction::ActivateTerminal(id),
+                        &label,
+                        style,
+                        hover,
+                    );
+                    model.workspace_tab_hits.draw_text(
+                        drawer.frame,
+                        Rect::new(body.right(), header.y, close, header.height),
+                        workspace_tabs::TabAction::CloseTerminal(id),
+                        " × ",
+                        normal,
+                        hover,
+                    );
+                    let inner = Rect::new(
+                        area.x,
+                        area.y.saturating_add(1),
+                        area.width,
+                        area.height.saturating_sub(1),
+                    );
+                    let owns_keyboard =
+                        focused && model.typing_owner() == input_router::KeyOwner::Terminal;
+                    model.tab_interaction.record_terminal(id, inner);
+                    if let Some(term) = model.terminals.get_mut(id) {
+                        term.render(
+                            drawer.frame,
+                            inner,
+                            Color::Reset,
+                            Color::Reset,
+                            owns_keyboard,
+                        );
+                    }
+                }
             }
             PaneKind::Footer => {
                 model.layout_state.geometry.git_sync_status =

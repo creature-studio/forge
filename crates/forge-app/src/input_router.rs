@@ -228,9 +228,13 @@ impl App {
     }
 
     pub(super) fn focus_workspace_input(&mut self) {
+        let detached = self.detached_terminal_id();
+        self.select_document_in_split();
         if self.terminals_in_main_group() {
             if let Some(term) = &mut self.terminals.active {
-                term.set_visible(false);
+                if Some(term.id) != detached {
+                    term.set_visible(false);
+                }
             }
         }
         self.transfer_input(KeyOwner::Workspace);
@@ -249,6 +253,7 @@ impl App {
     /// Session activation is owned by TerminalSessions; reconcile its
     /// successful activation through the same exclusive handoff.
     pub(super) fn reconcile_terminal_focus(&mut self) {
+        self.record_main_terminal_selection();
         if self
             .terminals
             .active

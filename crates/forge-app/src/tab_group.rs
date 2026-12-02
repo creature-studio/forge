@@ -13,6 +13,11 @@ pub(super) enum TabKey {
 pub(super) struct TabInteraction {
     order: Vec<TabKey>,
     drag: Option<TabDrag>,
+    // The detached leaf and main group's selected PTY are presentation
+    // references, independent of the globally focused input owner.
+    detached: Option<u64>,
+    main_selected: Option<u64>,
+    rendered: Vec<(u64, ratatui::layout::Rect)>,
 }
 
 struct TabDrag {
@@ -55,6 +60,21 @@ impl TabInteraction {
         let target = self.order.iter().position(|key| *key == to).unwrap();
         self.order.insert(target + usize::from(old < new), from);
         true
+    }
+
+    pub(super) fn clear_rendered(&mut self) {
+        self.rendered.clear();
+    }
+    pub(super) fn record_terminal(&mut self, id: u64, area: ratatui::layout::Rect) {
+        if area.width > 0 && area.height > 0 {
+            self.rendered.push((id, area));
+        }
+    }
+    pub(super) fn terminal_at(&self, point: ratatui::layout::Position) -> Option<u64> {
+        self.rendered
+            .iter()
+            .find(|(_, area)| area.contains(point))
+            .map(|(id, _)| *id)
     }
 
     pub(super) fn forget(&mut self, key: TabKey) {
@@ -104,6 +124,79 @@ impl TabGroup {
 }
 
 impl App {
+    pub(super) fn detached_terminal_id(&self) -> Option<u64> {
+        self.tab_interaction
+            .detached
+            .filter(|id| self.terminals.get(*id).is_some())
+    }
+
+    pub(super) fn main_terminal_id(&self) -> Option<u64> {
+        if self.detached_terminal_id().is_some() {
+            self.tab_interaction
+                .main_selected
+                .filter(|id| self.terminals.get(*id).is_some())
+        } else if self.terminals_in_main_group() {
+            self.terminals
+                .active
+                .as_ref()
+                .filter(|term| term.is_visible())
+                .map(|term| term.id)
+        } else {
+            None
+        }
+    }
+
+    pub(super) fn clear_detached_terminal(&mut self) {
+        self.tab_interaction.detached = None;
+        self.tab_interaction.main_selected = None;
+        self.tab_interaction.clear_rendered();
+    }
+
+    pub(super) fn record_main_terminal_selection(&mut self) {
+        if self.tab_interaction.detached.is_some() && self.detached_terminal_id().is_none() {
+            self.clear_detached_terminal();
+            self.layout_state
+                .set_terminal_position(layout_state::TerminalPosition::Main);
+        }
+        if let Some(detached) = self.detached_terminal_id() {
+            if let Some(term) = self
+                .terminals
+                .active
+                .as_ref()
+                .filter(|term| term.is_visible() && term.is_focused() && term.id != detached)
+            {
+                self.tab_interaction.main_selected = Some(term.id);
+            }
+        }
+    }
+
+    pub(super) fn select_document_in_split(&mut self) {
+        if self.detached_terminal_id().is_some() {
+            self.tab_interaction.main_selected = None;
+        }
+    }
+
+    pub(super) fn after_split_terminal_close(
+        &mut self,
+        id: u64,
+        was_detached: bool,
+        main: Option<u64>,
+    ) {
+        if was_detached {
+            self.clear_detached_terminal();
+            self.layout_state
+                .set_terminal_position(layout_state::TerminalPosition::Main);
+            if let Some(main) = main.filter(|main| self.terminals.get(*main).is_some()) {
+                self.activate_terminal_tab(main);
+            } else {
+                self.focus_workspace_input();
+            }
+        } else if self.detached_terminal_id().is_some() && main == Some(id) {
+            self.tab_interaction.main_selected = None;
+            self.focus_workspace_input();
+        }
+    }
+
     pub(super) fn begin_tab_drag(&mut self, key: TabKey, mouse: MouseEvent) {
         if key == TabKey::Transient || self.write_busy() {
             return;
@@ -164,8 +257,21 @@ impl App {
                 }
                 _ => None,
             });
+        let detached = self.detached_terminal_id();
         let unified = self.terminals_in_main_group();
         let is_terminal = matches!(from, TabKey::Terminal(_));
+        if let TabKey::Terminal(id) = from {
+            if detached == Some(id) {
+                if main_target.is_some_and(|target| target != from) {
+                    self.clear_detached_terminal();
+                    self.layout_state
+                        .set_terminal_position(layout_state::TerminalPosition::Main);
+                    self.activate_terminal_tab(id);
+                    self.session.status = "Terminal merged into workspace tabs".into();
+                }
+                return;
+            }
+        }
         let group = if unified || !is_terminal {
             self.main_tab_group()
         } else {
@@ -188,24 +294,25 @@ impl App {
         if !keys.contains(&from) {
             return;
         }
-        if !unified && main_target.is_none() {
-            return;
-        }
-        if self.terminal_tab_group().items.len() != 1 {
-            self.session.status =
-                "Individual split needs independent terminal groups; other sessions unchanged"
-                    .into();
-            return;
-        }
         if !unified {
+            if main_target.is_none() {
+                return;
+            }
+            if self.terminal_tab_group().items.len() != 1 {
+                self.session.status = "Use Tabs layout to merge this terminal group first".into();
+                return;
+            }
             self.layout_state
                 .set_terminal_position(layout_state::TerminalPosition::Main);
             self.activate_terminal_tab(id);
             self.session.status = "Terminal merged into workspace tabs".into();
             return;
         }
-        // The current unified PTY occupies the main workspace. Edges of
-        // that area create a split, never edges of the entire application.
+        if detached.is_some() {
+            self.session.status =
+                "This layout supports two groups; merge the detached tab first".into();
+            return;
+        }
         let Some(area) = self
             .terminals
             .active
@@ -219,9 +326,9 @@ impl App {
             return;
         }
         let left = column.saturating_sub(area.x);
-        let right = area.right().saturating_sub(column + 1);
+        let right = area.right().saturating_sub(column.saturating_add(1));
         let top = row.saturating_sub(area.y);
-        let bottom = area.bottom().saturating_sub(row + 1);
+        let bottom = area.bottom().saturating_sub(row.saturating_add(1));
         use layout_state::SplitAxis;
         let edge = if left < 6 {
             Some((SplitAxis::Columns, true))
@@ -235,13 +342,16 @@ impl App {
             None
         };
         if let Some((axis, first)) = edge {
+            self.tab_interaction.detached = Some(id);
+            self.tab_interaction.main_selected = None;
             self.layout_state.dock_custom(axis, first);
-            self.session.status = "Terminal split created".into();
+            self.session.status = "Independent terminal split created".into();
         }
     }
 
     pub(super) fn terminals_in_main_group(&self) -> bool {
         self.layout_state.terminal_position() == layout_state::TerminalPosition::Main
+            || self.detached_terminal_id().is_some()
     }
 
     pub(super) fn terminal_tab_group(&self) -> TabGroup {
@@ -330,13 +440,13 @@ impl App {
             for item in &mut terminals.items {
                 item.label = format!(">_ {}{}", item.label, if item.ended { "!" } else { "" });
             }
-            if self
-                .terminals
-                .active
-                .as_ref()
-                .is_some_and(|t| t.is_visible())
-            {
-                active = terminals.active;
+            if let Some(detached) = self.detached_terminal_id() {
+                terminals
+                    .items
+                    .retain(|item| item.key != TabKey::Terminal(detached));
+            }
+            if let Some(id) = self.main_terminal_id() {
+                active = Some(TabKey::Terminal(id));
             }
             items.extend(terminals.items);
         }

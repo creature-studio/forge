@@ -52,6 +52,30 @@ impl App {
     }
 
     fn toggle_terminal_panel(&mut self) {
+        if let Some(detached) = self.detached_terminal_id() {
+            if self.main_terminal_id().is_some()
+                && self
+                    .terminals
+                    .active
+                    .as_ref()
+                    .is_some_and(|term| term.id != detached && term.is_focused())
+            {
+                self.focus_workspace_input();
+            } else if let Some(id) = self.main_terminal_id().or_else(|| {
+                self.terminal_tab_group()
+                    .items
+                    .iter()
+                    .find_map(|item| match item.key {
+                        tab_group::TabKey::Terminal(id) if id != detached => Some(id),
+                        _ => None,
+                    })
+            }) {
+                self.activate_terminal_tab(id);
+            } else {
+                self.open_terminal_tab();
+            }
+            return;
+        }
         let restart = self.terminals.active.as_ref().is_none_or(|term| {
             !term.is_visible() && term.ended.load(std::sync::atomic::Ordering::Acquire)
         });
@@ -482,8 +506,11 @@ impl App {
     }
 
     pub(super) fn close_terminal_tab_by_id(&mut self, id: u64) {
+        let was_detached = self.detached_terminal_id() == Some(id);
+        let main = self.main_terminal_id();
         if self.terminals.close_by_id(id) {
             self.tab_interaction.forget(tab_group::TabKey::Terminal(id));
+            self.after_split_terminal_close(id, was_detached, main);
             self.reconcile_terminal_focus();
             self.session.status = "Terminal tab closed".into();
         }
@@ -530,6 +557,7 @@ impl App {
                 }
             }
             TerminalTabAction::TogglePosition => {
+                self.clear_detached_terminal();
                 let position = self.layout_state.toggle_terminal_position();
                 self.session.status = match position {
                     layout_state::TerminalPosition::Bottom => "Terminal dock: bottom".into(),
@@ -607,9 +635,8 @@ impl App {
     }
 
     fn close_terminal_tab(&mut self) {
-        if self.terminals.close_active() {
-            self.reconcile_terminal_focus();
-            self.session.status = "Terminal tab closed".into();
+        if let Some(id) = self.terminals.active.as_ref().map(|term| term.id) {
+            self.close_terminal_tab_by_id(id);
         }
     }
 
@@ -919,6 +946,10 @@ impl App {
             || (key.code == KeyCode::Enter
                 && key.modifiers == KeyModifiers::CONTROL | KeyModifiers::SHIFT)
         {
+            if self.detached_terminal_id().is_some() {
+                self.session.status = "Merge independent terminal group before maximizing".into();
+                return;
+            }
             if let Some(term) = &mut self.terminals.active {
                 if term.is_visible() {
                     term.maximized = !term.maximized;
@@ -1672,6 +1703,9 @@ impl App {
                         self.layout_state.edit_custom(action);
                         return;
                     };
+                    if position != self.layout_state.terminal_position() {
+                        self.clear_detached_terminal();
+                    }
                     self.layout_state.set_terminal_position(position);
                     if position != layout_state::TerminalPosition::Main
                         && !self
@@ -1720,6 +1754,21 @@ impl App {
                     }
                 }
                 return;
+            }
+        }
+        if !modal
+            && self.detached_terminal_id().is_some()
+            && matches!(mouse.kind, MouseEventKind::Down(_))
+        {
+            if let Some(id) = self.tab_interaction.terminal_at(point) {
+                if self
+                    .terminals
+                    .active
+                    .as_ref()
+                    .is_none_or(|term| term.id != id || !term.is_visible() || !term.is_focused())
+                {
+                    self.activate_terminal_tab(id);
+                }
             }
         }
         let terminal_hit = terminal_at(

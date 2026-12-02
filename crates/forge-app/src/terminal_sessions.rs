@@ -138,6 +138,21 @@ impl TerminalSessions {
         &self.inactive
     }
 
+    pub(super) fn get(&self, id: u64) -> Option<&EmbeddedTerminal> {
+        self.active
+            .as_ref()
+            .filter(|term| term.id == id)
+            .or_else(|| self.inactive.iter().find(|term| term.id == id))
+    }
+
+    pub(super) fn get_mut(&mut self, id: u64) -> Option<&mut EmbeddedTerminal> {
+        if self.active.as_ref().is_some_and(|term| term.id == id) {
+            self.active.as_mut()
+        } else {
+            self.inactive.iter_mut().find(|term| term.id == id)
+        }
+    }
+
     pub(super) fn can_open(&self) -> bool {
         self.inactive.len() < 7
             || self

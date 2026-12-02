@@ -470,7 +470,10 @@ impl App {
                     .as_ref()
                     .is_some_and(|t| t.is_visible());
                 self.close_terminal_tab_by_id(id);
-                if self.terminals_in_main_group() && !was_visible {
+                if self.terminals_in_main_group()
+                    && self.detached_terminal_id().is_none()
+                    && !was_visible
+                {
                     if let Some(term) = &mut self.terminals.active {
                         term.set_visible(false);
                     }

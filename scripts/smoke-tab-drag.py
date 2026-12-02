@@ -97,8 +97,9 @@ with tempfile.TemporaryDirectory(prefix="forge-tab-drag-") as tmp:
         marker("merged")
         click(*tab_target("alpha.txt"))
         wait(lambda s: "ALPHA_SOURCE" in s, "source after merge")
-        # Multiple terminals cannot yet be placed in independent groups.
-        # A rejected split must keep both sessions and the unified layout.
+        # Both sessions can now occupy independent groups.
+        row = terminal.capture().splitlines()[1]
+        click(row.index("×", row.index("beta.txt", 35)), 1)
         row = terminal.capture().splitlines()[1]
         click(row.rindex("+"), 1)
         time.sleep(.5)
@@ -110,12 +111,38 @@ with tempfile.TemporaryDirectory(prefix="forge-tab-drag-") as tmp:
         row = screen.splitlines()[1]
         positions = [i for i in range(35, len(row)) if row.startswith(">_", i)]
         drag((positions[-1] + 1, 1), (terminal.width - 3, 10))
-        wait(lambda s: s.splitlines()[1].count(">_") == 2 and "Cols" not in s.splitlines()[0], "no unintended group move")
+        wait(lambda s: s.splitlines()[1].count(">_") == 1 and "1 bash" in s.splitlines()[1] and "Cols" in s.splitlines()[0], "only dragged session detached")
         shell("printf '%s' \"$FORGE_DRAG_MARKER\" > " + shlex.quote(str(Path(tmp,"second-again"))))
         wait(lambda _: Path(tmp,"second-again").exists() and Path(tmp,"second-again").read_text() == "second", "second retained")
         click(*tab_target(">_"))
         shell("printf '%s' \"$FORGE_DRAG_MARKER\" > " + shlex.quote(str(Path(tmp,"first-again"))))
         marker("first-again")
-        print("PASS: file double-click pins; mixed reorder; edge split/merge preserve live shell; multi-session rejected safely")
+        # Set short prompts that make both screens easy to distinguish.
+        shell("PS1='MAIN_READY> '; printf 'MAIN_SCREEN\\n'")
+        click(*tab_target("1 bash"))
+        shell("PS1='SIDE_READY> '; printf 'SIDE_SCREEN\\n'")
+        screen = wait(lambda s: "MAIN_READY>" in s and "SIDE_READY>" in s, "two simultaneous live screens")
+        # Background output must wake the renderer even with focus in main.
+        shell("(sleep 3; printf '\\nSIDE_%s_DONE\\n' ASYNC) &")
+        click(*tab_target(">_"))
+        wait(lambda s: "SIDE_ASYNC_DONE" in s and "MAIN_READY>" in s, "unfocused terminal output")
+        # Click in side body (not the label) then type, and back in main.
+        click(terminal.width - 4, 12)
+        shell("printf '%s' \"$FORGE_DRAG_MARKER\" > " + shlex.quote(str(Path(tmp,"side-body"))))
+        wait(lambda _: Path(tmp,"side-body").exists() and Path(tmp,"side-body").read_text() == "second", "side body owns input")
+        click(40, 12)
+        shell("printf '%s' \"$FORGE_DRAG_MARKER\" > " + shlex.quote(str(Path(tmp,"main-body"))))
+        marker("main-body")
+        click(*tab_target("alpha.txt"))
+        wait(lambda s: "ALPHA_SOURCE" in s and "SIDE_READY>" in s, "document and side terminal")
+        # Close only detached group and automatically return to unified tabs.
+        row = terminal.capture().splitlines()[1]
+        side = row.index("1 bash", 35)
+        click(row.index("×", side), 1)
+        wait(lambda s: "Cols" not in s.splitlines()[0] and s.splitlines()[1].count(">_") == 1 and "ALPHA_SOURCE" in s, "empty group collapsed")
+        click(*tab_target(">_"))
+        shell("printf '%s' \"$FORGE_DRAG_MARKER\" > " + shlex.quote(str(Path(tmp,"survivor"))))
+        marker("survivor")
+        print("PASS: double-click, mixed reorder, split/merge, independent live terminals, background redraw, body focus, empty group collapse")
     finally:
         terminal.close()
