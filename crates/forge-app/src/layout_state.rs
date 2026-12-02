@@ -7,6 +7,7 @@ pub(super) struct LayoutState {
     terminal_height: Option<u16>,
     terminal_width: Option<u16>,
     terminal_position: TerminalPosition,
+    custom: CustomLayout,
     pub(super) splitter: SplitterState,
     pub(super) geometry: PaneLayout,
 }
@@ -19,6 +20,7 @@ impl Default for LayoutState {
             terminal_height: None,
             terminal_width: None,
             terminal_position: TerminalPosition::Bottom,
+            custom: CustomLayout::default(),
             splitter: SplitterState::default(),
             geometry: PaneLayout::default(),
         }
@@ -30,6 +32,7 @@ pub(super) struct PanePlan {
     pub(super) sidebar_width: u16,
     pub(super) terminal_height: u16,
     pub(super) terminal_width: u16,
+    pub(super) custom_split: Option<CustomSplit>,
     pub(super) show_list: bool,
     pub(super) show_preview: bool,
 }
@@ -48,6 +51,73 @@ pub(super) enum TerminalPosition {
     Bottom,
     Right,
     Main,
+    Custom,
+}
+
+/// The first editable workbench split: the document and terminal groups.
+/// Keep this independent from domain state; a later nested group model
+/// can replace the two leaves without changing their content stores.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub(super) enum SplitAxis {
+    #[default]
+    Columns,
+    Rows,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(default)]
+pub(super) struct CustomLayout {
+    pub(super) axis: SplitAxis,
+    pub(super) terminal_first: bool,
+    column_share: u16,
+    row_share: u16,
+}
+
+impl Default for CustomLayout {
+    fn default() -> Self {
+        Self {
+            axis: SplitAxis::Columns,
+            terminal_first: false,
+            column_share: 450,
+            row_share: 450,
+        }
+    }
+}
+
+impl CustomLayout {
+    fn share(self, axis: SplitAxis) -> u16 {
+        match axis {
+            SplitAxis::Columns => self.column_share,
+            SplitAxis::Rows => self.row_share,
+        }
+    }
+    fn set_share(&mut self, axis: SplitAxis, share: u16) {
+        let share = share.clamp(100, 900);
+        match axis {
+            SplitAxis::Columns => self.column_share = share,
+            SplitAxis::Rows => self.row_share = share,
+        }
+    }
+    fn size(self, axis: SplitAxis, available: u16, minimum: u16, reserve: u16) -> u16 {
+        (((u32::from(available) * u32::from(self.share(axis))) / 1000) as u16)
+            .clamp(minimum, available.saturating_sub(reserve).max(minimum))
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct CustomSplit {
+    pub(super) axis: SplitAxis,
+    pub(super) terminal_first: bool,
+    pub(super) terminal_size: u16,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum LayoutHeaderAction {
+    Position(TerminalPosition),
+    Rotate,
+    Swap,
+    Reset,
 }
 
 #[derive(Clone, serde::Serialize, serde::Deserialize)]
@@ -59,6 +129,8 @@ pub(super) struct LayoutSnapshot {
     terminal_width: Option<u16>,
     #[serde(default)]
     terminal_position: TerminalPosition,
+    #[serde(default)]
+    custom: CustomLayout,
 }
 
 impl LayoutState {
@@ -69,6 +141,7 @@ impl LayoutState {
             terminal_height: self.terminal_height,
             terminal_width: self.terminal_width,
             terminal_position: self.terminal_position,
+            custom: self.custom,
         }
     }
 
@@ -78,6 +151,9 @@ impl LayoutState {
         self.terminal_height = snapshot.terminal_height.map(|h| h.clamp(3, 1000));
         self.terminal_width = snapshot.terminal_width.map(|w| w.clamp(40, 1000));
         self.terminal_position = snapshot.terminal_position;
+        self.custom = snapshot.custom;
+        self.custom.column_share = self.custom.column_share.clamp(100, 900);
+        self.custom.row_share = self.custom.row_share.clamp(100, 900);
     }
 
     pub(super) fn terminal_position(&self) -> TerminalPosition {
@@ -92,10 +168,31 @@ impl LayoutState {
     pub(super) fn toggle_terminal_position(&mut self) -> TerminalPosition {
         let position = match self.terminal_position {
             TerminalPosition::Bottom => TerminalPosition::Right,
-            TerminalPosition::Right | TerminalPosition::Main => TerminalPosition::Bottom,
+            TerminalPosition::Right | TerminalPosition::Main | TerminalPosition::Custom => {
+                TerminalPosition::Bottom
+            }
         };
         self.set_terminal_position(position);
         position
+    }
+
+    pub(super) fn custom(&self) -> CustomLayout {
+        self.custom
+    }
+
+    pub(super) fn edit_custom(&mut self, action: LayoutHeaderAction) {
+        self.splitter.cancel();
+        match action {
+            LayoutHeaderAction::Rotate => {
+                self.custom.axis = match self.custom.axis {
+                    SplitAxis::Columns => SplitAxis::Rows,
+                    SplitAxis::Rows => SplitAxis::Columns,
+                }
+            }
+            LayoutHeaderAction::Swap => self.custom.terminal_first = !self.custom.terminal_first,
+            LayoutHeaderAction::Reset => self.custom = CustomLayout::default(),
+            LayoutHeaderAction::Position(_) => {}
+        }
     }
 
     pub(super) fn sidebar_visible(&self) -> bool {
@@ -139,25 +236,78 @@ impl LayoutState {
             0
         };
         let workspace_width = width.saturating_sub(terminal_width + u16::from(terminal_width > 0));
+        let custom_visible = terminal_open
+            && !terminal_maximized
+            && self.terminal_position == TerminalPosition::Custom
+            && width >= 80
+            && height >= 14;
+        // A column split needs 40 terminal columns, 24 document columns
+        // and a divider. Fall back to rows on narrow windows without
+        // overwriting the user's saved orientation.
+        let custom_axis = if self.custom.axis == SplitAxis::Columns
+            && width
+                >= activity_width
+                    .saturating_add(if self.sidebar_visible { 21 } else { 0 })
+                    .saturating_add(65)
+        {
+            SplitAxis::Columns
+        } else {
+            SplitAxis::Rows
+        };
         let dual = width >= 80;
         let sidebar_width = if dual {
             self.sidebar_width.clamp(
                 20,
-                workspace_width.saturating_sub(activity_width + 25).max(20),
+                workspace_width
+                    .saturating_sub(
+                        activity_width
+                            + if custom_visible && custom_axis == SplitAxis::Columns {
+                                66
+                            } else {
+                                25
+                            },
+                    )
+                    .max(20),
             )
         } else {
             workspace_width.saturating_sub(activity_width)
         };
+        let custom_split = custom_visible.then(|| {
+            let content_width = width.saturating_sub(
+                activity_width
+                    + if self.sidebar_visible {
+                        sidebar_width + 1
+                    } else {
+                        0
+                    },
+            );
+            let (available, minimum, reserve) = match custom_axis {
+                SplitAxis::Columns => (content_width.saturating_sub(1), 40, 24),
+                // Header, footer and divider occupy five rows total.
+                SplitAxis::Rows => (height.saturating_sub(5), 5, 4),
+            };
+            CustomSplit {
+                axis: custom_axis,
+                terminal_first: self.custom.terminal_first,
+                terminal_size: self.custom.size(custom_axis, available, minimum, reserve),
+            }
+        });
         PanePlan {
             dual,
             sidebar_width,
             terminal_width,
+            custom_split,
             terminal_height: if terminal_open
                 && !terminal_maximized
                 && terminal_width == 0
                 && self.terminal_position != TerminalPosition::Main
+                && custom_split.is_none()
             {
-                terminal_panel_height(height, self.terminal_height)
+                if self.terminal_position == TerminalPosition::Custom && height >= 14 {
+                    self.custom.size(SplitAxis::Rows, height - 5, 5, 4)
+                } else {
+                    terminal_panel_height(height, self.terminal_height)
+                }
             } else {
                 0
             },
@@ -168,6 +318,17 @@ impl LayoutState {
 
     fn sidebar_max(&self) -> u16 {
         let divider = self.geometry.terminal_divider;
+        if self.terminal_position == TerminalPosition::Custom
+            && divider.width == 1
+            && divider.height > 1
+        {
+            return self
+                .geometry
+                .window
+                .right()
+                .saturating_sub(self.geometry.activity.right() + 66)
+                .max(20);
+        }
         let right = if divider.width == 1 && divider.height > 1 {
             divider.x
         } else {
@@ -198,6 +359,16 @@ impl LayoutState {
     }
 
     pub(super) fn resize_terminal_width_at(&mut self, column: u16) {
+        if self.terminal_position == TerminalPosition::Custom {
+            let start = if self.geometry.sidebar_divider.width > 0 {
+                self.geometry.sidebar_divider.right()
+            } else {
+                self.geometry.activity.right()
+            };
+            let end = self.geometry.window.right();
+            self.resize_custom_split(SplitAxis::Columns, start, end, column);
+            return;
+        }
         let width = self.geometry.window.width;
         let requested = self
             .geometry
@@ -211,12 +382,58 @@ impl LayoutState {
     }
 
     pub(super) fn resize_terminal_at(&mut self, row: u16) {
+        if self.terminal_position == TerminalPosition::Custom && self.geometry.window.height >= 14 {
+            // The very narrow fallback always docks below the workspace,
+            // regardless of the saved swap preference.
+            if self.geometry.window.width < 80 {
+                let first = self.custom.terminal_first;
+                self.custom.terminal_first = false;
+                self.resize_custom_split(
+                    SplitAxis::Rows,
+                    self.geometry.header.bottom(),
+                    self.geometry.footer.y,
+                    row,
+                );
+                self.custom.terminal_first = first;
+                return;
+            }
+            self.resize_custom_split(
+                SplitAxis::Rows,
+                self.geometry.header.bottom(),
+                self.geometry.footer.y,
+                row,
+            );
+            return;
+        }
         let height = self.geometry.window.height;
         if height < 14 {
             return;
         }
         let requested = self.geometry.footer.y.saturating_sub(row.saturating_add(1));
         self.terminal_height = Some(terminal_panel_height(height, Some(requested)));
+    }
+
+    fn resize_custom_split(&mut self, axis: SplitAxis, start: u16, end: u16, coordinate: u16) {
+        let available = end.saturating_sub(start).saturating_sub(1);
+        if available == 0 {
+            return;
+        }
+        let (minimum, reserve) = match axis {
+            SplitAxis::Columns => (40, 24),
+            SplitAxis::Rows => (5, 4),
+        };
+        if available < minimum + reserve {
+            return;
+        }
+        let requested = if self.custom.terminal_first {
+            coordinate.saturating_sub(start)
+        } else {
+            end.saturating_sub(coordinate.saturating_add(1))
+        };
+        let requested = requested.clamp(minimum, available - reserve);
+        let share = ((u32::from(requested) * 1000 + u32::from(available) - 1)
+            / u32::from(available)) as u16;
+        self.custom.set_share(axis, share);
     }
 }
 
@@ -287,6 +504,72 @@ mod tests {
         );
         restored.toggle_terminal_position();
         assert_eq!(restored.terminal_height(), None);
+    }
+
+    #[test]
+    fn custom_split_keeps_orientation_ratios_and_presets_independent() {
+        let mut layout = LayoutState::default();
+        layout.set_terminal_position(TerminalPosition::Custom);
+        let plan = |state: &LayoutState, w, h| state.plan(w, h, PaneFocus::List, true, false, 5);
+        let initial = plan(&layout, 160, 40).custom_split.unwrap();
+        assert_eq!(initial.axis, SplitAxis::Columns);
+        assert!(!initial.terminal_first);
+        assert_eq!(initial.terminal_size, 55);
+        layout.geometry.window = Rect::new(0, 0, 160, 40);
+        layout.geometry.activity = Rect::new(0, 1, 5, 36);
+        layout.geometry.sidebar_divider = Rect::new(35, 1, 1, 36);
+        layout.geometry.header = Rect::new(0, 0, 160, 1);
+        layout.geometry.footer = Rect::new(0, 37, 160, 3);
+        layout.resize_terminal_width_at(89);
+        assert_eq!(
+            plan(&layout, 160, 40).custom_split.unwrap().terminal_size,
+            70
+        );
+        layout.edit_custom(LayoutHeaderAction::Swap);
+        assert!(plan(&layout, 160, 40).custom_split.unwrap().terminal_first);
+        layout.resize_terminal_width_at(96);
+        assert_eq!(
+            plan(&layout, 160, 40).custom_split.unwrap().terminal_size,
+            60
+        );
+        layout.edit_custom(LayoutHeaderAction::Rotate);
+        let row = plan(&layout, 160, 40).custom_split.unwrap();
+        assert_eq!(row.axis, SplitAxis::Rows);
+        assert!(row.terminal_first);
+        layout.resize_terminal_at(11);
+        assert_eq!(
+            plan(&layout, 160, 40).custom_split.unwrap().terminal_size,
+            10
+        );
+        layout.edit_custom(LayoutHeaderAction::Rotate);
+        assert_eq!(
+            plan(&layout, 160, 40).custom_split.unwrap().terminal_size,
+            60
+        );
+        // Temporary row fallback retains the requested column orientation.
+        assert_eq!(
+            plan(&layout, 85, 40).custom_split.unwrap().axis,
+            SplitAxis::Rows
+        );
+        assert_eq!(layout.custom().axis, SplitAxis::Columns);
+        assert!(plan(&layout, 60, 40).custom_split.is_none());
+        assert_eq!(plan(&layout, 60, 40).terminal_height, 10);
+        let saved = serde_json::to_string(&layout.snapshot()).unwrap();
+        let mut restored = LayoutState::default();
+        restored.restore(serde_json::from_str(&saved).unwrap());
+        assert_eq!(restored.terminal_position(), TerminalPosition::Custom);
+        assert_eq!(restored.custom(), layout.custom());
+        restored.set_terminal_position(TerminalPosition::Right);
+        assert_eq!(plan(&restored, 160, 40).terminal_width, 64);
+        restored.set_terminal_position(TerminalPosition::Bottom);
+        assert_eq!(restored.terminal_height(), None);
+        restored.set_terminal_position(TerminalPosition::Custom);
+        assert_eq!(
+            plan(&restored, 160, 40).custom_split.unwrap().terminal_size,
+            60
+        );
+        restored.edit_custom(LayoutHeaderAction::Reset);
+        assert_eq!(restored.custom(), CustomLayout::default());
     }
 
     #[test]

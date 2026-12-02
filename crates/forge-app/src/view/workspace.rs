@@ -10,7 +10,16 @@ pub(super) fn draw_workspace_header(
     model.layout_header_hits.clear();
     // Keep the existing one-row header. Dedicated layout controls never
     // obscure the workspace path/counts and do not change PTY geometry.
-    let dock_width = if area.width >= 78 { 34 } else { 0 };
+    let custom = model.layout_state.terminal_position() == layout_state::TerminalPosition::Custom;
+    let dock_width = if area.width >= 78 {
+        if custom {
+            62
+        } else {
+            43
+        }
+    } else {
+        0
+    };
     let title_area = Rect::new(
         area.x,
         area.y,
@@ -62,7 +71,7 @@ pub(super) fn draw_workspace_header(
         p,
     );
     if dock_width > 0 && area.height > 0 {
-        use layout_state::TerminalPosition;
+        use layout_state::{LayoutHeaderAction, SplitAxis, TerminalPosition};
         let x = area.right() - dock_width;
         frame.render_widget(
             Paragraph::new(" Terminal: ").style(Style::default().fg(p.fg_dim)),
@@ -81,6 +90,7 @@ pub(super) fn draw_workspace_header(
                 },
             ),
             (27, 7, TerminalPosition::Main, " Tabs  "),
+            (34, 9, TerminalPosition::Custom, " Custom  "),
         ] {
             let normal = if model.layout_state.terminal_position() == position {
                 Style::default()
@@ -93,11 +103,32 @@ pub(super) fn draw_workspace_header(
             model.layout_header_hits.draw_text(
                 frame,
                 Rect::new(x + offset, area.y, width, 1),
-                position,
+                LayoutHeaderAction::Position(position),
                 label,
                 normal,
                 Style::default().fg(p.on_accent).bg(p.accent),
             );
+        }
+        if custom {
+            let config = model.layout_state.custom();
+            let axis = match config.axis {
+                SplitAxis::Columns => " Cols ",
+                SplitAxis::Rows => " Rows ",
+            };
+            for (offset, width, action, label) in [
+                (43, 6, LayoutHeaderAction::Rotate, axis),
+                (49, 6, LayoutHeaderAction::Swap, " Swap "),
+                (55, 7, LayoutHeaderAction::Reset, " Reset "),
+            ] {
+                model.layout_header_hits.draw_text(
+                    frame,
+                    Rect::new(x + offset, area.y, width, 1),
+                    action,
+                    label,
+                    Style::default().fg(p.accent).bg(p.bg),
+                    Style::default().fg(p.on_accent).bg(p.accent),
+                );
+            }
         }
     }
 }

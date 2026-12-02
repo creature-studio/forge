@@ -61,7 +61,7 @@ pub(super) fn draw_terminal_bar(
     let position_label = match model.layout_state.terminal_position() {
         layout_state::TerminalPosition::Bottom => " ▥ ",
         layout_state::TerminalPosition::Right => " ▤ ",
-        layout_state::TerminalPosition::Main => " ▥ ",
+        layout_state::TerminalPosition::Main | layout_state::TerminalPosition::Custom => " ▥ ",
     };
     let mut controls: Vec<_> = if area.width < 24 {
         vec![
@@ -358,9 +358,9 @@ fn tab_action_hint(model: &App, action: TerminalTabAction) -> (String, Option<St
         TerminalTabAction::TogglePosition => (
             match model.layout_state.terminal_position() {
                 layout_state::TerminalPosition::Bottom => "Move terminal right",
-                layout_state::TerminalPosition::Right | layout_state::TerminalPosition::Main => {
-                    "Move terminal to bottom"
-                }
+                layout_state::TerminalPosition::Right
+                | layout_state::TerminalPosition::Main
+                | layout_state::TerminalPosition::Custom => "Move terminal to bottom",
             }
             .into(),
             None,

@@ -530,6 +530,7 @@ pub fn Workspace(props: &mut WorkspaceProps, mut hooks: Hooks) -> impl Into<AnyE
         sidebar_width,
         terminal_height,
         terminal_width,
+        custom_split,
         show_list,
         show_preview,
     } = model.layout_state.plan(
@@ -583,7 +584,33 @@ pub fn Workspace(props: &mut WorkspaceProps, mut hooks: Hooks) -> impl Into<AnyE
                     if dual && show_list {
                         View(width: Constraint::Length(1)) { NativePane(kind: PaneKind::Divider) }
                     }
-                    if show_preview {
+                    if let Some(split) = custom_split {
+                        View(width: Constraint::Min(0), flex_direction: if split.axis == layout_state::SplitAxis::Columns { Direction::Horizontal } else { Direction::Vertical }) {
+                            if split.terminal_first {
+                                View(width: if split.axis == layout_state::SplitAxis::Columns { Constraint::Length(split.terminal_size) } else { Constraint::Percentage(100) },
+                                     height: if split.axis == layout_state::SplitAxis::Rows { Constraint::Length(split.terminal_size) } else { Constraint::Percentage(100) }) {
+                                    NativePane(kind: PaneKind::Terminal)
+                                }
+                                View(width: if split.axis == layout_state::SplitAxis::Columns { Constraint::Length(1) } else { Constraint::Percentage(100) },
+                                     height: if split.axis == layout_state::SplitAxis::Rows { Constraint::Length(1) } else { Constraint::Percentage(100) }) {
+                                    NativePane(kind: PaneKind::TerminalDivider)
+                                }
+                            }
+                            View(width: Constraint::Min(0), height: Constraint::Min(0)) {
+                                NativePane(kind: PaneKind::Preview)
+                            }
+                            if !split.terminal_first {
+                                View(width: if split.axis == layout_state::SplitAxis::Columns { Constraint::Length(1) } else { Constraint::Percentage(100) },
+                                     height: if split.axis == layout_state::SplitAxis::Rows { Constraint::Length(1) } else { Constraint::Percentage(100) }) {
+                                    NativePane(kind: PaneKind::TerminalDivider)
+                                }
+                                View(width: if split.axis == layout_state::SplitAxis::Columns { Constraint::Length(split.terminal_size) } else { Constraint::Percentage(100) },
+                                     height: if split.axis == layout_state::SplitAxis::Rows { Constraint::Length(split.terminal_size) } else { Constraint::Percentage(100) }) {
+                                    NativePane(kind: PaneKind::Terminal)
+                                }
+                            }
+                        }
+                    } else if show_preview {
                         View(width: Constraint::Min(0)) {
                             NativePane(kind: if main_terminal { PaneKind::MainTerminal } else { PaneKind::Preview })
                         }

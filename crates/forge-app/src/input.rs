@@ -533,6 +533,7 @@ impl App {
                 self.session.status = match position {
                     layout_state::TerminalPosition::Bottom => "Terminal dock: bottom".into(),
                     layout_state::TerminalPosition::Main => "Terminal in workspace tabs".into(),
+                    layout_state::TerminalPosition::Custom => "Custom layout".into(),
                     layout_state::TerminalPosition::Right => {
                         "Terminal dock: right (bottom on narrow screens)".into()
                     }
@@ -1661,8 +1662,12 @@ impl App {
             self.session.activity_pressed = None;
         }
         if !modal {
-            if let Some(position) = self.layout_header_hits.action_at(mouse.column, mouse.row) {
+            if let Some(action) = self.layout_header_hits.action_at(mouse.column, mouse.row) {
                 if matches!(mouse.kind, MouseEventKind::Down(MouseButton::Left)) {
+                    let layout_state::LayoutHeaderAction::Position(position) = action else {
+                        self.layout_state.edit_custom(action);
+                        return;
+                    };
                     self.layout_state.set_terminal_position(position);
                     if position != layout_state::TerminalPosition::Main
                         && !self
@@ -1676,6 +1681,7 @@ impl App {
                     self.session.status = match position {
                         layout_state::TerminalPosition::Bottom => "Terminal dock: bottom".into(),
                         layout_state::TerminalPosition::Main => "Terminal in workspace tabs".into(),
+                        layout_state::TerminalPosition::Custom => "Custom layout".into(),
                         layout_state::TerminalPosition::Right => {
                             "Terminal dock: right (bottom on narrow screens)".into()
                         }

@@ -408,6 +408,17 @@ mod tests {
         app.layout_state.geometry.window.width = 120;
         app.layout_state.adjust_sidebar(12);
         app.layout_state.set_sidebar_visible(false);
+        app.layout_state
+            .set_terminal_position(layout_state::TerminalPosition::Custom);
+        app.layout_state
+            .edit_custom(layout_state::LayoutHeaderAction::Rotate);
+        app.layout_state
+            .edit_custom(layout_state::LayoutHeaderAction::Swap);
+        app.layout_state.geometry.window.height = 40;
+        app.layout_state.geometry.header = ratatui::layout::Rect::new(0, 0, 120, 1);
+        app.layout_state.geometry.footer = ratatui::layout::Rect::new(0, 37, 120, 3);
+        app.layout_state.resize_terminal_at(13);
+        let custom = app.layout_state.custom();
         app.save_workspace_state();
         drop(app);
 
@@ -416,6 +427,14 @@ mod tests {
         other.restore_workspace_state();
         assert_eq!(other.layout_state.sidebar_width(), 30);
         assert!(other.layout_state.sidebar_visible());
+        assert_eq!(
+            other.layout_state.terminal_position(),
+            layout_state::TerminalPosition::Bottom
+        );
+        assert_eq!(
+            other.layout_state.custom(),
+            layout_state::CustomLayout::default()
+        );
         other.save_workspace_state();
         drop(other);
 
@@ -425,6 +444,15 @@ mod tests {
         finish_lists(&mut restored).await;
         assert_eq!(restored.layout_state.sidebar_width(), 42);
         assert!(!restored.layout_state.sidebar_visible());
+        assert_eq!(
+            restored.layout_state.terminal_position(),
+            layout_state::TerminalPosition::Custom
+        );
+        assert_eq!(restored.layout_state.custom(), custom);
+        let plan = restored
+            .layout_state
+            .plan(120, 40, PaneFocus::Preview, true, false, 5);
+        assert_eq!(plan.custom_split.unwrap().terminal_size, 12);
         assert_eq!(restored.files.selected_entry().unwrap().path, file);
         assert!(restored.terminals.active.is_none());
 

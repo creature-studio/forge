@@ -221,7 +221,7 @@ struct App {
     preview_state: PreviewState,
     workspace_tabs: workspace_tabs::WorkspaceTabs,
     workspace_tab_hits: HoverTargets<workspace_tabs::TabAction>,
-    layout_header_hits: HoverTargets<layout_state::TerminalPosition>,
+    layout_header_hits: HoverTargets<layout_state::LayoutHeaderAction>,
     // Preserve the previous Files preview while the Git tab owns the viewer.
     // A directory selection must not initiate a new preview.
     files_preview: Option<(Option<Preview>, usize, bool, EntryKind)>,
