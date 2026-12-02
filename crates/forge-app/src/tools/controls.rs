@@ -6,12 +6,26 @@ impl App {
         let Some(panel) = &mut self.tools.panel else {
             return;
         };
-        if key.code == KeyCode::Esc {
-            if matches!(panel.kind, PanelKind::Confirm(_)) {
-                // A cancelled confirmation must never retain a deferred
-                // "after operation" redirect for some later action.
-                self.tools.after = None;
+        // Confirmations exclusively own input; only an explicit accept or
+        // cancel may dismiss them. In particular F4 / letters / modified
+        // Enter cannot open another panel or reach the underlying PTY.
+        if let PanelKind::Confirm(operation) = &panel.kind {
+            match (key.code, key.modifiers) {
+                (KeyCode::Esc, KeyModifiers::NONE)
+                | (KeyCode::Char('c' | 'C'), KeyModifiers::CONTROL) => {
+                    self.tools.after = None;
+                    self.back_tools();
+                }
+                (KeyCode::Enter, KeyModifiers::NONE) => {
+                    let operation = operation.clone();
+                    let after = self.tools.after.take();
+                    self.start_tool_operation(operation, after);
+                }
+                _ => {}
             }
+            return;
+        }
+        if key.code == KeyCode::Esc {
             self.back_tools();
             return;
         }
@@ -121,10 +135,6 @@ impl App {
                     let value = panel.input.value().to_owned();
                     self.submit_prompt(action, value);
                 }
-                PanelKind::Confirm(operation) => {
-                    let after = self.tools.after.take();
-                    self.start_tool_operation(operation, after);
-                }
                 _ => {
                     if let Some(value) = selected {
                         self.activate_tool_row(kind, value);
@@ -157,6 +167,7 @@ impl App {
             RowValue::Command(c) => {
                 // File commands must never target a hidden Files selection.
                 if self.agent_desktop()
+                    && !matches!(c, Command::Settings | Command::ShortcutSettings)
                     && self.tools.panel.as_ref().is_some_and(|p| p.menu.is_some())
                 {
                     self.close_tools();

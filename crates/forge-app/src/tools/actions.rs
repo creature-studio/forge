@@ -50,6 +50,56 @@ impl App {
                     }
                 }
             }
+            ToggleConfirmSessionClose | CycleLiveSessionLimit => {
+                let mut next = self.config.clone();
+                let label = if matches!(command, ToggleConfirmSessionClose) {
+                    next.confirm_session_close = !next.confirm_session_close;
+                    format!("Confirm session close: {}", if next.confirm_session_close { "On" } else { "Off" })
+                } else {
+                    next.max_live_sessions = [8, 16, 32, 64].into_iter()
+                        .find(|&n| n > next.max_live_sessions).unwrap_or(8);
+                    format!("Live session limit: {}", next.max_live_sessions)
+                };
+                match next.save() {
+                    Ok(()) => {
+                        self.config = next;
+                        self.session.status = format!("{label} · saved");
+                        let selected = self.tools.panel.as_ref().map_or(0, |p| p.selected);
+                        self.reload_tools();
+                        if let Some(p) = &mut self.tools.panel {
+                            p.selected = selected.min(p.rows.len().saturating_sub(1));
+                            p.message = self.session.status.clone();
+                        }
+                    }
+                    Err(err) => {
+                        self.session.status = format!("Setting not saved: {err}");
+                        if let Some(p) = &mut self.tools.panel {
+                            p.message = self.session.status.clone();
+                        }
+                    }
+                }
+            }
+            ToggleConfirmExit => {
+                let mut next = self.config.clone();
+                next.confirm_exit = !next.confirm_exit;
+                match next.save() {
+                    Ok(()) => {
+                        self.config = next;
+                        self.session.status = format!("Confirm exit: {} · saved", if self.config.confirm_exit { "On" } else { "Off" });
+                        let selected = self.tools.panel.as_ref().map_or(0, |p| p.selected);
+                        self.reload_tools();
+                        if let Some(p) = &mut self.tools.panel {
+                            p.selected = selected.min(p.rows.len().saturating_sub(1));
+                        }
+                    }
+                    Err(err) => {
+                        self.session.status = format!("Confirm exit not saved: {err}");
+                        if let Some(p) = &mut self.tools.panel {
+                            p.message = self.session.status.clone();
+                        }
+                    }
+                }
+            }
             ToggleTerminalHistory => {
                 let mut next = self.config.clone();
                 next.terminal_history = !next.terminal_history;
@@ -776,6 +826,16 @@ impl App {
             }
             return;
         }
+        if matches!(operation, Operation::Quit) {
+            self.close_tools();
+            self.session.should_quit = true;
+            return;
+        }
+        if let Operation::CloseSession(id) = operation {
+            self.close_tools();
+            self.close_terminal_tab_now(id);
+            return;
+        }
         self.cancel_tool_read();
         let root = self.files.root().to_path_buf();
         let repo = self.repo_root().unwrap_or_else(|| root.clone());
@@ -797,6 +857,9 @@ impl App {
             Some("tools:write".into()),
             async move {
                 let message = match operation {
+                    Operation::Quit | Operation::CloseSession(_) => {
+                        unreachable!("session lifecycle is handled synchronously")
+                    }
                     Operation::Files(op) => {
                         tokio::task::spawn_blocking(move || forge_fs::workspace::operate(&root, op))
                             .await??

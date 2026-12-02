@@ -21,9 +21,38 @@ const RESET_INPUT_MODES: &[u8] =
 pub(super) struct InputProtocol {
     foreground: Option<i32>,
     mouse_owner: Option<i32>,
+    shell_owner: Option<i32>,
 }
 
 impl InputProtocol {
+    pub(super) fn with_shell_owner(shell_owner: Option<i32>) -> Self {
+        Self {
+            shell_owner,
+            ..Self::default()
+        }
+    }
+
+    // Output read from the PTY is not tagged with a process group. A short-lived
+    // TUI can exit before the reader observes its final DECSET, attributing it
+    // to the interactive shell. Never grant such a lease to the shell itself.
+    fn is_shell_owner(&self, foreground: Option<i32>) -> bool {
+        if self.shell_owner.is_none() || self.shell_owner != foreground {
+            return false;
+        }
+        #[cfg(target_os = "linux")]
+        if let Some(pid) = foreground {
+            // An explicit exec of a TUI can keep the shell's process group.
+            // Permit it once the executable is no longer an interactive shell.
+            if let Ok(exe) = std::fs::read_link(format!("/proc/{pid}/exe")) {
+                return exe
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .is_some_and(is_shell_name);
+            }
+        }
+        true
+    }
+
     /// Advances the protocol epoch and releases every input capability
     /// negotiated by the previous foreground job.
     pub(super) fn sync<CB: vt100::Callbacks>(
@@ -64,6 +93,20 @@ impl InputProtocol {
         }
     }
 
+    // The writer only observes the lease. Decoder changes and revision
+    // accounting remain on the normal reader/UI paths.
+    pub(super) fn has_mouse_lease<CB: vt100::Callbacks>(
+        &self,
+        parser: &Parser<CB>,
+        foreground: Option<i32>,
+    ) -> bool {
+        foreground.is_some()
+            && self.foreground == foreground
+            && self.mouse_owner == foreground
+            && !self.is_shell_owner(foreground)
+            && parser.screen().mouse_protocol_mode() != MouseProtocolMode::None
+    }
+
     pub(super) fn mouse<CB: vt100::Callbacks>(
         &mut self,
         parser: &mut Parser<CB>,
@@ -73,10 +116,22 @@ impl InputProtocol {
         if foreground.is_none() || self.mouse_owner != foreground {
             return None;
         }
+        if self.is_shell_owner(foreground) {
+            self.mouse_owner = None;
+            parser.process(b"\x1b[?9l\x1b[?1000l\x1b[?1002l\x1b[?1003l\x1b[?1005l\x1b[?1006l");
+            return None;
+        }
         let screen = parser.screen();
         let mode = screen.mouse_protocol_mode();
         (mode != MouseProtocolMode::None).then_some((mode, screen.mouse_protocol_encoding()))
     }
+}
+
+pub(super) fn is_shell_name(name: &str) -> bool {
+    matches!(
+        name,
+        "bash" | "zsh" | "sh" | "dash" | "fish" | "ksh" | "tcsh" | "csh" | "ash" | "nu" | "pwsh"
+    )
 }
 
 #[cfg(test)]

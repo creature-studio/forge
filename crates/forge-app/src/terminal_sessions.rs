@@ -147,12 +147,16 @@ impl TerminalSessions {
         }
     }
 
-    pub(super) fn can_open(&self) -> bool {
-        self.inactive.len() < 7
-            || self
-                .active
-                .as_ref()
-                .is_none_or(|t| t.ended.load(Ordering::Acquire))
+    pub(super) fn live_count(&self) -> usize {
+        self.inactive
+            .iter()
+            .chain(self.active.iter())
+            .filter(|t| !t.ended.load(Ordering::Acquire))
+            .count()
+    }
+
+    pub(super) fn can_open(&self, limit: usize) -> bool {
+        self.live_count() < limit.clamp(1, 64)
     }
 
     pub(super) fn install(&mut self, mut next: EmbeddedTerminal) {
@@ -168,9 +172,27 @@ impl TerminalSessions {
             |active| active.maximized,
         );
         if let Some(mut previous) = self.active.take() {
-            if !previous.ended.load(Ordering::Acquire) {
-                previous.set_visible(false);
-                self.inactive.push(previous);
+            previous.set_visible(false);
+            self.inactive.push(previous);
+        }
+        // Keep exited scrollback inspectable, with a bounded in-memory archive.
+        while self
+            .inactive
+            .iter()
+            .filter(|t| t.ended.load(Ordering::Acquire))
+            .count()
+            > 16
+        {
+            if let Some((index, _)) = self
+                .inactive
+                .iter()
+                .enumerate()
+                .filter(|(_, t)| t.ended.load(Ordering::Acquire))
+                .min_by_key(|(_, t)| t.id)
+            {
+                self.inactive.remove(index);
+            } else {
+                break;
             }
         }
         next.activate();
@@ -258,6 +280,27 @@ impl TerminalSessions {
 mod tests {
     use super::*;
     use std::sync::Arc;
+
+    #[test]
+    fn ended_background_session_does_not_consume_live_budget() {
+        let dir = tempfile::tempdir().unwrap();
+        let notify = Arc::new(tokio::sync::Notify::new());
+        let mut sessions = TerminalSessions::default();
+        sessions.install(EmbeddedTerminal::start(dir.path(), 80, 12, notify.clone()).unwrap());
+        let first = sessions.active.as_ref().unwrap().id;
+        assert!(!sessions.can_open(1));
+        sessions
+            .active
+            .as_ref()
+            .unwrap()
+            .ended
+            .store(true, Ordering::Release);
+        assert!(sessions.can_open(1));
+        sessions.install(EmbeddedTerminal::start(dir.path(), 80, 12, notify).unwrap());
+        assert_eq!(sessions.live_count(), 1);
+        assert!(sessions.get(first).is_some());
+        assert!(!sessions.can_open(1));
+    }
 
     #[tokio::test]
     async fn tabs_keep_panel_maximization_and_background_sessions_unfocused() {

@@ -58,6 +58,7 @@ pub(super) fn draw_agent_session_header(
         .unwrap_or(area.right());
     let width = right.saturating_sub(area.x);
     if let Some((id, title)) = title {
+        let title = format!("#{id} {title}");
         let label_width = width.saturating_sub(3);
         if label_width > 0 {
             frame.render_widget(
@@ -104,6 +105,9 @@ pub(super) fn draw_terminal_bar(
         ratatui::widgets::Block::default().style(Style::default().bg(palette.bg)),
         bar,
     );
+    if show_tabs && model.agent_desktop() {
+        model.acknowledge_agent_badges();
+    }
     let group = show_tabs.then(|| model.terminal_tab_group());
     let current = group.as_ref().and_then(|group| group.active);
     let tabs = group.map(|group| group.items).unwrap_or_default();
@@ -842,6 +846,10 @@ mod tests {
         assert_eq!(app.terminals.active.as_ref().unwrap().id, first);
         paint(&mut app, 95);
         click(&mut app, TerminalTabAction::Close(second));
+        assert!(app.terminals.get(second).is_some());
+        assert!(matches!(app.tools.panel.as_ref().map(|p| &p.kind),
+            Some(tools::PanelKind::Confirm(tools::Operation::CloseSession(id))) if *id == second));
+        app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
         assert_eq!(app.terminals.active.as_ref().unwrap().id, first);
         assert!(app.terminals.inactive().is_empty());
         paint(&mut app, 95);

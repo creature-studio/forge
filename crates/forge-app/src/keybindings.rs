@@ -92,7 +92,7 @@ static BINDINGS: &[Binding] = &[
     binding!("move_child", "Open child", false, "l", "l"),
     binding!("preview_mode", "Markdown Preview / Code", false, "F3", "F3"),
     binding!("help", "Help", false, "F5", "F5"),
-    binding!("quit", "Quit workspace", false, "q", "q"),
+    binding!("quit", "Quit workspace", false, "Ctrl+q", "Ctrl+q"),
     binding!(
         "ctrl_c_guard",
         "Ctrl-C never exits",

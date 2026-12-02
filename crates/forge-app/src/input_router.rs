@@ -43,7 +43,7 @@ impl WorkspaceEscape {
 }
 
 /// Prevent undefined modifier chords from becoming destructive plain-letter
-/// commands (Ctrl+Q => q quit, Ctrl+X => x discard, etc.).
+/// commands (Ctrl+X => x discard, etc.). Ctrl+Q is a separate host action.
 pub(super) fn workspace_modifier_allowed(key: KeyEvent) -> bool {
     let mods = key.modifiers;
     if !mods.intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) {

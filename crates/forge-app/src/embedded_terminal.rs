@@ -28,6 +28,7 @@ pub(super) use recovery::RestorableTab;
 pub(super) use retained_history::HistorySnapshot;
 mod protocol;
 mod search;
+mod selection;
 pub(crate) mod shell;
 use input::InputWriter;
 use protocol::InputProtocol;
@@ -334,6 +335,11 @@ pub struct EmbeddedTerminal {
     // Logical buffer rows, not viewport rows.
     selection: Option<((u16, i64), (u16, i64))>,
     selection_edge: Option<(u16, isize)>,
+    selection_gesture: selection::Gesture,
+    shift_click_anchor: Option<selection::Range>,
+    selection_view: Option<selection::Frozen>,
+    selection_frame: Option<RenderSnapshot>,
+    selection_copy: Option<String>,
     // Display-only drag feedback when a child TUI owns mouse input. Never
     // used for copy or key routing: the child retains its native selection.
     native_highlight: Option<((u16, u16), (u16, u16))>,
@@ -374,6 +380,7 @@ impl EmbeddedTerminal {
         self.visible = visible;
         if !visible {
             self.cancel_pointer_capture();
+            self.area = Rect::default();
             self.set_focused(false);
         }
     }
@@ -428,6 +435,22 @@ impl EmbeddedTerminal {
         };
         cmd.env("TERM", "xterm-256color");
         let child = pty.slave.spawn_command(cmd)?;
+        // A shell's own foreground group is not a mouse-aware child. Explicit
+        // agent/custom application profiles keep normal mouse negotiation.
+        #[cfg(unix)]
+        let shell_owner = if profile.is_none()
+            || profile.is_some_and(|p| {
+                p.command
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .is_some_and(protocol::is_shell_name)
+            }) {
+            child.process_id().and_then(|pid| i32::try_from(pid).ok())
+        } else {
+            None
+        };
+        #[cfg(not(unix))]
+        let shell_owner = None;
         drop(pty.slave);
         let writer = Arc::new(InputWriter::new(pty.master.take_writer()?)?);
         let mut reader = pty.master.try_clone_reader()?;
@@ -454,7 +477,7 @@ impl EmbeddedTerminal {
         let revision = Arc::new(AtomicU64::new(0));
         let parser_revision = Arc::new(AtomicU64::new(0));
         let read_parser_revision = parser_revision.clone();
-        let protocol = Arc::new(Mutex::new(InputProtocol::default()));
+        let protocol = Arc::new(Mutex::new(InputProtocol::with_shell_owner(shell_owner)));
         let master = Arc::new(Mutex::new(pty.master));
         let read_master = master.clone();
         let read_protocol = protocol.clone();
@@ -565,6 +588,11 @@ impl EmbeddedTerminal {
             area: Rect::default(),
             selection: None,
             selection_edge: None,
+            selection_gesture: selection::Gesture::default(),
+            shift_click_anchor: None,
+            selection_view: None,
+            selection_frame: None,
+            selection_copy: None,
             native_highlight: None,
             native_press: None,
             left_gesture: None,
@@ -664,12 +692,13 @@ impl EmbeddedTerminal {
         self.tab_title.lock().is_ok_and(|state| state.dirty)
     }
 
-    pub fn resize(&mut self, cols: u16, rows: u16) {
-        let new_size = (cols.max(1), rows.max(1));
-        if self.size == new_size {
-            return;
-        }
+    fn reset_host_selection(&mut self) {
         self.selection = None;
+        self.selection_gesture.reset();
+        self.shift_click_anchor = None;
+        self.selection_view = None;
+        self.selection_frame = None;
+        self.selection_copy = None;
         self.selection_edge = None;
         if matches!(
             self.left_gesture,
@@ -677,6 +706,14 @@ impl EmbeddedTerminal {
         ) {
             self.left_gesture = None;
         }
+    }
+
+    pub fn resize(&mut self, cols: u16, rows: u16) {
+        let new_size = (cols.max(1), rows.max(1));
+        if self.size == new_size {
+            return;
+        }
+        self.reset_host_selection();
         self.native_highlight = None;
         self.native_press = None;
         if self
@@ -711,6 +748,32 @@ impl EmbeddedTerminal {
             ));
         }
         self.writer.send(bytes)
+    }
+
+    // Mouse reports are speculative input for a particular foreground job.
+    // Revalidate at the asynchronous writer, not only when the UI enqueues.
+    fn write_mouse_input(&mut self, bytes: &[u8], owner: Option<i32>) -> std::io::Result<()> {
+        if self.ended.load(Ordering::Acquire) {
+            return Ok(());
+        }
+        let master = Arc::downgrade(&self.master);
+        let protocol = Arc::downgrade(&self.protocol);
+        let parser = Arc::downgrade(&self.parser);
+        self.writer.send_guarded(bytes, move || {
+            let (Some(master), Some(protocol), Some(parser)) =
+                (master.upgrade(), protocol.upgrade(), parser.upgrade())
+            else {
+                return false;
+            };
+            let current = master.lock().ok().and_then(|m| foreground_owner(&**m));
+            if current.is_none() || current != owner {
+                return false;
+            }
+            let (Ok(protocol), Ok(parser)) = (protocol.lock(), parser.lock()) else {
+                return false;
+            };
+            protocol.has_mouse_lease(&parser, current)
+        })
     }
 
     /// Read only the exact committed frame the user clicked. Stale frames
@@ -838,6 +901,10 @@ impl EmbeddedTerminal {
             self.refresh_search(None);
             return Ok(());
         }
+        self.reset_host_selection();
+        self.native_highlight = None;
+        self.native_press = None;
+        self.scroll_to_bottom();
         // Respect mode negotiated by the foreground program. In bracketed
         // paste, lines are delivered for editing rather than as Enter keys.
         let bracketed = self.input_screen(|screen| screen.bracketed_paste())?;
@@ -857,11 +924,10 @@ impl EmbeddedTerminal {
         let Some(data) = encode_key(key, application) else {
             return Ok(());
         };
-        self.scroll_to_bottom(); // any input returns to the live viewport
-        self.selection = None;
-        self.selection_edge = None;
+        self.reset_host_selection();
         self.native_highlight = None;
         self.native_press = None;
+        self.scroll_to_bottom(); // any input returns to the live viewport
         self.write_input(&data)
     }
 
@@ -869,6 +935,11 @@ impl EmbeddedTerminal {
         if amount != 0 {
             self.native_highlight = None;
             self.native_press = None;
+        }
+        if let Some(view) = self.selection_view.as_mut() {
+            view.scroll(amount);
+            self.revision.fetch_add(1, Ordering::Release);
+            return;
         }
         if let Ok(mut parser) = self.parser.lock() {
             let screen = parser.screen_mut();
@@ -895,6 +966,9 @@ impl EmbeddedTerminal {
     }
 
     fn buffer_point(&self, x: u16, y: u16) -> (u16, i64) {
+        if let Some(view) = self.selection_view.as_ref() {
+            return (x, view.first_row() + i64::from(y));
+        }
         let first = self
             .parser
             .lock()
@@ -903,9 +977,83 @@ impl EmbeddedTerminal {
         (x, first + i64::from(y))
     }
 
+    fn begin_selection_view(&mut self) {
+        if self.selection_view.is_some() || self.sync_update.load(Ordering::Acquire) {
+            return;
+        }
+        if let Ok(parser) = self.parser.lock() {
+            if !self.sync_update.load(Ordering::Acquire) {
+                self.selection_view = Some(selection::Frozen::new(
+                    &parser,
+                    self.parser_revision.load(Ordering::Acquire),
+                ));
+            }
+        }
+    }
+
+    /// Resume the live PTY immediately after release. Preserve the copied text,
+    /// even if the child has since overwritten the selected screen.
+    fn finish_selection(&mut self) -> Option<String> {
+        let range = self.selection?;
+        let text = if let Some(view) = self.selection_view.take() {
+            self.selection_frame = None;
+            let source_revision = view.revision;
+            let offset = view.offset();
+            let first = view.first_row();
+            let changed_offset = view.changed_offset();
+            let copied = view.finish(range, self.selection_gesture.unit);
+            if let Ok(mut parser) = self.parser.lock() {
+                let current_revision = self.parser_revision.load(Ordering::Acquire);
+                if changed_offset {
+                    let screen = parser.screen();
+                    let live = Self::first_buffer_row(&parser) + screen.scrollback() as i64;
+                    let desired = if offset == 0 {
+                        0
+                    } else {
+                        (live - first).max(0) as usize
+                    };
+                    if screen.scrollback() != desired {
+                        parser.screen_mut().set_scrollback(desired);
+                        self.parser_revision.fetch_add(1, Ordering::Release);
+                    }
+                }
+                if source_revision != current_revision {
+                    self.selection = None;
+                }
+            }
+            copied
+        } else {
+            self.selected_text()
+        };
+        self.selection_copy = text.clone();
+        self.revision.fetch_add(1, Ordering::Release);
+        text
+    }
+
+    fn selection_span(&mut self, point: selection::Point) -> selection::Range {
+        if matches!(
+            self.selection_gesture.unit,
+            selection::Unit::Cell | selection::Unit::Block
+        ) {
+            return (point, point);
+        }
+        if let Some(view) = self.selection_view.as_mut() {
+            return view.span(point, self.selection_gesture.unit);
+        }
+        self.parser
+            .lock()
+            .map(|parser| selection::span(&parser, point, self.selection_gesture.unit))
+            .unwrap_or((point, point))
+    }
+
     fn extend_selection(&mut self, x: u16, y: u16) {
         if let Some((start, _)) = self.selection {
-            self.selection = Some((start, self.buffer_point(x, y)));
+            let point = self.buffer_point(x, y);
+            self.selection = Some(if let Some(anchor) = self.selection_gesture.anchor {
+                selection::extend(anchor, self.selection_span(point))
+            } else {
+                (start, point)
+            });
             self.revision.fetch_add(1, Ordering::Release);
         }
     }
@@ -928,14 +1076,19 @@ impl EmbeddedTerminal {
         self.visible
             && self.left_gesture == Some(LeftGesture::HostSelection)
             && self.selection_edge.is_some()
-            && self.parser.lock().is_ok_and(|p| {
-                let screen = p.screen();
-                match self.selection_edge {
-                    Some((_, -1)) => screen.scrollback() < screen.scrollback_len(),
-                    Some(_) => screen.scrollback() > 0,
-                    None => false,
-                }
-            })
+            && if let Some(view) = self.selection_view.as_ref() {
+                self.selection_edge
+                    .is_some_and(|(_, direction)| view.can_scroll(direction))
+            } else {
+                self.parser.lock().is_ok_and(|p| {
+                    let screen = p.screen();
+                    match self.selection_edge {
+                        Some((_, -1)) => screen.scrollback() < screen.scrollback_len(),
+                        Some(_) => screen.scrollback() > 0,
+                        None => false,
+                    }
+                })
+            }
     }
 
     pub(super) fn tick_selection_autoscroll(&mut self) {
@@ -958,6 +1111,9 @@ impl EmbeddedTerminal {
     }
 
     pub fn scrollback_position(&self) -> usize {
+        if let Some(view) = self.selection_view.as_ref() {
+            return view.offset();
+        }
         self.parser
             .lock()
             .map(|parser| parser.screen().scrollback())
@@ -1023,6 +1179,9 @@ impl EmbeddedTerminal {
         }
         self.left_gesture = None;
         self.selection_edge = None;
+        if self.selection_view.is_some() {
+            self.finish_selection();
+        }
         self.native_press = None;
     }
 
@@ -1079,6 +1238,9 @@ impl EmbeddedTerminal {
             match event.kind {
                 MouseEventKind::Drag(MouseButton::Left) => {
                     self.left_gesture = Some(LeftGesture::HostSelection);
+                    self.selection_gesture.dragged();
+                    self.shift_click_anchor = None;
+                    self.begin_selection_view();
                     self.selection = Some((start, self.buffer_point(x, y)));
                     self.track_selection_edge(x, y);
                     self.revision.fetch_add(1, Ordering::Release);
@@ -1091,9 +1253,11 @@ impl EmbeddedTerminal {
                     // a text selection, not a click.
                     let end = self.buffer_point(x, y);
                     if start != end {
+                        self.selection_gesture.dragged();
+                        self.begin_selection_view();
                         self.selection = Some((start, end));
                         self.revision.fetch_add(1, Ordering::Release);
-                        return Ok(self.selected_text());
+                        return Ok(self.finish_selection());
                     }
                     // No movement: deliver a full click pair to the child.
                     let foreground = self
@@ -1118,7 +1282,7 @@ impl EmbeddedTerminal {
                     if let Some((mode, encoding)) = tracking {
                         for click in [down, event] {
                             if let Some(bytes) = encode_mouse(click, self.area, mode, encoding) {
-                                self.write_input(&bytes)?;
+                                self.write_mouse_input(&bytes, foreground)?;
                             }
                         }
                     }
@@ -1131,18 +1295,47 @@ impl EmbeddedTerminal {
         if self.left_gesture == Some(LeftGesture::HostSelection) {
             match event.kind {
                 MouseEventKind::Drag(MouseButton::Left) => {
+                    self.selection_gesture.dragged();
+                    self.shift_click_anchor = None;
+                    self.begin_selection_view();
                     self.track_selection_edge(x, y);
                     self.extend_selection(x, y);
                 }
                 MouseEventKind::Up(MouseButton::Left) => {
                     self.left_gesture = None;
                     self.selection_edge = None;
-                    self.extend_selection(x, y);
-                    if self.selection.is_some_and(|(start, end)| start != end) {
-                        return Ok(self.selected_text());
+                    let point = self.buffer_point(x, y);
+                    let single = matches!(
+                        self.selection_gesture.unit,
+                        selection::Unit::Cell | selection::Unit::Block
+                    );
+                    let unchanged = self
+                        .selection
+                        .is_some_and(|(a, b)| a == point && b == point);
+                    if single && unchanged {
+                        if let Some((anchor, _)) = self.shift_click_anchor.take() {
+                            self.selection = Some((anchor, point));
+                        } else {
+                            self.selection = None;
+                        }
+                        self.revision.fetch_add(1, Ordering::Release);
+                    } else {
+                        if single {
+                            self.selection_gesture.dragged();
+                        }
+                        self.shift_click_anchor = None;
+                        self.extend_selection(x, y);
                     }
+                    if self.selection.is_some_and(|(start, end)| start != end) || !single {
+                        return Ok(self.finish_selection());
+                    }
+                    self.selection_view = None;
+                    self.selection_frame = None;
                 }
                 MouseEventKind::ScrollUp | MouseEventKind::ScrollDown => {
+                    self.selection_gesture.dragged();
+                    self.shift_click_anchor = None;
+                    self.begin_selection_view();
                     self.scroll(if event.kind == MouseEventKind::ScrollUp {
                         -3
                     } else {
@@ -1203,7 +1396,7 @@ impl EmbeddedTerminal {
             }
             if let Some((mode, encoding)) = child_mouse {
                 if let Some(bytes) = encode_mouse(event, self.area, mode, encoding) {
-                    self.write_input(&bytes)?;
+                    self.write_mouse_input(&bytes, foreground)?;
                 }
             }
             if matches!(event.kind, MouseEventKind::Up(MouseButton::Left)) {
@@ -1215,28 +1408,54 @@ impl EmbeddedTerminal {
 
         if matches!(event.kind, MouseEventKind::Down(MouseButton::Left)) {
             self.set_focused(true);
-            self.selection = None;
+            let previous = self.selection.take();
+            self.selection_copy = None;
+            self.selection_view = None;
+            self.selection_frame = None;
             self.selection_edge = None;
             self.native_highlight = None;
             self.native_press = None;
-            if child_mouse.is_some()
-                && self.mouse_routing == MouseRouting::SelectText
-                && !event.modifiers.contains(KeyModifiers::CONTROL)
-            {
-                self.left_gesture = Some(LeftGesture::PendingClick(event, self.buffer_point(x, y)));
-                self.revision.fetch_add(1, Ordering::Release);
-                return Ok(None);
-            }
-            if child_mouse.is_some() {
-                self.left_gesture = Some(LeftGesture::ChildMouse);
-                self.native_press = Some((x, y));
-            } else {
-                self.left_gesture = Some(LeftGesture::HostSelection);
+            self.shift_click_anchor = None;
+            let selection_first = child_mouse.is_none()
+                || (self.mouse_routing == MouseRouting::SelectText
+                    && !event.modifiers.contains(KeyModifiers::CONTROL));
+            if selection_first {
                 let point = self.buffer_point(x, y);
-                self.selection = Some((point, point));
+                let block = event.modifiers.contains(KeyModifiers::ALT);
+                let unit = if block {
+                    self.selection_gesture.block();
+                    selection::Unit::Block
+                } else {
+                    self.selection_gesture.press(
+                        point,
+                        Instant::now(),
+                        self.parser_revision.load(Ordering::Acquire),
+                    )
+                };
+                if block {
+                    self.selection = Some((point, point));
+                    self.left_gesture = Some(LeftGesture::HostSelection);
+                } else if unit != selection::Unit::Cell {
+                    self.begin_selection_view();
+                    let span = self.selection_span(point);
+                    self.selection_gesture.anchor = Some(span);
+                    self.selection = Some(span);
+                    self.left_gesture = Some(LeftGesture::HostSelection);
+                } else if child_mouse.is_some() {
+                    self.left_gesture = Some(LeftGesture::PendingClick(event, point));
+                } else {
+                    if event.modifiers.contains(KeyModifiers::SHIFT) {
+                        self.shift_click_anchor = previous;
+                    }
+                    self.left_gesture = Some(LeftGesture::HostSelection);
+                    self.selection = Some((point, point));
+                }
                 self.revision.fetch_add(1, Ordering::Release);
                 return Ok(None);
             }
+            self.selection_gesture.reset();
+            self.left_gesture = Some(LeftGesture::ChildMouse);
+            self.native_press = Some((x, y));
             self.revision.fetch_add(1, Ordering::Release);
         }
         if matches!(
@@ -1249,7 +1468,7 @@ impl EmbeddedTerminal {
         }
         if let Some((mode, encoding)) = child_mouse {
             if let Some(bytes) = encode_mouse(event, self.area, mode, encoding) {
-                self.write_input(&bytes)?;
+                self.write_mouse_input(&bytes, foreground)?;
             }
             return Ok(None);
         }
@@ -1266,46 +1485,15 @@ impl EmbeddedTerminal {
     }
 
     pub fn selected_text(&self) -> Option<String> {
-        let (start, end) = self.selection?;
+        if let Some(copied) = self.selection_copy.as_ref() {
+            return Some(copied.clone());
+        }
+        let range = self.selection?;
+        if let Some(view) = self.selection_view.as_ref() {
+            return view.extract(range, self.selection_gesture.unit);
+        }
         let parser = self.parser.lock().ok()?;
-        // Copy via a private viewport without changing the displayed scrollback.
-        let mut screen = parser.screen().clone();
-        let base = if screen.alternate_screen() {
-            0
-        } else {
-            parser.callbacks().discarded_rows
-        };
-        let live = base + screen.scrollback_len() as i64;
-        let height = i64::from(screen.size().0.get());
-        let width = self.area.width;
-        let (a, b) = if (start.1, start.0) <= (end.1, end.0) {
-            (start, end)
-        } else {
-            (end, start)
-        };
-        let mut lines = Vec::new();
-        // Evicted rows must not be replaced with unrelated content.
-        if a.1 < base || b.1 >= live + height {
-            return None;
-        }
-        for y in a.1..=b.1 {
-            screen.set_scrollback((live - y).max(0) as usize);
-            let row = (y - live).max(0) as u16;
-            let left = if y == a.1 { a.0 } else { 0 };
-            let right = if y == b.1 {
-                b.0
-            } else {
-                width.saturating_sub(1)
-            };
-            let mut line = String::new();
-            for x in left..=right {
-                if let Some(cell) = screen.cell(row, x) {
-                    line.push_str(cell.contents());
-                }
-            }
-            lines.push(line.trim_end().to_string());
-        }
-        Some(lines.join("\n"))
+        selection::extract(&parser, range, self.selection_gesture.unit)
     }
 
     pub fn render(
@@ -1392,9 +1580,35 @@ impl EmbeddedTerminal {
                 first_row: previous.as_ref().map_or(0, |s| s.first_row),
             });
         }
+        if let Some(view) = self.selection_view.as_ref() {
+            let size = (area.width, area.height);
+            let first_row = view.first_row();
+            if self
+                .selection_frame
+                .as_ref()
+                .is_none_or(|frame| frame.size != size || frame.first_row != first_row)
+            {
+                let screen = view.screen();
+                self.selection_frame = Some(RenderSnapshot {
+                    revision: self.revision.load(Ordering::Acquire),
+                    parser_revision: view.revision,
+                    size,
+                    cells: (0..area.height)
+                        .flat_map(|y| (0..area.width).map(move |x| screen.cell(y, x).cloned()))
+                        .collect(),
+                    cursor: screen.cursor_position(),
+                    hide_cursor: true,
+                    scrolled_back: true,
+                    first_row,
+                });
+            } else if let Some(frame) = self.selection_frame.as_mut() {
+                frame.revision = self.revision.load(Ordering::Acquire);
+            }
+        }
         let snapshot = self
-            .last_complete_frame
+            .selection_frame
             .as_ref()
+            .or(self.last_complete_frame.as_ref())
             .expect("a snapshot was just built");
         let cells = &snapshot.cells;
         let cursor = snapshot.cursor;
@@ -1463,9 +1677,33 @@ impl EmbeddedTerminal {
                     .add_modifier(attrs);
                 if selection.is_some_and(|(start, end)| {
                     let row = snapshot.first_row + i64::from(y);
-                    (row, x) >= (start.1, start.0) && (row, x) <= (end.1, end.0)
+                    let left = if cell.is_wide_continuation() {
+                        x.saturating_sub(1)
+                    } else {
+                        x
+                    };
+                    let right = if cell.is_wide() {
+                        x.saturating_add(1)
+                    } else {
+                        x
+                    };
+                    if self.selection.is_some()
+                        && self.selection_gesture.unit == selection::Unit::Block
+                    {
+                        row >= start.1
+                            && row <= end.1
+                            && right >= start.0.min(end.0)
+                            && left <= start.0.max(end.0)
+                    } else {
+                        (row, right) >= (start.1, start.0) && (row, left) <= (end.1, end.0)
+                    }
                 }) {
-                    style = style.add_modifier(Modifier::REVERSED);
+                    if self.selection.is_some() {
+                        style = selection::highlight(style, bg, fg);
+                    } else {
+                        // Native child input keeps its existing visual-only feedback.
+                        style = style.add_modifier(Modifier::REVERSED);
+                    }
                 }
                 if self.search.open && self.search.revision == Some(snapshot.parser_revision) {
                     let point = (snapshot.first_row + i64::from(y), x);
@@ -2082,6 +2320,44 @@ mod tests {
         assert!(recorded.lock().unwrap().is_empty());
     }
 
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn late_mouse_negotiation_at_shell_prompt_is_rejected() {
+        let cwd = std::env::current_dir().unwrap();
+        let mut term =
+            EmbeddedTerminal::start(&cwd, 80, 20, Arc::new(tokio::sync::Notify::new())).unwrap();
+        term.area = Rect::new(0, 0, 80, 20);
+        let shell = term.child.process_id().unwrap() as i32;
+        for _ in 0..100 {
+            if term.master.lock().unwrap().process_group_leader() == Some(shell) {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(
+            term.master.lock().unwrap().process_group_leader(),
+            Some(shell)
+        );
+        let recorded = Arc::new(Mutex::new(Vec::new()));
+        term.writer = Arc::new(InputWriter::capture(Box::new(Capture(recorded.clone()))));
+        // Simulate unread output from a TUI after the shell regained control.
+        child_output(&term, Some(shell), b"\x1b[?1003h\x1b[?1006h");
+        for kind in [
+            MouseEventKind::Moved,
+            MouseEventKind::Down(MouseButton::Left),
+            MouseEventKind::Up(MouseButton::Left),
+        ] {
+            term.mouse(MouseEvent {
+                kind,
+                column: 7,
+                row: 4,
+                modifiers: KeyModifiers::NONE,
+            })
+            .unwrap();
+        }
+        assert!(recorded.lock().unwrap().is_empty());
+    }
+
     #[test]
     fn foreground_child_program_still_receives_mouse_reports() {
         let cwd = std::env::current_dir().unwrap();
@@ -2191,9 +2467,7 @@ mod tests {
             .unwrap();
             for x in 7..=9 {
                 assert!(
-                    ui.backend().buffer()[(x, 4)]
-                        .modifier
-                        .contains(Modifier::REVERSED),
+                    ui.backend().buffer()[(x, 4)].bg == Color::Rgb(43, 73, 104),
                     "selected column {x} was not highlighted"
                 );
             }
@@ -2901,6 +3175,131 @@ mod tests {
     }
 
     #[test]
+    fn terminal_mouse_click_units_and_frozen_output_selection() {
+        use ratatui::{backend::TestBackend, Terminal};
+        let cwd = std::env::current_dir().unwrap();
+        let mut term =
+            EmbeddedTerminal::start(&cwd, 24, 5, Arc::new(tokio::sync::Notify::new())).unwrap();
+        term.paste("exit\n").unwrap();
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while !term.ended.load(Ordering::Acquire) && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(term.ended.load(Ordering::Acquire));
+        term.parser = Arc::new(Mutex::new(TerminalParser::new_with_callbacks(
+            NonZeroU16::new(5).unwrap(),
+            NonZeroU16::new(24).unwrap(),
+            20,
+            TerminalCallbacks {
+                reply_writer: std::sync::Weak::new(),
+                pending: term.pending_clipboard.clone(),
+                title: term.tab_title.clone(),
+                discarded_rows: 0,
+                reported_cwd: None,
+            },
+        )));
+        term.parser.lock().unwrap().process(b"alpha beta\r\nsecond");
+        term.parser_revision.fetch_add(1, Ordering::Release);
+        term.area = Rect::new(0, 0, 24, 5);
+        let event = |kind, column, row, modifiers| MouseEvent {
+            kind,
+            column,
+            row,
+            modifiers,
+        };
+        let click = |term: &mut EmbeddedTerminal, x, y, modifiers| {
+            term.mouse(event(
+                MouseEventKind::Down(MouseButton::Left),
+                x,
+                y,
+                modifiers,
+            ))
+            .unwrap();
+            term.mouse(event(
+                MouseEventKind::Up(MouseButton::Left),
+                x,
+                y,
+                modifiers,
+            ))
+            .unwrap()
+        };
+        let none = KeyModifiers::NONE;
+        assert_eq!(click(&mut term, 1, 0, none), None);
+        assert_eq!(click(&mut term, 1, 0, none).as_deref(), Some("alpha"));
+        assert_eq!(click(&mut term, 1, 0, none).as_deref(), Some("alpha beta"));
+        let mut ui = Terminal::new(TestBackend::new(24, 5)).unwrap();
+        let draw = |term: &mut EmbeddedTerminal, ui: &mut Terminal<TestBackend>| {
+            ui.draw(|frame| {
+                term.render(
+                    frame,
+                    Rect::new(0, 0, 24, 5),
+                    Color::Black,
+                    Color::White,
+                    true,
+                )
+            })
+            .unwrap();
+        };
+        term.mouse(event(MouseEventKind::Down(MouseButton::Left), 0, 0, none))
+            .unwrap();
+        term.mouse(event(MouseEventKind::Drag(MouseButton::Left), 4, 0, none))
+            .unwrap();
+        draw(&mut term, &mut ui);
+        assert_eq!(ui.backend().buffer()[(0, 0)].symbol(), "a");
+        term.parser.lock().unwrap().process(b"\x1b[HXXXXX");
+        term.parser_revision.fetch_add(1, Ordering::Release);
+        term.revision.fetch_add(1, Ordering::Release);
+        draw(&mut term, &mut ui);
+        assert_eq!(ui.backend().buffer()[(0, 0)].symbol(), "a");
+        let text = term
+            .mouse(event(MouseEventKind::Up(MouseButton::Left), 4, 0, none))
+            .unwrap();
+        assert_eq!(text.as_deref(), Some("alpha"));
+        assert_eq!(term.selected_text().as_deref(), Some("alpha"));
+        draw(&mut term, &mut ui);
+        assert_eq!(ui.backend().buffer()[(0, 0)].symbol(), "X");
+        assert!(term.selection_view.is_none());
+        assert_eq!(term.drawn_revision, term.revision.load(Ordering::Acquire));
+        // Rectangular selection must be routed through the actual mouse path.
+        term.mouse(event(
+            MouseEventKind::Down(MouseButton::Left),
+            1,
+            0,
+            KeyModifiers::ALT,
+        ))
+        .unwrap();
+        term.mouse(event(
+            MouseEventKind::Drag(MouseButton::Left),
+            2,
+            1,
+            KeyModifiers::ALT,
+        ))
+        .unwrap();
+        assert_eq!(
+            term.mouse(event(
+                MouseEventKind::Up(MouseButton::Left),
+                2,
+                1,
+                KeyModifiers::ALT
+            ))
+            .unwrap()
+            .as_deref(),
+            Some("XX\nec")
+        );
+        // Shift-click extends a previously completed linear range.
+        term.mouse(event(MouseEventKind::Down(MouseButton::Left), 0, 0, none))
+            .unwrap();
+        term.mouse(event(MouseEventKind::Drag(MouseButton::Left), 1, 0, none))
+            .unwrap();
+        term.mouse(event(MouseEventKind::Up(MouseButton::Left), 1, 0, none))
+            .unwrap();
+        assert_eq!(
+            click(&mut term, 4, 0, KeyModifiers::SHIFT).as_deref(),
+            Some("XXXXX")
+        );
+    }
+
+    #[test]
     fn scrollback_selection_stays_on_text_and_extends_across_pages() {
         let cwd = std::env::current_dir().unwrap();
         let mut term =
@@ -3082,9 +3481,10 @@ mod tests {
                 .cells
                 .as_ptr()
         );
-        assert!(terminal.backend().buffer()[(0, 0)]
-            .modifier
-            .contains(Modifier::REVERSED));
+        assert_eq!(
+            terminal.backend().buffer()[(0, 0)].bg,
+            Color::Rgb(43, 73, 104)
+        );
         assert_eq!(
             embedded.drawn_revision,
             embedded.revision.load(Ordering::Acquire)

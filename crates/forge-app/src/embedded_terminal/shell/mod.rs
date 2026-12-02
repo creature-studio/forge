@@ -80,16 +80,10 @@ pub(crate) fn agent_profiles() -> Vec<ShellProfile> {
     ]
     .into_iter()
     .filter_map(|(command, name)| {
-        let path = find_exe(command).or_else(|| {
-            #[cfg(windows)]
-            {
-                find_exe(&format!("{command}.exe"))
-            }
-            #[cfg(not(windows))]
-            {
-                None
-            }
-        })?;
+        let path = find_exe(command);
+        #[cfg(windows)]
+        let path = path.or_else(|| find_exe(&format!("{command}.exe")));
+        let path = path?;
         Some(ShellProfile::new(
             format!("agent:{command}"),
             name,
@@ -221,7 +215,7 @@ mod tests {
             "shell"
         );
         assert!(
-            resolve_default(&TerminalConfig::default(), &[agent.clone()])
+            resolve_default(&TerminalConfig::default(), std::slice::from_ref(&agent))
                 .unwrap()
                 .is_none()
         );

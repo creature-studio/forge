@@ -3376,6 +3376,7 @@ async fn embedded_terminal_tabs_keep_sessions_and_close_independently() {
         &first_revision,
         &app.terminals.active.as_ref().unwrap().revision
     ));
+    app.config.confirm_session_close = false;
     app.handle_key(KeyEvent::new(KeyCode::Char('W'), shift_ctrl));
     assert_eq!(app.terminals.inactive().len(), 0);
     assert!(std::sync::Arc::ptr_eq(

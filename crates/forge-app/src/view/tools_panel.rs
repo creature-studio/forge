@@ -428,97 +428,19 @@ pub(super) fn draw_settings(frame: &mut Frame<'_>, area: Rect, model: &mut App, 
         } else {
             Style::default().fg(p.fg).bg(p.bg)
         };
-        let label = match i {
-            0 => "Tree Sticky Scroll",
-            1 => "Compact Folders",
-            2 => "Show hidden files",
-            3 => "Color theme",
-            4 => "Code auto wrap",
-            5 => "Focus Overview",
-            6 => "Git Gutter: staged",
-            7 => "Git Gutter: unstaged",
-            8 => "Terminal restore",
-            9 => "Terminal history",
-            11 => "Git file view",
-            _ => "Keyboard shortcuts",
-        };
-        let value = match i {
-            0 => {
-                if model.config.tree_sticky_scroll {
-                    "[ On ]"
-                } else {
-                    "[ Off ]"
-                }
-            }
-            1 => {
-                if model.config.compact_folders {
-                    "[ On ]"
-                } else {
-                    "[ Off ]"
-                }
-            }
-            2 => {
-                if model.config.show_hidden_files {
-                    "[ On ]"
-                } else {
-                    "[ Off ]"
-                }
-            }
-            3 => match model.config.theme.as_deref().unwrap_or("current") {
-                "vscode-dark" => "[ VS Code Dark ]",
-                "vscode-black" => "[ VS Code Black ]",
-                "github-dark" => "[ GitHub Dark ]",
-                "nord" => "[ Nord ]",
-                _ => "[ Current ]",
-            },
-            4 => {
-                if model.config.wrap_code {
-                    "[ On ]"
-                } else {
-                    "[ Off ]"
-                }
-            }
-            5 => {
-                if model.config.show_overview_ruler {
-                    "[ On ]"
-                } else {
-                    "[ Off ]"
-                }
-            }
-            6 => {
-                if model.config.git.show_staged_gutter {
-                    "[ On ]"
-                } else {
-                    "[ Off ]"
-                }
-            }
-            7 => {
-                if model.config.git.show_unstaged_gutter {
-                    "[ On ]"
-                } else {
-                    "[ Off ]"
-                }
-            }
-            8 => match model.config.terminal_restore {
-                forge_config::TerminalRestoreMode::Auto => "[ Auto ]",
-                forge_config::TerminalRestoreMode::Ask => "[ Ask ]",
-                forge_config::TerminalRestoreMode::Manual => "[ Manual ]",
-            },
-            9 => {
-                if model.config.terminal_history {
-                    "[ On ]"
-                } else {
-                    "[ Off ]"
-                }
-            }
-            11 => {
-                if model.config.history_flat_files {
-                    "[ Flat ]"
-                } else {
-                    "[ Tree ]"
-                }
-            }
-            _ => "[ Open F4 ]",
+        let row_label = &panel.rows[i].label;
+        let (label, raw_value) = row_label
+            .rsplit_once(" [")
+            .unwrap_or((row_label.as_str(), ""));
+        let raw_value = raw_value.trim_end_matches(']');
+        let value = match raw_value {
+            "vscode-dark" => "[ VS Code Dark ]".to_owned(),
+            "vscode-black" => "[ VS Code Black ]".to_owned(),
+            "github-dark" => "[ GitHub Dark ]".to_owned(),
+            "nord" => "[ Nord ]".to_owned(),
+            "current" => "[ Current ]".to_owned(),
+            "F4" => "[ Open F4 ]".to_owned(),
+            other => format!("[ {other} ]"),
         };
         let width = inner.width as usize;
         let content = format!(
@@ -535,18 +457,22 @@ pub(super) fn draw_settings(frame: &mut Frame<'_>, area: Rect, model: &mut App, 
     }
     let detail_y = rows_y.saturating_add(visible).saturating_add(1);
     if inner.bottom().saturating_sub(detail_y) > 0 {
-        let desc = match panel.selected {
-            0 => "Pin expanded parent directories above the scrolled tree.\nApplies to Files, Git Changes/Staged and Commit History.",
-            1 => "Join consecutive single-child folder paths into one row.\nApplies to Files, Git Changes/Staged and Commit History.",
-            2 => "Show dotfiles in the Files tree.\n.git remains hidden; tracked changes in Git are unaffected.",
-            3 => "Enter/Space cycles Current, VS Code Dark, VS Code Black, GitHub Dark and Nord.\nTheme changes apply immediately and persist across restarts.",
-            4 => "Soft-wrap long source lines (default On). When Off, horizontal scrolling is enabled.\nAlt+Left/Right pans by eight columns; Alt+Home/End jumps to edges.",
-            5 => "Show a compact overview of Git changes, search hits and viewport position.",
-            6 => "Show HEAD → Index staged changes in a secondary blue source gutter lane.\nCan overlap vivid unstaged markers; click the blue lane to peek.",
-            7 => "Show Index → Working Tree changes in source line numbers.\nClick a changed number to inspect its unstaged hunk.",
-            8 => "Auto: restore visible panel at startup or saved shells on open. Ask: choose saved tabs.\nManual: open a new shell; saved tabs stay in the profile menu. No command replay.",
-            9 => "Save and restore recent terminal output locally. May include sensitive text. Turn Off to stop saving/restoring; live scrollback stays available.",
-            11 => "Tree groups files by directory. Flat lists files directly with their parent paths in CHANGES, STAGED and HISTORY.",
+        let desc = match panel.rows.get(panel.selected).map(|row| &row.value) {
+            Some(tools::RowValue::Command(tools::Command::TreeStickyScroll)) => "Pin expanded parent directories above the scrolled tree.\nApplies to Files, Git Changes/Staged and Commit History.",
+            Some(tools::RowValue::Command(tools::Command::CompactFolders)) => "Join consecutive single-child folder paths into one row.\nApplies to Files, Git Changes/Staged and Commit History.",
+            Some(tools::RowValue::Command(tools::Command::Hidden)) => "Show dotfiles in the Files tree.\n.git remains hidden; tracked changes in Git are unaffected.",
+            Some(tools::RowValue::Command(tools::Command::CycleTheme)) => "Enter/Space cycles Current, VS Code Dark, VS Code Black, GitHub Dark and Nord.\nTheme changes apply immediately and persist across restarts.",
+            Some(tools::RowValue::Command(tools::Command::ToggleCodeWrap)) => "Soft-wrap long source lines (default On). When Off, horizontal scrolling is enabled.\nAlt+Left/Right pans by eight columns; Alt+Home/End jumps to edges.",
+            Some(tools::RowValue::Command(tools::Command::ToggleOverviewRuler)) => "Show a compact overview of Git changes, search hits and viewport position.",
+            Some(tools::RowValue::Command(tools::Command::ToggleStagedGutter)) => "Show HEAD → Index staged changes in a secondary blue source gutter lane.\nCan overlap vivid unstaged markers; click the blue lane to peek.",
+            Some(tools::RowValue::Command(tools::Command::ToggleUnstagedGutter)) => "Show Index → Working Tree changes in source line numbers.\nClick a changed number to inspect its unstaged hunk.",
+            Some(tools::RowValue::Command(tools::Command::CycleTerminalRestore)) => "Auto: restore saved shells when explicitly entering Agent. Ask: choose saved tabs.\nManual: open a new shell; saved tabs stay in the profile menu. No command replay.",
+            Some(tools::RowValue::Command(tools::Command::ToggleTerminalHistory)) => "Save and restore recent terminal output locally. May include sensitive text. Turn Off to stop saving/restoring; live scrollback stays available.",
+            Some(tools::RowValue::Command(tools::Command::HistoryFileView)) => "Tree groups files by directory. Flat lists files directly with their parent paths in CHANGES, STAGED and HISTORY.",
+            Some(tools::RowValue::Command(tools::Command::ToggleConfirmSessionClose)) => "Ask before closing a live terminal session. Exited sessions close without confirmation.",
+            Some(tools::RowValue::Command(tools::Command::CycleLiveSessionLimit)) => "Global live PTY limit across projects (8 / 16 / 32 / 64). Exited sessions do not count. Each project keeps at most eight live or saved sessions.",
+            Some(tools::RowValue::Command(tools::Command::ToggleConfirmExit)) => "Ask before closing Forge with Ctrl+Q. Off exits immediately. Running terminal sessions may be stopped.",
+            Some(tools::RowValue::Command(tools::Command::ToggleInlineBlame)) => "Show inline Git blame attribution in source previews.",
             _ => "Open the searchable F4 keyboard shortcuts view.\nExisting custom bindings remain unchanged.",
         };
         let detail = format!(" DESCRIPTION\n\n{desc}\n\nChanges save to ~/.forge/config.toml and survive a restart.\n{}",

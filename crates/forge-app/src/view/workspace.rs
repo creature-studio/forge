@@ -70,7 +70,7 @@ pub(super) fn draw_workspace_header(
     // The footer owns the branch and upstream divergence. Use the header
     // for complementary workspace counts instead of duplicating or cropping
     // a raw "## branch...origin" line.
-    let branch = if area.width >= 70 {
+    let branch = if !model.agent_desktop() && area.width >= 70 {
         if let Some(status) = model.scm.status() {
             Line::from(vec![
                 Span::styled(
@@ -88,28 +88,38 @@ pub(super) fn draw_workspace_header(
     } else {
         Line::default()
     };
-    let right_width = branch
-        .width()
-        .min(title_area.width.saturating_sub(4) as usize / 2);
-    let path_width = (title_area.width as usize)
-        .saturating_sub(14 + right_width + if right_width > 0 { 2 } else { 0 });
-    draw_balanced_line(
-        frame,
-        rows[0],
-        Line::from(vec![
-            Span::styled(
-                "forge",
-                Style::default().fg(p.fg).add_modifier(Modifier::BOLD),
+    let branch = if branch.width() <= title_area.width.saturating_sub(4) as usize / 2 {
+        branch
+    } else {
+        Line::default()
+    };
+    let right_width = branch.width();
+    use unicode_width::UnicodeWidthStr;
+    let left_width = (title_area.width as usize)
+        .saturating_sub(4 + right_width + if right_width > 0 { 2 } else { 0 });
+    let root = model.files.root();
+    let name = root
+        .file_name()
+        .map(|n| n.to_string_lossy())
+        .unwrap_or_else(|| root.to_string_lossy());
+    let name = fit_label(&name, left_width, false);
+    let path_width = left_width.saturating_sub(name.width() + 4);
+    let mut title = vec![Span::styled(
+        name,
+        Style::default().fg(p.fg).add_modifier(Modifier::BOLD),
+    )];
+    if path_width > 4 {
+        title.push(Span::styled("  /  ", Style::default().fg(p.fg_dim)));
+        title.push(Span::styled(
+            fit_label(
+                &root.display().to_string(),
+                path_width.saturating_sub(1),
+                true,
             ),
-            Span::styled("  /  ", Style::default().fg(p.fg_dim)),
-            Span::styled(
-                fit_label(&model.files.root().display().to_string(), path_width, true),
-                Style::default().fg(p.fg_dim),
-            ),
-        ]),
-        branch,
-        p,
-    );
+            Style::default().fg(p.fg_dim),
+        ));
+    }
+    draw_balanced_line(frame, rows[0], Line::from(title), branch, p);
 }
 
 pub(super) fn draw_pane_heading(

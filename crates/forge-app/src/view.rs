@@ -34,6 +34,20 @@ pub(crate) fn workspace_palette() -> Palette {
     palette
 }
 
+fn scrollbar_thumb(model: &App, palette: Palette, area: Rect, target: ScrollbarTarget) -> Color {
+    let captured = model
+        .scrollbar_drag
+        .is_some_and(|(active, _)| active == target);
+    let hovered = model
+        .scrollbar_pointer
+        .is_some_and(|point| area.contains(point));
+    if captured || (hovered && !model.modal_open()) {
+        palette.fg
+    } else {
+        palette.fg_dim
+    }
+}
+
 /// Theme presets reuse the existing Ratatui Kit palette and persist via Config.theme.
 /// Keep the original palette as the backwards-compatible default.
 fn theme_palette(name: Option<&str>) -> Palette {
@@ -77,6 +91,19 @@ pub struct WorkspaceProps {
     pub(super) keyboard_enhancement: Option<std::sync::Arc<super::KeyboardEnhancement>>,
     pub(super) editor_handoff:
         Option<std::sync::Arc<std::sync::Mutex<Option<tools::EditorResume>>>>,
+}
+
+fn dispatch_outer_event(model: &mut App, event: Event) -> bool {
+    let nav_before = input_trace::nav_state(model);
+    let input_event = event.clone();
+    match event {
+        Event::Key(key) if key.kind == KeyEventKind::Press => model.handle_key(key),
+        Event::Mouse(mouse) => model.handle_mouse(mouse),
+        Event::Paste(text) if model.handle_paste(&text) => {}
+        _ => return false,
+    }
+    input_trace::event(&input_event, nav_before, input_trace::nav_state(model));
+    true
 }
 
 #[component]
@@ -232,15 +259,8 @@ pub fn Workspace(props: &mut WorkspaceProps, mut hooks: Hooks) -> impl Into<AnyE
                         .filter_map(|id| model.terminals.get(id))
                         .any(changed)
                 } else {
-                    active.is_some_and(|t| {
-                        t.is_visible()
-                            && (changed(t)
-                                || model
-                                    .terminals
-                                    .inactive()
-                                    .iter()
-                                    .any(|tab| tab.tab_title_changed()))
-                    })
+                    active.is_some_and(|t| t.is_visible() && changed(t))
+                        || model.agent_badges_changed()
                 }
             };
             if changed {
@@ -450,23 +470,62 @@ pub fn Workspace(props: &mut WorkspaceProps, mut hooks: Hooks) -> impl Into<AnyE
             scheduler.cancel_key(key);
         }
     });
+    // No idle polling: only ambiguous Escape fragments arm a deadline.
+    let framing_app = app;
+    let framing_notify = framing_app.read().outer_input_notify.clone();
+    let mut framing_exit = hooks.use_exit();
+    hooks.use_future(async move {
+        loop {
+            let deadline = framing_app.read().outer_input.deadline();
+            if let Some(deadline) = deadline {
+                tokio::select! {
+                    _ = framing_notify.notified() => {}
+                    _ = tokio::time::sleep_until(deadline.into()) => {
+                        let mut model = framing_app.write();
+                        let events = model.outer_input.expire(Instant::now());
+                        for event in events {
+                            dispatch_outer_event(&mut model, event);
+                            if model.session.should_quit { break; }
+                        }
+                        if model.session.should_quit {
+                            model.save_workspace_state();
+                            framing_exit();
+                        }
+                    }
+                }
+            } else {
+                framing_notify.notified().await;
+            }
+        }
+    });
     let mut exit = hooks.use_exit();
     let editor_handoff = props.editor_handoff.clone();
-    hooks.use_event_handler(EventScope::Current, EventPriority::Normal, move |event| {
+    // App-owned modals must pass through the same framing and lifecycle
+    // path as the desktop. Current-layer handlers would bypass this while
+    // the kit's modal layer blocks the root. The commit composer alone
+    // owns its draft locally and retains its dedicated layer.
+    hooks.use_event_handler(EventScope::Global, EventPriority::High, move |event| {
         let mut model = app.write_no_update();
-        let nav_before = input_trace::nav_state(&model);
-        let input_event = event.clone();
-        match event {
-            Event::Key(key) if key.kind == KeyEventKind::Press => model.handle_key(key),
-            Event::Mouse(mouse) => model.handle_mouse(mouse),
-            Event::Paste(text) => {
-                if !model.handle_paste(&text) {
-                    return EventResult::Ignored;
-                }
-            }
-            _ => return EventResult::Ignored,
+        if model.modal_owner() == Some(input_router::KeyOwner::Commit) {
+            return EventResult::Ignored;
         }
-        input_trace::event(&input_event, nav_before, input_trace::nav_state(&model));
+        let before = model.outer_input.deadline();
+        let events = model.outer_input.push(event, Instant::now());
+        if before != model.outer_input.deadline() {
+            model.outer_input_notify.notify_one();
+        }
+        // A buffered or discarded fragment is consumed by Forge. Nothing
+        // below may reinterpret its partial bytes as a keyboard event.
+        let mut consumed = events.is_empty();
+        for event in events {
+            consumed |= dispatch_outer_event(&mut model, event);
+            if model.session.should_quit {
+                break;
+            }
+        }
+        if !consumed {
+            return EventResult::Ignored;
+        }
         if let Some(handoff) = &editor_handoff {
             if let Some(resume) = tools::EditorResume::capture(&mut model) {
                 *handoff.lock().expect("editor handoff") = Some(resume);
@@ -574,6 +633,7 @@ pub fn Workspace(props: &mut WorkspaceProps, mut hooks: Hooks) -> impl Into<AnyE
         model.desktop_hits.clear();
         model.menu_hits.clear();
         model.agent_hits.clear();
+        model.desktop.agent_list_area = Rect::default();
         model.terminal_tab_hits.clear();
         model.terminal_tab_bar = Rect::default();
         model.tab_interaction.clear_rendered();
@@ -586,7 +646,7 @@ pub fn Workspace(props: &mut WorkspaceProps, mut hooks: Hooks) -> impl Into<AnyE
                         NativePane(kind: PaneKind::Header)
                     }
                     View(height: Constraint::Min(0), flex_direction: Direction::Horizontal) {
-                        if width >= 80 {
+                        if width >= 80 && height >= 20 {
                             View(width: Constraint::Length(25)) {
                                 NativePane(kind: PaneKind::AgentSidebar)
                             }
@@ -705,41 +765,12 @@ pub fn Workspace(props: &mut WorkspaceProps, mut hooks: Hooks) -> impl Into<AnyE
 }
 
 #[component]
-fn TextEditor(mut hooks: Hooks) -> impl Into<AnyElement<'static>> {
-    let app = *hooks.use_context::<State<App>>();
-    hooks.use_event_handler(EventScope::Current, EventPriority::Normal, move |event| {
-        // Kit 0.10 renders after every dispatched terminal event. A reactive
-        // write here leaves a second wakeup queued and paints each key twice.
-        // Background job completions still use reactive writes in Workspace.
-        let mut model = app.write_no_update();
-        match event {
-            Event::Key(key) if key.kind == KeyEventKind::Press => model.handle_key(key),
-            Event::Mouse(mouse) => model.handle_mouse(mouse),
-            Event::Paste(text) => {
-                model.handle_paste(&text);
-            }
-            _ => {}
-        }
-        EventResult::Consumed
-    });
+fn TextEditor() -> impl Into<AnyElement<'static>> {
     element!(NativePane(kind: PaneKind::Editor))
 }
 
 #[component]
-fn Tools(mut hooks: Hooks) -> impl Into<AnyElement<'static>> {
-    let app = *hooks.use_context::<State<App>>();
-    hooks.use_event_handler(EventScope::Current, EventPriority::Normal, move |event| {
-        let mut model = app.write_no_update();
-        match event {
-            Event::Key(key) if key.kind == KeyEventKind::Press => model.handle_key(key),
-            Event::Mouse(mouse) => model.handle_mouse(mouse),
-            Event::Paste(text) => {
-                model.handle_paste(&text);
-            }
-            _ => {}
-        }
-        EventResult::Consumed
-    });
+fn Tools() -> impl Into<AnyElement<'static>> {
     element!(NativePane(kind: PaneKind::Tools))
 }
 
@@ -748,54 +779,17 @@ mod commit_composer;
 use commit_composer::CommitEditor;
 
 #[component]
-fn BlamePopup(mut hooks: Hooks) -> impl Into<AnyElement<'static>> {
-    let app = *hooks.use_context::<State<App>>();
-    hooks.use_event_handler(EventScope::Current, EventPriority::Normal, move |event| {
-        let mut model = app.write_no_update();
-        match event {
-            Event::Key(key) if key.kind == KeyEventKind::Press => model.handle_key(key),
-            Event::Mouse(mouse) => model.handle_mouse(mouse),
-            _ => {}
-        }
-        EventResult::Consumed
-    });
+fn BlamePopup() -> impl Into<AnyElement<'static>> {
     element!(NativePane(kind: PaneKind::Blame))
 }
 
 #[component]
-fn Menu(mut hooks: Hooks) -> impl Into<AnyElement<'static>> {
-    let app = *hooks.use_context::<State<App>>();
-    hooks.use_event_handler(EventScope::Current, EventPriority::Normal, move |event| {
-        let mut model = app.write_no_update();
-        match event {
-            Event::Key(key) if key.kind == KeyEventKind::Press => model.handle_key(key),
-            Event::Mouse(mouse) => model.handle_mouse(mouse),
-            _ => {}
-        }
-        EventResult::Consumed
-    });
+fn Menu() -> impl Into<AnyElement<'static>> {
     element!(NativePane(kind: PaneKind::Menu))
 }
 
 #[component]
-fn Help(mut hooks: Hooks) -> impl Into<AnyElement<'static>> {
-    let app = *hooks.use_context::<State<App>>();
-    let mut exit = hooks.use_exit();
-    hooks.use_event_handler(EventScope::Current, EventPriority::Normal, move |event| {
-        let mut model = app.write_no_update();
-        match event {
-            Event::Key(key) if key.kind == KeyEventKind::Press => model.handle_key(key),
-            Event::Mouse(mouse) => model.handle_mouse(mouse),
-            Event::Paste(text) => {
-                model.handle_paste(&text);
-            }
-            _ => {}
-        }
-        if model.session.should_quit {
-            exit();
-        }
-        EventResult::Consumed
-    });
+fn Help() -> impl Into<AnyElement<'static>> {
     element!(NativePane(kind: PaneKind::Help))
 }
 
@@ -864,46 +858,81 @@ fn draw_agent_sidebar(frame: &mut Frame<'_>, area: Rect, model: &mut App, p: Pal
         y += 1;
     }
     let active = model.terminals.active.as_ref().map(|t| t.id);
+    model.acknowledge_agent_badges();
+    // Flat presentation rows with group headers. Keep the viewport bounded
+    // and make all sessions reachable even when the sidebar is short.
     let sessions: Vec<_> = model
         .agent_session_ids()
         .into_iter()
         .filter_map(|id| {
             let term = model.terminals.get(id)?;
-            Some((
-                id,
-                term.agent_name(),
-                term.draw_tab_title(),
-                term.ended.load(std::sync::atomic::Ordering::Acquire),
-            ))
+            let (ended, unread) = App::agent_session_badge(term);
+            Some((id, term.agent_name(), term.draw_tab_title(), ended, unread))
         })
         .collect();
-    // Reserve room for the review link, with at most eight live sessions.
-    let limit = body.height.saturating_sub(3);
+    let mut rows: Vec<(Option<u64>, String, bool, bool)> = Vec::new();
     for agent in [true, false] {
-        if y >= limit {
-            break;
-        }
-        let title = if agent { " AGENTS" } else { " SHELLS" };
-        frame.render_widget(Paragraph::new(title).style(normal), row(y));
-        y += 1;
-        for (id, name, title, ended) in sessions
+        let group = sessions
             .iter()
-            .filter(|(_, name, _, _)| name.is_some() == agent)
-        {
-            if y >= limit {
-                break;
-            }
+            .filter(|(_, name, _, _, _)| name.is_some() == agent);
+        if group.clone().next().is_none() {
+            continue;
+        }
+        rows.push((
+            None,
+            if agent { " AGENTS" } else { " SHELLS" }.into(),
+            false,
+            false,
+        ));
+        for (id, name, title, ended, unread) in group {
             let label = format!(
-                " {} {} {}",
-                if *ended { "×" } else { "•" },
-                name.unwrap_or(title),
-                if *ended { "[Exited]" } else { "" }
+                " {} #{} {}",
+                if *ended {
+                    "×"
+                } else if *unread {
+                    "*"
+                } else {
+                    "•"
+                },
+                id,
+                name.unwrap_or(title)
             );
+            rows.push((Some(*id), label, *ended, *unread));
+        }
+    }
+    let limit = body.height.saturating_sub(3);
+    let capacity = usize::from(limit.saturating_sub(y));
+    let max_offset = rows.len().saturating_sub(capacity);
+    model.desktop.agent_list_max_offset = max_offset;
+    model.desktop.agent_list_offset = model.desktop.agent_list_offset.min(max_offset);
+    if model.desktop.agent_reveal_selection && capacity > 0 {
+        if let Some(index) = rows
+            .iter()
+            .position(|(id, _, _, _)| id.is_some() && *id == active)
+        {
+            let offset = model.desktop.agent_list_offset;
+            model.desktop.agent_list_offset = if index < offset {
+                index
+            } else if index >= offset + capacity {
+                index + 1 - capacity
+            } else {
+                offset
+            };
+        }
+        model.desktop.agent_reveal_selection = false;
+    }
+    model.desktop.agent_list_area =
+        Rect::new(body.x, body.y + y, body.width, limit.saturating_sub(y));
+    let offset = model.desktop.agent_list_offset;
+    for (id, label, ended, unread) in rows.iter().skip(offset).take(capacity) {
+        if let Some(id) = id {
             let style = if active == Some(*id) {
                 Style::default()
                     .fg(p.accent)
                     .bg(p.selection)
                     .add_modifier(Modifier::BOLD)
+            } else if *unread && !ended {
+                normal.fg(p.accent)
             } else {
                 normal
             };
@@ -911,12 +940,21 @@ fn draw_agent_sidebar(frame: &mut Frame<'_>, area: Rect, model: &mut App, p: Pal
                 frame,
                 row(y),
                 AgentAction::Select(*id),
-                &fit_label(&label, body.width as usize, true),
+                &fit_label(label, body.width as usize, false),
                 style,
                 hover,
             );
-            y += 1;
+        } else {
+            frame.render_widget(Paragraph::new(label.as_str()).style(normal), row(y));
         }
+        y += 1;
+    }
+    if max_offset > 0 && body.height >= 4 {
+        let end = (offset + capacity).min(rows.len());
+        frame.render_widget(
+            Paragraph::new(format!(" {}-{} / {}  ↕", offset + 1, end, rows.len())).style(normal),
+            row(body.height - 3),
+        );
     }
     if body.height >= 4 {
         let status = model
@@ -1171,8 +1209,8 @@ impl Component for NativePane {
                 bar.draw(
                     drawer.frame,
                     self.palette.bg,
-                    self.palette.fg_dim,
-                    self.palette.accent,
+                    self.palette.border,
+                    scrollbar_thumb(&model, self.palette, lane, ScrollbarTarget::Sidebar),
                 );
             }
             PaneKind::Preview => {
@@ -1338,16 +1376,26 @@ impl Component for NativePane {
                             VerticalScrollbar::new(ruler, first_line, source_total).draw(
                                 drawer.frame,
                                 self.palette.bg,
-                                self.palette.fg_dim,
-                                self.palette.accent,
+                                self.palette.border,
+                                scrollbar_thumb(
+                                    &model,
+                                    self.palette,
+                                    ruler,
+                                    ScrollbarTarget::Preview,
+                                ),
                             );
                         } else {
                             VerticalScrollbar::new(ruler, scroll, model.preview_total_lines())
                                 .draw(
                                     drawer.frame,
                                     self.palette.bg,
-                                    self.palette.fg_dim,
-                                    self.palette.accent,
+                                    self.palette.border,
+                                    scrollbar_thumb(
+                                        &model,
+                                        self.palette,
+                                        ruler,
+                                        ScrollbarTarget::Preview,
+                                    ),
                                 );
                         }
                         model.layout_state.geometry.overview_ruler = ruler;
@@ -1366,8 +1414,13 @@ impl Component for NativePane {
                                 VerticalScrollbar::new(lane, scroll, total).draw(
                                     drawer.frame,
                                     self.palette.bg,
-                                    self.palette.fg_dim,
-                                    self.palette.accent,
+                                    self.palette.border,
+                                    scrollbar_thumb(
+                                        &model,
+                                        self.palette,
+                                        lane,
+                                        ScrollbarTarget::Preview,
+                                    ),
                                 );
                             } else {
                                 model.layout_state.geometry.preview_scrollbar = Rect::default();
@@ -1389,7 +1442,12 @@ impl Component for NativePane {
                                 drawer.frame,
                                 self.palette.bg,
                                 self.palette.border,
-                                self.palette.accent,
+                                scrollbar_thumb(
+                                    &model,
+                                    self.palette,
+                                    bar,
+                                    ScrollbarTarget::PreviewHorizontal,
+                                ),
                             );
                         }
                     }

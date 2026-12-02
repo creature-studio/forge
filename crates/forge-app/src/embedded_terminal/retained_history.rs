@@ -5,6 +5,7 @@ use serde::{Deserialize, Serialize};
 use std::fmt::Write;
 use vt100::{Color, Screen};
 
+const LEGACY_RESTORE_MARKER: &str = "--- Restored terminal history ---";
 const MAX_ROWS: usize = 2000;
 const MAX_COLS: u16 = 512;
 const MAX_BYTES: usize = 768 * 1024;
@@ -69,6 +70,10 @@ impl Style {
     }
 }
 
+fn is_legacy_marker(row: &[Run]) -> bool {
+    row.len() == 1 && row[0].0 == Style::default() && row[0].1.trim_end() == LEGACY_RESTORE_MARKER
+}
+
 impl HistorySnapshot {
     pub(crate) fn capture(mut screen: Screen) -> Option<Self> {
         if screen.alternate_screen() {
@@ -118,6 +123,9 @@ impl HistorySnapshot {
             if rows.is_empty() && runs.is_empty() {
                 continue;
             }
+            if is_legacy_marker(&runs) {
+                continue;
+            }
             let len = serde_json::to_vec(&runs).ok()?.len() + 1;
             if bytes + len > MAX_BYTES {
                 break;
@@ -143,6 +151,9 @@ impl HistorySnapshot {
         }
         let mut out = String::new();
         for row in &self.rows {
+            if is_legacy_marker(row) {
+                continue;
+            }
             let mut chars = 0;
             for Run(style, text) in row {
                 if text.chars().any(char::is_control) {
@@ -157,7 +168,6 @@ impl HistorySnapshot {
             }
             out.push_str("\x1b[0m\r\n");
         }
-        out.push_str("\x1b[0m--- Restored terminal history ---\r\n");
         Some(out)
     }
 }
@@ -173,6 +183,26 @@ mod tests {
             2000,
         )
     }
+    #[test]
+    fn restoring_legacy_snapshots_does_not_accumulate_markers() {
+        let mut p = parser();
+        p.process(b"old command\r\n--- Restored terminal history ---\r\nnew command\r\n");
+        let mut snapshot = HistorySnapshot::capture(p.screen().clone()).unwrap();
+        // Also simulate an older on-disk snapshot, before capture filtered it.
+        snapshot
+            .rows
+            .push(vec![Run(Style::default(), LEGACY_RESTORE_MARKER.into())]);
+        for _ in 0..3 {
+            let imported = snapshot.import_text().unwrap();
+            assert!(!imported.contains(LEGACY_RESTORE_MARKER));
+            assert!(imported.contains("old command"));
+            assert!(imported.contains("new command"));
+            let mut q = parser();
+            q.process(imported.as_bytes());
+            snapshot = HistorySnapshot::capture(q.screen().clone()).unwrap();
+        }
+    }
+
     #[test]
     fn retains_styled_unicode_and_history_without_control_replay() {
         let mut p = parser();

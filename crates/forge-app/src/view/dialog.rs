@@ -298,6 +298,10 @@ impl FormMode {
                     forge_fs::workspace::FileOperation::Delete(_),
                 )),
             ) => "Delete",
+            (Self::Confirm, tools::PanelKind::Confirm(tools::Operation::Quit)) => "Exit",
+            (Self::Confirm, tools::PanelKind::Confirm(tools::Operation::CloseSession(_))) => {
+                "Close"
+            }
             (Self::Confirm, _) => "Confirm",
             (
                 Self::Prompt,

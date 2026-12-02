@@ -10,8 +10,13 @@ use std::{
 
 const MAX_PENDING_BYTES: usize = 8 * 1024 * 1024;
 
+struct InputPacket {
+    bytes: Vec<u8>,
+    guard: Option<Box<dyn FnOnce() -> bool + Send>>,
+}
+
 pub(super) struct InputWriter {
-    sender: SyncSender<Vec<u8>>,
+    sender: SyncSender<InputPacket>,
     pending: Arc<AtomicUsize>,
     closed: Arc<AtomicBool>,
     #[cfg(test)]
@@ -20,7 +25,7 @@ pub(super) struct InputWriter {
 
 impl InputWriter {
     pub(super) fn new(mut writer: Box<dyn Write + Send>) -> io::Result<Self> {
-        let (sender, receiver) = sync_channel::<Vec<u8>>(256);
+        let (sender, receiver) = sync_channel::<InputPacket>(256);
         let pending = Arc::new(AtomicUsize::new(0));
         let closed = Arc::new(AtomicBool::new(false));
         let worker_pending = pending.clone();
@@ -28,9 +33,13 @@ impl InputWriter {
         std::thread::Builder::new()
             .name("forge-pty-write".into())
             .spawn(move || {
-                for bytes in receiver {
+                for InputPacket { bytes, guard } in receiver {
                     if worker_closed.load(Ordering::Acquire) {
                         break;
+                    }
+                    if guard.is_some_and(|check| !check()) {
+                        worker_pending.fetch_sub(bytes.len(), Ordering::AcqRel);
+                        continue;
                     }
                     let result = writer.write_all(&bytes).and_then(|()| writer.flush());
                     worker_pending.fetch_sub(bytes.len(), Ordering::AcqRel);
@@ -50,8 +59,27 @@ impl InputWriter {
     }
 
     pub(super) fn send(&self, bytes: &[u8]) -> io::Result<()> {
+        self.enqueue(bytes, None)
+    }
+
+    pub(super) fn send_guarded(
+        &self,
+        bytes: &[u8],
+        guard: impl FnOnce() -> bool + Send + 'static,
+    ) -> io::Result<()> {
+        self.enqueue(bytes, Some(Box::new(guard)))
+    }
+
+    fn enqueue(
+        &self,
+        bytes: &[u8],
+        guard: Option<Box<dyn FnOnce() -> bool + Send>>,
+    ) -> io::Result<()> {
         #[cfg(test)]
         if let Some(capture) = &self.capture {
+            if guard.is_some_and(|check| !check()) {
+                return Ok(());
+            }
             return capture.lock().unwrap().write_all(bytes);
         }
         if self.closed.load(Ordering::Acquire) {
@@ -80,7 +108,10 @@ impl InputWriter {
                 Err(actual) => pending = actual,
             }
         }
-        if let Err(error) = self.sender.try_send(bytes.to_vec()) {
+        if let Err(error) = self.sender.try_send(InputPacket {
+            bytes: bytes.to_vec(),
+            guard,
+        }) {
             self.pending.fetch_sub(bytes.len(), Ordering::AcqRel);
             return Err(match error {
                 std::sync::mpsc::TrySendError::Full(_) => {
@@ -131,6 +162,39 @@ mod tests {
         fn flush(&mut self) -> io::Result<()> {
             Ok(())
         }
+    }
+
+    #[test]
+    fn stale_mouse_packet_is_dropped_at_write_time() {
+        let (entered, waiting) = mpsc::channel();
+        let (resume, paused) = mpsc::channel();
+        let output = Arc::new(Mutex::new(Vec::new()));
+        let input = InputWriter::new(Box::new(PausedWriter {
+            entered,
+            resume: paused,
+            output: output.clone(),
+        }))
+        .unwrap();
+        input.send(b"first").unwrap();
+        waiting.recv_timeout(Duration::from_secs(2)).unwrap();
+        let valid = Arc::new(AtomicBool::new(true));
+        let lease = valid.clone();
+        input
+            .send_guarded(b"mouse", move || lease.load(Ordering::Acquire))
+            .unwrap();
+        input.send(b"key").unwrap();
+        valid.store(false, Ordering::Release);
+        resume.send(()).unwrap();
+        waiting.recv_timeout(Duration::from_secs(2)).unwrap();
+        resume.send(()).unwrap();
+        for _ in 0..100 {
+            if input.pending.load(Ordering::Acquire) == 0 {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(&*output.lock().unwrap(), b"firstkey");
+        assert_eq!(input.pending.load(Ordering::Acquire), 0);
     }
 
     #[test]

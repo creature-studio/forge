@@ -1111,6 +1111,106 @@ async fn files_and_git_keep_separate_previews_without_rendering_directory_detail
 }
 
 #[tokio::test]
+async fn agent_sidebar_scrolls_to_all_sessions_and_keeps_stable_numbers() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut app = fixture(dir.path());
+    for _ in 0..5 {
+        app.open_terminal_tab();
+    }
+    let ids = app.agent_session_ids();
+    let first = ids[0];
+    let last = *ids.last().unwrap();
+    let mut terminal = ratatui::Terminal::new(ratatui::backend::TestBackend::new(30, 9)).unwrap();
+    let paint = |terminal: &mut ratatui::Terminal<ratatui::backend::TestBackend>, app: &mut App| {
+        app.agent_hits.clear();
+        terminal
+            .draw(|f| draw_agent_sidebar(f, Rect::new(0, 0, 25, 9), app, workspace_palette()))
+            .unwrap();
+    };
+    paint(&mut terminal, &mut app);
+    assert!(app
+        .agent_hits
+        .iter()
+        .any(|(_, action)| *action == desktop::AgentAction::Select(last)));
+    assert!(app.desktop.agent_list_offset > 0);
+    assert!(text(terminal.backend().buffer()).contains(&format!("#{last}")));
+    let area = app.desktop.agent_list_area;
+    app.handle_mouse(MouseEvent {
+        kind: MouseEventKind::ScrollUp,
+        column: area.x,
+        row: area.y,
+        modifiers: KeyModifiers::NONE,
+    });
+    paint(&mut terminal, &mut app);
+    assert!(app
+        .agent_hits
+        .iter()
+        .any(|(_, action)| *action == desktop::AgentAction::Select(first)));
+    assert_eq!(app.terminals.active.as_ref().unwrap().id, last);
+}
+
+#[tokio::test]
+async fn exit_dialog_buttons_and_settings_row_are_consistent() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut app = fixture(dir.path());
+    app.config.confirm_exit = true;
+    let quit = KeyEvent::new(KeyCode::Char('q'), KeyModifiers::CONTROL);
+    let mut terminal = ratatui::Terminal::new(ratatui::backend::TestBackend::new(100, 30)).unwrap();
+    for confirm in [false, true] {
+        app.handle_key(quit);
+        terminal
+            .draw(|f| draw_tools(f, Rect::new(5, 5, 78, 12), &mut app, workspace_palette()))
+            .unwrap();
+        let screen = text(terminal.backend().buffer());
+        assert!(screen.contains("Exit Forge"), "{screen}");
+        let panel = app.tools.panel.as_ref().unwrap();
+        let button = if confirm {
+            panel.form_submit
+        } else {
+            panel.form_cancel
+        };
+        assert!(button.width > 0);
+        app.handle_mouse(MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Left),
+            column: button.x,
+            row: button.y,
+            modifiers: KeyModifiers::NONE,
+        });
+        assert_eq!(app.session.should_quit, confirm);
+        assert!(app.tools.panel.is_none());
+    }
+    app.session.should_quit = false;
+    app.open_tools(tools::PanelKind::Settings);
+    for value in [true, false] {
+        app.config.confirm_exit = value;
+        app.open_tools(tools::PanelKind::Settings);
+        terminal
+            .draw(|f| draw_settings(f, Rect::new(5, 2, 82, 25), &mut app, workspace_palette()))
+            .unwrap();
+        let screen = text(terminal.backend().buffer());
+        assert!(screen.contains("Confirm exit"), "{screen}");
+        let row = app
+            .tools
+            .panel
+            .as_ref()
+            .unwrap()
+            .rows
+            .iter()
+            .find(|row| {
+                matches!(
+                    row.value,
+                    tools::RowValue::Command(tools::Command::ToggleConfirmExit)
+                )
+            })
+            .unwrap();
+        assert_eq!(
+            row.label,
+            format!("Confirm exit [{}]", if value { "On" } else { "Off" })
+        );
+    }
+}
+
+#[tokio::test]
 async fn shared_form_buttons_match_keyboard_submit_and_cancel() {
     let dir = tempfile::tempdir().unwrap();
     std::fs::write(dir.path().join("remove-me.txt"), "fixture").unwrap();
@@ -1809,6 +1909,36 @@ async fn help_wraps_and_renders_at_small_sizes_without_changing_focus() {
 }
 
 #[tokio::test]
+async fn workspace_header_uses_project_name_and_hides_git_counts_in_agent() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("project-alpha");
+    std::fs::create_dir(&root).unwrap();
+    let mut app = fixture(&root);
+    let mut snapshot = StatusSnapshot::new(root.clone());
+    snapshot.push_change("a.rs", forge_model::GitStatus::Modified, DiffSide::Unstaged);
+    snapshot.finish();
+    app.scm.set_status(Some(snapshot));
+    let mut terminal = ratatui::Terminal::new(ratatui::backend::TestBackend::new(120, 2)).unwrap();
+    for agent in [false, true] {
+        if agent {
+            app.change_desktop(desktop::Desktop::Agent);
+        }
+        terminal
+            .draw(|f| {
+                draw_workspace_header(f, Rect::new(0, 0, 120, 1), &mut app, workspace_palette())
+            })
+            .unwrap();
+        let line = (0..120)
+            .map(|x| terminal.backend().buffer()[(x, 0)].symbol())
+            .collect::<String>();
+        assert!(line.contains("project-alpha"), "{line}");
+        assert_eq!(line.contains("1 changed"), !agent, "{line}");
+        assert_eq!(line.contains("0 staged"), !agent, "{line}");
+        assert!(line.contains("Files") && line.contains("Agent"), "{line}");
+    }
+}
+
+#[tokio::test]
 async fn git_marks_count_each_side() {
     let dir = tempfile::tempdir().unwrap();
     let mut app = fixture(dir.path());
@@ -1858,4 +1988,36 @@ async fn stale_preview_is_rejected_and_modes_keep_file_selection() {
     app.leave_git_sidebar();
     assert_eq!(app.files.selected, 0);
     assert_eq!(app.selected_entry().unwrap().name, "中文文件.rs");
+}
+
+#[tokio::test]
+async fn scrollbar_thumb_highlights_only_hovered_or_captured_lane() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut app = fixture(dir.path());
+    let palette = theme_palette(Some("vscode-dark"));
+    let lane = Rect::new(29, 2, 1, 20);
+    let other = Rect::new(99, 2, 1, 20);
+    let thumb = |app: &App| scrollbar_thumb(app, palette, lane, ScrollbarTarget::Sidebar);
+    let motion = |column, row| MouseEvent {
+        kind: MouseEventKind::Moved,
+        column,
+        row,
+        modifiers: KeyModifiers::NONE,
+    };
+    assert_eq!(thumb(&app), palette.fg_dim);
+    app.handle_mouse(motion(29, 4));
+    assert_eq!(thumb(&app), palette.fg);
+    assert_eq!(
+        scrollbar_thumb(&app, palette, other, ScrollbarTarget::Preview),
+        palette.fg_dim
+    );
+    app.handle_mouse(motion(30, 4));
+    assert_eq!(thumb(&app), palette.fg_dim);
+    let drag = VerticalScrollbar::new(lane, 0, 100)
+        .begin_drag(29, 2)
+        .unwrap();
+    app.scrollbar_drag = Some((ScrollbarTarget::Sidebar, drag));
+    assert_eq!(thumb(&app), palette.fg);
+    app.scrollbar_drag = None;
+    assert_eq!(thumb(&app), palette.fg_dim);
 }

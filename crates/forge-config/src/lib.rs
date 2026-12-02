@@ -109,6 +109,11 @@ pub struct Config {
     pub terminal: TerminalConfig,
     pub terminal_restore: TerminalRestoreMode,
     pub terminal_history: bool,
+    /// Require explicit confirmation before quitting Forge.
+    pub confirm_exit: bool,
+    pub confirm_session_close: bool,
+    /// Global live PTY budget; ended sessions do not count.
+    pub max_live_sessions: usize,
     pub git: GitConfig,
     pub theme: Option<String>,
     /// Pin parent directories above scrolled Files / Git / History trees.
@@ -136,6 +141,9 @@ impl Default for Config {
             terminal: TerminalConfig::default(),
             terminal_restore: TerminalRestoreMode::default(),
             terminal_history: true,
+            confirm_exit: true,
+            confirm_session_close: true,
+            max_live_sessions: 16,
             git: GitConfig::default(),
             theme: None,
             tree_sticky_scroll: true,
@@ -290,6 +298,18 @@ impl Config {
             toml::Value::Boolean(self.show_overview_ruler),
         );
         table.insert(
+            "confirm_session_close".into(),
+            toml::Value::Boolean(self.confirm_session_close),
+        );
+        table.insert(
+            "max_live_sessions".into(),
+            toml::Value::Integer(self.max_live_sessions.clamp(1, 64) as i64),
+        );
+        table.insert(
+            "confirm_exit".into(),
+            toml::Value::Boolean(self.confirm_exit),
+        );
+        table.insert(
             "terminal_history".into(),
             toml::Value::Boolean(self.terminal_history),
         );
@@ -356,6 +376,30 @@ impl Config {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn session_preferences_are_compatible_with_old_configs() {
+        let defaults = Config::parse("").unwrap();
+        assert!(defaults.confirm_session_close);
+        assert_eq!(defaults.max_live_sessions, 16);
+        let config =
+            Config::parse("confirm_session_close = false\nmax_live_sessions = 32").unwrap();
+        let again = Config::parse(&toml::to_string(&config).unwrap()).unwrap();
+        assert!(!again.confirm_session_close);
+        assert_eq!(again.max_live_sessions, 32);
+    }
+
+    #[test]
+    fn confirm_exit_defaults_on_and_can_be_disabled() {
+        assert!(Config::parse("").unwrap().confirm_exit);
+        let config = Config::parse("confirm_exit = false").unwrap();
+        assert!(!config.confirm_exit);
+        assert!(
+            !Config::parse(&toml::to_string(&config).unwrap())
+                .unwrap()
+                .confirm_exit
+        );
+    }
+
     #[test]
     fn terminal_restore_mode_defaults_and_roundtrips() {
         assert_eq!(

@@ -164,6 +164,7 @@ pub(super) fn quick_guide(p: Palette, width: usize) -> Vec<Line<'static>> {
     guide_section(&mut out, "02   ESSENTIAL SHORTCUTS", p);
     for (name, keys, description) in [
         ("FILES", "Ctrl-F · Ctrl-E", "Find inside a file · Edit"),
+        ("EXIT", "Ctrl+Q", "Exit Forge · configurable confirmation"),
         ("PREVIEW", "F3 · F6 · F7", "Markdown · Blame · Change Peek"),
         ("GIT", "Alt+A/U · n/Alt+N · c", "Stage · Hunks · Commit"),
         (
@@ -300,6 +301,14 @@ pub(super) fn terminal_guide(p: Palette, width: usize) -> Vec<Line<'static>> {
     ));
     out.push(Line::styled(
         "  Shift+mouse selects text when child TUI tracks the mouse",
+        Style::default().fg(p.fg_dim),
+    ));
+    out.push(Line::styled(
+        "  Double-click word · Triple-click line · Shift+click extend",
+        Style::default().fg(p.fg_dim),
+    ));
+    out.push(Line::styled(
+        "  Alt+drag rectangle (APP: Shift+Alt+drag)",
         Style::default().fg(p.fg_dim),
     ));
     out.push(Line::from(""));

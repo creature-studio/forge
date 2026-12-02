@@ -324,6 +324,8 @@ pub(super) enum PromptAction {
 
 #[derive(Clone)]
 pub(super) enum Operation {
+    Quit,
+    CloseSession(u64),
     Files(FileOperation),
     Git(GitAction),
     Stage {
@@ -540,6 +542,9 @@ pub(super) enum Command {
     ToggleInlineBlame,
     CycleTerminalRestore,
     ToggleTerminalHistory,
+    ToggleConfirmExit,
+    ToggleConfirmSessionClose,
+    CycleLiveSessionLimit,
     ShortcutSettings,
     Discard,
     Branches,
@@ -1202,6 +1207,8 @@ impl App {
     }
 
     pub(super) fn open_tools(&mut self, kind: PanelKind) {
+        self.cancel_pointer_capture();
+        self.cancel_tab_drag();
         self.remember_search_panel();
         self.cancel_tool_read();
         self.cancel_file_index();
@@ -1429,6 +1436,35 @@ Git Worktrees are managed separately with W."
                     value: RowValue::Command(Command::ToggleTerminalHistory),
                 },
                 ToolRow {
+                    label: format!(
+                        "Confirm exit [{}]",
+                        if self.config.confirm_exit {
+                            "On"
+                        } else {
+                            "Off"
+                        }
+                    ),
+                    value: RowValue::Command(Command::ToggleConfirmExit),
+                },
+                ToolRow {
+                    label: format!(
+                        "Confirm session close [{}]",
+                        if self.config.confirm_session_close {
+                            "On"
+                        } else {
+                            "Off"
+                        }
+                    ),
+                    value: RowValue::Command(Command::ToggleConfirmSessionClose),
+                },
+                ToolRow {
+                    label: format!(
+                        "Live session limit [{}]",
+                        self.config.max_live_sessions.clamp(1, 64)
+                    ),
+                    value: RowValue::Command(Command::CycleLiveSessionLimit),
+                },
+                ToolRow {
                     label: "Keyboard shortcuts [F4]".into(),
                     value: RowValue::Command(Command::ShortcutSettings),
                 },
@@ -1444,7 +1480,7 @@ Git Worktrees are managed separately with W."
                     value: RowValue::Command(Command::HistoryFileView),
                 },
             ];
-            panel.detail = "DISPLAY & NAVIGATION\nFocus Overview shows Git changes, search matches and viewport position; click to jump.\nTree Sticky Scroll pins parent folders while scrolling.\nCompact Folders joins loaded unbranched directory chains.\nShow hidden files displays dotfiles in Files.\n\nTERMINAL RESTORE\nAuto: restore a previously visible panel at startup, or saved shells when opening Terminal. Ask: choose saved tabs. Manual: new shell; restore via profile menu. Never replay commands.\n\nKEYBOARD\nF4 opens searchable keyboard shortcuts.\n\nSettings save to ~/.forge/config.toml (or FORGE_HOME). Enter or Space to toggle; Esc closes.".into();
+            panel.detail = "DISPLAY & NAVIGATION\nFocus Overview shows Git changes, search matches and viewport position; click to jump.\nTree Sticky Scroll pins parent folders while scrolling.\nCompact Folders joins loaded unbranched directory chains.\nShow hidden files displays dotfiles in Files.\n\nTERMINAL RESTORE\nAuto: restore saved shells when explicitly entering Agent. Ask: choose saved tabs. Manual: new shell; restore via profile menu. Never replay commands.\n\nKEYBOARD\nF4 opens searchable keyboard shortcuts.\n\nSettings save to ~/.forge/config.toml (or FORGE_HOME). Enter or Space to toggle; Esc closes.".into();
             return;
         }
         if matches!(kind, PanelKind::Commands | PanelKind::Filters) {
@@ -1712,6 +1748,30 @@ Git Worktrees are managed separately with W."
         }
     }
 
+    pub(super) fn request_exit(&mut self) {
+        if self.write_busy() {
+            return;
+        }
+        self.cancel_pointer_capture();
+        if self.config.confirm_exit {
+            let count = self
+                .terminals
+                .active
+                .iter()
+                .chain(self.terminals.inactive().iter())
+                .filter(|t| !t.ended.load(std::sync::atomic::Ordering::Acquire))
+                .count();
+            let detail = if count == 0 {
+                "Close Forge?".into()
+            } else {
+                format!("Close Forge? {count} live terminal session(s) will be stopped. Running agents or commands may be interrupted.")
+            };
+            self.confirm(Operation::Quit, detail, None);
+        } else {
+            self.session.should_quit = true;
+        }
+    }
+
     pub(super) fn confirm(
         &mut self,
         operation: Operation,
@@ -1720,7 +1780,11 @@ Git Worktrees are managed separately with W."
     ) {
         // Confirmation is always a child of the page (or prompt) that
         // requested it. On Esc, restore that exact page and its draft.
-        let title = if matches!(&operation, Operation::Files(FileOperation::Trash(_))) {
+        let title = if matches!(&operation, Operation::Quit) {
+            "Exit Forge"
+        } else if matches!(&operation, Operation::CloseSession(_)) {
+            "Close session"
+        } else if matches!(&operation, Operation::Files(FileOperation::Trash(_))) {
             "Move to trash"
         } else if matches!(&operation, Operation::Files(FileOperation::Delete(_))) {
             "Delete items"

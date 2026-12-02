@@ -446,8 +446,7 @@ impl LayoutState {
             end.saturating_sub(coordinate.saturating_add(1))
         };
         let requested = requested.clamp(minimum, available - reserve);
-        let share = ((u32::from(requested) * 1000 + u32::from(available) - 1)
-            / u32::from(available)) as u16;
+        let share = (u32::from(requested) * 1000).div_ceil(u32::from(available)) as u16;
         self.custom.set_share(axis, share);
     }
 }

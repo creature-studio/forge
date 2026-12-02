@@ -49,11 +49,20 @@ impl App {
             self.switch_desktop(desktop::Desktop::Files);
             return;
         }
+        self.enter_agent_desktop(true);
+    }
+
+    // Explicit entry into the Agent desktop; explicit new shell/profile actions
+    // use switch_desktop directly to avoid launching an extra restored shell.
+    pub(super) fn enter_agent_desktop(&mut self, create_if_empty: bool) {
+        if self.modal_open() || self.write_busy() {
+            return;
+        }
         if !self.agent_desktop() {
             self.switch_desktop(desktop::Desktop::Agent);
-            if !self.agent_desktop() {
-                return;
-            }
+        }
+        if !self.agent_desktop() {
+            return;
         }
         if !self.agent_session_ids().is_empty() {
             self.select_agent_session();
@@ -61,9 +70,12 @@ impl App {
             match self.config.terminal_restore {
                 forge_config::TerminalRestoreMode::Auto => self.restore_saved_shells(),
                 forge_config::TerminalRestoreMode::Ask => self.open_saved_terminals_menu(),
-                forge_config::TerminalRestoreMode::Manual => self.open_terminal_tab(),
+                forge_config::TerminalRestoreMode::Manual if create_if_empty => {
+                    self.open_terminal_tab()
+                }
+                forge_config::TerminalRestoreMode::Manual => {}
             }
-        } else {
+        } else if create_if_empty {
             self.open_terminal_tab();
         }
     }
@@ -427,8 +439,15 @@ impl App {
         directory: Option<&Path>,
         history: Option<&embedded_terminal::HistorySnapshot>,
     ) -> bool {
-        if !self.terminals.can_open() || self.terminals.project_tab_count(self.files.root()) >= 8 {
-            self.session.status = "Terminal limit: 8 tabs (including saved tabs)".into();
+        if !self.terminals.can_open(self.config.max_live_sessions) {
+            self.session.status = format!(
+                "Global live session limit: {} (Settings)",
+                self.config.max_live_sessions.clamp(1, 64)
+            );
+            return false;
+        }
+        if self.terminals.project_tab_count(self.files.root()) >= 8 {
+            self.session.status = "Project session limit: 8 live or saved sessions".into();
             return false;
         }
         let cwd = directory.unwrap_or_else(|| self.files.root());
@@ -457,6 +476,7 @@ impl App {
                     self.files.root(),
                 ));
                 self.terminals.install(next);
+                self.desktop.agent_reveal_selection = true;
                 self.reconcile_terminal_focus();
                 self.session.status = "New terminal tab".into();
                 true
@@ -503,10 +523,29 @@ impl App {
             }
         }
         self.terminals.activate(id);
+        self.desktop.agent_reveal_selection = true;
         self.reconcile_terminal_focus();
     }
 
     pub(super) fn close_terminal_tab_by_id(&mut self, id: u64) {
+        let Some(term) = self.terminals.get(id) else {
+            return;
+        };
+        if self.config.confirm_session_close
+            && !term.ended.load(std::sync::atomic::Ordering::Acquire)
+        {
+            let detail = format!(
+                "Close session {}? Running commands or agents may be interrupted.",
+                term.display_title()
+            );
+            self.cancel_pointer_capture();
+            self.confirm(tools::Operation::CloseSession(id), detail, None);
+            return;
+        }
+        self.close_terminal_tab_now(id);
+    }
+
+    pub(super) fn close_terminal_tab_now(&mut self, id: u64) {
         let was_detached = self.detached_terminal_id() == Some(id);
         let main = self.main_terminal_id();
         if self.terminals.close_by_id(id) {
@@ -707,7 +746,11 @@ impl App {
                 _ => None,
             };
             if let Some(target) = target {
-                self.switch_desktop(target);
+                if target == desktop::Desktop::Agent {
+                    self.enter_agent_desktop(false);
+                } else {
+                    self.switch_desktop(target);
+                }
                 return;
             }
         }
@@ -716,6 +759,19 @@ impl App {
         // Files/Git Activity Bar click.
         self.session.activity_pressed = None;
         let owner = self.key_owner(key);
+        // A host chord in both desktops, including a focused PTY. Editors
+        // and existing dialogs retain their own dirty-close/cancel policy.
+        if key.modifiers == KeyModifiers::CONTROL
+            && matches!(key.code, KeyCode::Char('q' | 'Q'))
+            && self.modal_owner().is_none()
+        {
+            self.request_exit();
+            return;
+        }
+        if key.code == KeyCode::F(9) && key.modifiers.is_empty() && self.modal_owner().is_none() {
+            self.open_tools(tools::PanelKind::Settings);
+            return;
+        }
         if self.pointer_capture().is_some()
             && (self.modal_open()
                 || (owner != input_router::KeyOwner::Terminal
@@ -1273,14 +1329,13 @@ impl App {
                 self.session.help_reference = false;
                 self.session.help_scroll = 0;
             }
-            KeyCode::Char('q') => self.session.should_quit = true,
             KeyCode::Char('c') if key.modifiers.contains(KeyModifiers::CONTROL) => {
                 if self.session.focus == PaneFocus::Preview
                     && self.preview_state.presentation.selection.active()
                 {
                     self.copy_preview_selection();
                 } else {
-                    self.session.status = "Use q to quit · Ctrl-C does not exit Forge".into();
+                    self.session.status = "Use Ctrl+Q to quit · Ctrl-C does not exit Forge".into();
                 }
             }
             KeyCode::Esc => self.handle_workspace_escape(),
@@ -1619,7 +1674,22 @@ impl App {
     }
 
     pub(super) fn handle_mouse(&mut self, mouse: MouseEvent) {
+        // Confirmation owns the entire surface, including its backdrop.
+        // Do this before hover, drag continuation or PTY hit testing.
+        if self.modal_owner() == Some(input_router::KeyOwner::Tools)
+            && self
+                .tools
+                .panel
+                .as_ref()
+                .is_some_and(|p| matches!(p.kind, tools::PanelKind::Confirm(_)))
+        {
+            self.cancel_pointer_capture();
+            self.cancel_tab_drag();
+            self.handle_tools_mouse(mouse);
+            return;
+        }
         let point = ratatui::layout::Position::new(mouse.column, mouse.row);
+        self.scrollbar_pointer = Some(point);
         if matches!(mouse.kind, MouseEventKind::Moved) {
             if let Some(pressed) = self.session.activity_pressed {
                 if self.activity_at(mouse.column, mouse.row) != Some(pressed) {
@@ -1671,16 +1741,39 @@ impl App {
                 return;
             }
             if self.agent_desktop() {
+                if self.desktop.agent_list_area.contains(point) {
+                    match mouse.kind {
+                        MouseEventKind::ScrollUp => {
+                            self.scroll_agent_list(-3);
+                            return;
+                        }
+                        MouseEventKind::ScrollDown => {
+                            self.scroll_agent_list(3);
+                            return;
+                        }
+                        _ => {}
+                    }
+                }
                 if let Some(action) = self.agent_hits.action_at(mouse.column, mouse.row) {
                     if matches!(mouse.kind, MouseEventKind::Down(MouseButton::Left)) {
                         self.handle_agent_action(action);
+                    } else if let (
+                        MouseEventKind::Down(MouseButton::Middle),
+                        desktop::AgentAction::Select(id),
+                    ) = (mouse.kind, action)
+                    {
+                        self.close_terminal_tab_by_id(id);
                     }
                     return;
                 }
             }
             if let Some(target) = self.desktop_hits.action_at(mouse.column, mouse.row) {
                 if matches!(mouse.kind, MouseEventKind::Down(MouseButton::Left)) {
-                    self.switch_desktop(target);
+                    if target == desktop::Desktop::Agent {
+                        self.enter_agent_desktop(false);
+                    } else {
+                        self.switch_desktop(target);
+                    }
                 }
                 return;
             }
@@ -3602,11 +3695,82 @@ changed
     }
 
     #[tokio::test]
+    async fn ctrl_q_confirms_exit_in_both_desktops_and_preserves_sessions_on_cancel() {
+        let root = tempfile::tempdir().unwrap();
+        let mut app = create_workspace_at(ColorMode::Ansi16, root.path().to_path_buf());
+        app.workspace_storage = None;
+        app.config.confirm_exit = true;
+        let quit = KeyEvent::new(KeyCode::Char('q'), KeyModifiers::CONTROL);
+        app.handle_key(KeyEvent::new(KeyCode::Char('q'), KeyModifiers::NONE));
+        assert!(!app.session.should_quit);
+        for agent in [false, true] {
+            if agent {
+                app.open_terminal_tab();
+                app.switch_desktop(desktop::Desktop::Agent);
+                assert!(app.terminals.active.as_ref().unwrap().is_focused());
+            }
+            let id = app.terminals.active.as_ref().map(|t| t.id);
+            app.handle_key(quit);
+            assert!(!app.session.should_quit);
+            assert!(matches!(
+                app.tools.panel.as_ref().map(|p| &p.kind),
+                Some(tools::PanelKind::Confirm(tools::Operation::Quit))
+            ));
+            app.handle_key(esc());
+            assert!(app.tools.panel.is_none());
+            assert!(!app.session.should_quit);
+            assert_eq!(app.terminals.active.as_ref().map(|t| t.id), id);
+        }
+        app.handle_key(quit);
+        app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        assert!(app.session.should_quit);
+    }
+
+    #[tokio::test]
+    async fn live_session_close_requires_confirmation_and_settings_is_global() {
+        let root = tempfile::tempdir().unwrap();
+        let mut app = create_workspace_at(ColorMode::Ansi16, root.path().to_path_buf());
+        app.config.confirm_session_close = true;
+        app.open_terminal_tab();
+        let id = app.terminals.active.as_ref().unwrap().id;
+        app.handle_key(KeyEvent::new(KeyCode::F(9), KeyModifiers::NONE));
+        assert!(app.agent_desktop());
+        assert!(matches!(
+            app.tools.panel.as_ref().map(|p| &p.kind),
+            Some(tools::PanelKind::Settings)
+        ));
+        app.handle_key(esc());
+        let close = KeyEvent::new(
+            KeyCode::Char('W'),
+            KeyModifiers::CONTROL | KeyModifiers::SHIFT,
+        );
+        app.handle_key(close);
+        assert!(
+            matches!(app.tools.panel.as_ref().map(|p| &p.kind), Some(tools::PanelKind::Confirm(tools::Operation::CloseSession(target))) if *target == id)
+        );
+        app.handle_key(esc());
+        assert_eq!(app.terminals.active.as_ref().unwrap().id, id);
+        app.close_terminal_tab_by_id(id);
+        app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        assert!(app.terminals.get(id).is_none());
+    }
+
+    #[tokio::test]
+    async fn ctrl_q_exits_directly_when_confirmation_is_disabled() {
+        let root = tempfile::tempdir().unwrap();
+        let mut app = create_workspace_at(ColorMode::Ansi16, root.path().to_path_buf());
+        app.config.confirm_exit = false;
+        app.handle_key(KeyEvent::new(KeyCode::Char('q'), KeyModifiers::CONTROL));
+        assert!(app.session.should_quit);
+        assert!(app.tools.panel.is_none());
+    }
+
+    #[tokio::test]
     async fn ctrl_modified_letters_cannot_quit_or_discard_workspace() {
         let root = tempfile::tempdir().unwrap();
         let mut app = create_workspace_at(ColorMode::Ansi16, root.path().to_path_buf());
         let initial = app.session.activity;
-        for ch in ['q', 'x', 'd', 's', 'w'] {
+        for ch in ['x', 'd', 's', 'w'] {
             app.handle_key(KeyEvent::new(KeyCode::Char(ch), KeyModifiers::CONTROL));
             assert!(!app.session.should_quit, "Ctrl+{ch} must not exit");
             assert!(

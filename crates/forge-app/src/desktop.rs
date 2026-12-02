@@ -28,6 +28,11 @@ pub(super) struct DesktopState {
     project_key: Option<PathBuf>,
     pub(super) files: Option<FilesPresentation>,
     agent_selection: HashMap<PathBuf, u64>,
+    pub(super) agent_list_area: ratatui::layout::Rect,
+    pub(super) agent_list_offset: usize,
+    pub(super) agent_list_max_offset: usize,
+    pub(super) agent_reveal_selection: bool,
+    agent_badges: HashMap<u64, (bool, bool)>,
 }
 
 impl App {
@@ -59,6 +64,56 @@ impl App {
         ids
     }
 
+    pub(super) fn agent_session_badge(term: &embedded_terminal::EmbeddedTerminal) -> (bool, bool) {
+        use std::sync::atomic::Ordering;
+        let ended = term.ended.load(Ordering::Acquire);
+        let unread = !ended
+            && !term.is_visible()
+            && term.revision.load(Ordering::Acquire) != term.drawn_revision;
+        (ended, unread)
+    }
+
+    pub(super) fn agent_badges_changed(&self) -> bool {
+        if !self.agent_desktop() {
+            return false;
+        }
+        let Some(root) = self.desktop.project_key.as_deref() else {
+            return false;
+        };
+        self.terminals
+            .inactive()
+            .iter()
+            .chain(self.terminals.active.iter())
+            .filter(|t| t.workspace_origin() == Some(root))
+            .any(|t| {
+                self.desktop.agent_badges.get(&t.id).copied() != Some(Self::agent_session_badge(t))
+                    || t.tab_title_changed()
+            })
+    }
+
+    pub(super) fn acknowledge_agent_badges(&mut self) {
+        if !self.agent_desktop() {
+            return;
+        }
+        let ids = self.agent_session_ids();
+        self.desktop.agent_badges = ids
+            .into_iter()
+            .filter_map(|id| {
+                let term = self.terminals.get(id)?;
+                Some((id, Self::agent_session_badge(term)))
+            })
+            .collect();
+    }
+
+    pub(super) fn scroll_agent_list(&mut self, delta: isize) {
+        self.desktop.agent_reveal_selection = false;
+        self.desktop.agent_list_offset = self
+            .desktop
+            .agent_list_offset
+            .saturating_add_signed(delta)
+            .min(self.desktop.agent_list_max_offset);
+    }
+
     pub(super) fn select_agent_session(&mut self) {
         let root = terminal_sessions::TerminalSessions::root_key(self.files.root());
         let ids = self.agent_session_ids();
@@ -68,13 +123,14 @@ impl App {
             .as_ref()
             .map(|t| t.id)
             .filter(|id| ids.contains(id));
-        if let Some(id) = self
-            .desktop
-            .agent_selection
-            .get(&root)
-            .copied()
-            .filter(|id| ids.contains(id))
-            .or(current)
+        if let Some(id) = current
+            .or_else(|| {
+                self.desktop
+                    .agent_selection
+                    .get(&root)
+                    .copied()
+                    .filter(|id| ids.contains(id))
+            })
             .or_else(|| ids.first().copied())
         {
             self.terminals.activate(id);
@@ -82,6 +138,7 @@ impl App {
                 term.maximized = false;
             }
             self.focus_terminal_input();
+            self.desktop.agent_reveal_selection = true;
         } else if let Some(term) = &mut self.terminals.active {
             term.set_visible(false);
         }
@@ -131,6 +188,11 @@ impl App {
         self.desktop_hits.clear();
         self.menu_hits.clear();
         self.agent_hits.clear();
+        self.desktop.agent_list_area = ratatui::layout::Rect::default();
+        self.desktop.agent_list_offset = 0;
+        self.desktop.agent_list_max_offset = 0;
+        self.desktop.agent_reveal_selection = true;
+        self.desktop.agent_badges.clear();
         self.activity_hits.clear();
         self.tab_interaction.clear_rendered();
         if desktop == Desktop::Agent {
@@ -176,6 +238,82 @@ impl App {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn explicit_agent_entry_respects_restore_mode_without_replaying_agents() {
+        let dir = tempfile::tempdir().unwrap();
+        for ask in [false, true] {
+            let mut app = create_workspace_at(ColorMode::Ansi16, dir.path().to_path_buf());
+            app.workspace_storage = None;
+            let mut group = terminal_sessions::RestorableGroup::default();
+            group.tabs.push(embedded_terminal::RestorableTab {
+                profile_id: None,
+                label: "saved shell".into(),
+                initial_cwd: dir.path().to_path_buf(),
+                reported_cwd: None,
+                process_cwd: None,
+                history: None,
+            });
+            app.terminals.restore_descriptors(dir.path(), group);
+            app.config.terminal_restore = if ask {
+                forge_config::TerminalRestoreMode::Ask
+            } else {
+                forge_config::TerminalRestoreMode::Auto
+            };
+            app.handle_key(KeyEvent::new(
+                KeyCode::Char('2'),
+                KeyModifiers::ALT | KeyModifiers::SHIFT,
+            ));
+            assert!(app.agent_desktop());
+            if ask {
+                assert!(app.session.context_menu.is_some());
+                assert!(app.terminals.active.is_none());
+                assert_eq!(app.terminals.saved_tabs(dir.path()).len(), 1);
+            } else {
+                let id = app.terminals.active.as_ref().unwrap().id;
+                assert!(app.terminals.saved_tabs(dir.path()).is_empty());
+                app.switch_desktop(Desktop::Files);
+                app.handle_key(KeyEvent::new(KeyCode::F(8), KeyModifiers::NONE));
+                assert_eq!(app.terminals.active.as_ref().unwrap().id, id);
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn background_badges_are_project_scoped_and_coalesced() {
+        use std::sync::atomic::Ordering;
+        let first = tempfile::tempdir().unwrap();
+        let other = tempfile::tempdir().unwrap();
+        let mut app = create_workspace_at(ColorMode::Ansi16, first.path().to_path_buf());
+        app.workspace_storage = None;
+        app.open_terminal_tab();
+        let id = app.terminals.active.as_ref().unwrap().id;
+        app.open_terminal_tab();
+        let background = app.terminals.get(id).unwrap();
+        background.revision.fetch_add(1, Ordering::Release);
+        assert!(App::agent_session_badge(background).1);
+        assert!(app.agent_badges_changed());
+        app.acknowledge_agent_badges();
+        background_title_ack(&app);
+        assert!(!app.agent_badges_changed());
+        app.terminals
+            .get(id)
+            .unwrap()
+            .ended
+            .store(true, Ordering::Release);
+        assert!(app.agent_badges_changed());
+        app.switch_workspace(other.path().to_path_buf());
+        app.switch_desktop(Desktop::Agent);
+        assert!(!app.agent_badges_changed());
+    }
+
+    fn background_title_ack(app: &App) {
+        for id in app.agent_session_ids() {
+            if let Some(term) = app.terminals.get(id) {
+                term.draw_tab_title();
+            }
+        }
+    }
 
     #[tokio::test]
     async fn desktops_preserve_project_identity_and_filter_foreign_sessions() {

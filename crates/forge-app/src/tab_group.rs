@@ -379,7 +379,14 @@ impl App {
             .filter(|term| allowed.as_ref().is_none_or(|ids| ids.contains(&term.id)))
             .map(|term| TabItem {
                 key: TabKey::Terminal(term.id),
-                label: term.draw_tab_title(),
+                label: {
+                    let title = term.draw_tab_title();
+                    if self.agent_desktop() && Self::agent_session_badge(term).1 {
+                        format!("*{title}")
+                    } else {
+                        title
+                    }
+                },
                 ended: term.ended.load(std::sync::atomic::Ordering::Acquire),
                 history: if Some(term.id) == active {
                     term.scrollback_position()

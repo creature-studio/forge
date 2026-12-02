@@ -51,6 +51,7 @@ mod input;
 mod input_router;
 mod input_trace;
 mod mouse_hit;
+mod outer_input;
 mod pending_request;
 mod preview_selection;
 mod splitter;
@@ -254,9 +255,12 @@ struct App {
     /// Clickable paths in the historical commit details (visible rows only).
     commit_file_links: HoverTargets<usize>,
     terminal_help_return: bool,
+    outer_input: outer_input::OuterInput,
+    outer_input_notify: std::sync::Arc<tokio::sync::Notify>,
     terminal_notify: std::sync::Arc<tokio::sync::Notify>,
     selection_scroll_notify: std::sync::Arc<tokio::sync::Notify>,
     terminal_frame_epoch: u64,
+    scrollbar_pointer: Option<ratatui::layout::Position>,
     /// Pointer capture persists regardless of horizontal mouse movement.
     scrollbar_drag: Option<(ScrollbarTarget, ScrollbarDrag)>,
 }
@@ -550,9 +554,12 @@ fn create_workspace_at(color_mode: ColorMode, cwd: PathBuf) -> App {
         activity_hits: HoverTargets::default(),
         commit_file_links: HoverTargets::default(),
         terminal_help_return: false,
+        outer_input: outer_input::OuterInput::default(),
+        outer_input_notify: std::sync::Arc::new(tokio::sync::Notify::new()),
         terminal_notify: std::sync::Arc::new(tokio::sync::Notify::new()),
         selection_scroll_notify: std::sync::Arc::new(tokio::sync::Notify::new()),
         terminal_frame_epoch: 0,
+        scrollbar_pointer: None,
         scrollbar_drag: None,
     };
     app.history.set_flat_files(app.config.history_flat_files);
