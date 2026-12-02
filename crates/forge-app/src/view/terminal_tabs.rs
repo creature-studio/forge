@@ -4,12 +4,6 @@ use crate::embedded_terminal::MouseRouting;
 use ratatui::{style::Style, widgets::Paragraph};
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
-struct Label {
-    id: u64,
-    name: String,
-    ended: bool,
-    history: usize,
-}
 fn shorten(name: &str, width: usize) -> String {
     let (mut out, mut n) = (String::new(), 0);
     for ch in name.chars() {
@@ -28,6 +22,17 @@ pub(super) fn draw_tab_strip(
     model: &mut App,
     palette: Palette,
 ) -> Rect {
+    draw_terminal_bar(frame, area, model, palette, true)
+}
+
+pub(super) fn draw_terminal_bar(
+    frame: &mut Frame<'_>,
+    area: Rect,
+    model: &mut App,
+    palette: Palette,
+    show_tabs: bool,
+) -> Rect {
+    use crate::tab_group::TabKey;
     model.terminal_tab_hits.clear();
     model.terminal_tab_bar = Rect::default();
     if area.width == 0 || area.height == 0 {
@@ -39,24 +44,9 @@ pub(super) fn draw_tab_strip(
         ratatui::widgets::Block::default().style(Style::default().bg(palette.bg)),
         bar,
     );
-    let current = model.terminals.active.as_ref().map(|t| t.id);
-    let mut tabs: Vec<_> = model
-        .terminals
-        .inactive()
-        .iter()
-        .chain(model.terminals.active.iter())
-        .map(|t| Label {
-            id: t.id,
-            name: t.draw_tab_title(),
-            ended: t.ended.load(std::sync::atomic::Ordering::Acquire),
-            history: if Some(t.id) == current {
-                t.scrollback_position()
-            } else {
-                0
-            },
-        })
-        .collect();
-    tabs.sort_by_key(|t| t.id);
+    let group = show_tabs.then(|| model.terminal_tab_group());
+    let current = group.as_ref().and_then(|group| group.active);
+    let tabs = group.map(|group| group.items).unwrap_or_default();
     // At narrow widths, give the active tab priority over secondary buttons.
     let mouse_mode_label = if model
         .terminals
@@ -71,8 +61,9 @@ pub(super) fn draw_tab_strip(
     let position_label = match model.layout_state.terminal_position() {
         layout_state::TerminalPosition::Bottom => " ▥ ",
         layout_state::TerminalPosition::Right => " ▤ ",
+        layout_state::TerminalPosition::Main => " ▥ ",
     };
-    let controls: Vec<_> = if area.width < 24 {
+    let mut controls: Vec<_> = if area.width < 24 {
         vec![
             (" + ", TerminalTabAction::New),
             (" ▾ ", TerminalTabAction::Profiles),
@@ -99,14 +90,27 @@ pub(super) fn draw_tab_strip(
             (" − ", TerminalTabAction::Hide),
         ]
     };
+    // The main group already owns new-session and group navigation.
+    // Keep only PTY-specific controls on the secondary toolbar.
+    if !show_tabs && area.width >= 12 {
+        controls.retain(|(_, action)| {
+            !matches!(
+                action,
+                TerminalTabAction::New | TerminalTabAction::Previous | TerminalTabAction::Next
+            )
+        });
+    }
     let control_width: u16 = controls.iter().map(|(s, _)| s.width() as u16).sum();
     let available = area.width.saturating_sub(control_width);
-    let tab_width = |tab: &Label, n: usize| {
-        let title = shorten(&tab.name, 10);
+    let tab_width = |tab: &crate::tab_group::TabItem, n: usize| {
+        let title = shorten(&tab.label, 10);
         let label = format!(" {} {}{} ", n + 1, title, if tab.ended { "!" } else { "" });
         (label.width() + 3).min(21).min(available as usize) as u16
     };
-    let current_idx = tabs.iter().position(|t| Some(t.id) == current).unwrap_or(0);
+    let current_idx = tabs
+        .iter()
+        .position(|t| Some(t.key) == current)
+        .unwrap_or(0);
     let mut first = 0;
     while first < current_idx
         && tabs[first..=current_idx]
@@ -125,7 +129,10 @@ pub(super) fn draw_tab_strip(
         if x.saturating_add(width) > limit {
             break;
         }
-        let active = Some(tab.id) == current;
+        let TabKey::Terminal(id) = tab.key else {
+            continue;
+        };
+        let active = Some(tab.key) == current;
         let fg = if active {
             palette.accent
         } else {
@@ -139,7 +146,7 @@ pub(super) fn draw_tab_strip(
         let label = format!(
             " {} {}{}{} ",
             i + 1,
-            shorten(&tab.name, 10),
+            shorten(&tab.label, 10),
             if tab.ended { "!" } else { "" },
             if tab.history > 0 { " ↑" } else { "" }
         );
@@ -147,7 +154,7 @@ pub(super) fn draw_tab_strip(
         model.terminal_tab_hits.draw_text(
             frame,
             body,
-            TerminalTabAction::Activate(tab.id),
+            TerminalTabAction::Activate(id),
             &label,
             Style::default().fg(fg).bg(bg),
             Style::default()
@@ -166,7 +173,7 @@ pub(super) fn draw_tab_strip(
         model.terminal_tab_hits.draw_text(
             frame,
             close,
-            TerminalTabAction::Close(tab.id),
+            TerminalTabAction::Close(id),
             " × ",
             Style::default()
                 .fg(if active { palette.fg } else { palette.fg_dim })
@@ -351,7 +358,9 @@ fn tab_action_hint(model: &App, action: TerminalTabAction) -> (String, Option<St
         TerminalTabAction::TogglePosition => (
             match model.layout_state.terminal_position() {
                 layout_state::TerminalPosition::Bottom => "Move terminal right",
-                layout_state::TerminalPosition::Right => "Move terminal to bottom",
+                layout_state::TerminalPosition::Right | layout_state::TerminalPosition::Main => {
+                    "Move terminal to bottom"
+                }
             }
             .into(),
             None,

@@ -10,6 +10,8 @@ Git 变更文件可以按 `o`、双击，或在 Git/Diff 右键菜单选择 **Op
 
 主工作区标题栏的 **[Pin]**（窄屏下可能显示为 **+**）可固定源码文件和工作区 Git Diff。普通文件选择仍是临时预览。Tab 栏中 **U** 表示未暂存 Diff、**S** 表示已暂存 Diff；同一路径的源码、U、S 分别拥有独立 Tab。鼠标点击切换，× 或中键关闭，‹ / › 循环切换。重新激活会按原始路径、仓库和 Git side 重新读取，并恢复浏览位置；当前 Diff Tab 会同步 Git 侧栏到准确的变更行，源码 Tab 会切回 Files。已消失的变更不会被重定向到另一侧或另一文件。历史 commit Diff 暂不支持固定；Tab 暂不跨工作区切换或应用重启保存。
 
+窗口顶部 **Terminal: Bottom / Right / Tabs** 可选择终端位置。Tabs 模式下，主工作区 Tab 组容纳源码、已暂存/未暂存 Diff 与现有 PTY 会话；终端 Tab 使用 >_ 前缀及实际会话标题，右侧 + 新建终端。点击源码或 Diff Tab 时仅隐藏终端显示，后台 PTY 继续运行。点击对应终端 Tab、F8 或终端快捷键可重新显示。‹ / › 循环切换当前组，× 或中键关闭对应 Tab。Bottom / Right 将终端组恢复到独立停靠区域，保留原会话和尺寸偏好。布局位置随现有工作空间设置保存；重启时仍遵循现有终端恢复策略，不保证恢复原进程。当前尚不支持逐个 Tab 的跨组拖拽、任意递归分屏或 Agent 协议级状态管理。
+
 Compact Folders 默认开启，Files、Git CHANGES / STAGED 和 HISTORY 将已展开、只有一个子目录的连续目录链压缩为一行（遇到分叉或直接文件即停止）；真实目录及 Git 操作范围不改变。Settings / 命令面板可独立开关，保存为 `compact_folders = true`；窄侧栏保留路径首尾组件。
 
 树形导航默认启用 Tree Sticky Scroll：Files、CHANGES/STAGED 和 HISTORY 在滚动时临时吸附上级目录。按 `Ctrl+K` 搜索 `sticky` 切换 On/Off；设置保存在 `config.toml`（位于 FORGE_HOME 或 ~/.forge 下）的 `tree_sticky_scroll` 字段。吸附仅影响显示和命中区域，不修改目录展开、Git 操作或右侧预览。

@@ -228,6 +228,11 @@ impl App {
     }
 
     pub(super) fn focus_workspace_input(&mut self) {
+        if self.terminals_in_main_group() {
+            if let Some(term) = &mut self.terminals.active {
+                term.set_visible(false);
+            }
+        }
         self.transfer_input(KeyOwner::Workspace);
     }
 

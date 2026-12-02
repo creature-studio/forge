@@ -195,7 +195,7 @@ impl TerminalSessions {
 
     pub(super) fn activate(&mut self, id: u64) {
         if let Some(term) = self.active.as_mut().filter(|t| t.id == id) {
-            term.set_focused(true);
+            term.activate();
             return;
         }
         let Some(index) = self.inactive.iter().position(|term| term.id == id) else {

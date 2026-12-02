@@ -9,6 +9,9 @@ pub(super) type TabId = u64;
 pub(super) enum TabAction {
     Pin,
     FocusPreview,
+    ActivateTerminal(u64),
+    CloseTerminal(u64),
+    NewTerminal,
     Activate(TabId),
     Close(TabId),
     Cycle(bool),
@@ -388,6 +391,18 @@ impl App {
         }
     }
 
+    fn activate_group_key(&mut self, key: tab_group::TabKey) {
+        use tab_group::TabKey;
+        match key {
+            TabKey::Document(id) => self.activate_workspace_tab(id),
+            TabKey::Terminal(id) => self.activate_terminal_tab(id),
+            TabKey::Transient => {
+                self.focus_workspace_input();
+                self.session.focus = PaneFocus::Preview;
+            }
+        }
+    }
+
     pub(super) fn handle_workspace_tab_action(&mut self, action: TabAction) {
         if self.write_busy() {
             return;
@@ -412,9 +427,33 @@ impl App {
                 self.focus_workspace_input();
                 self.session.focus = PaneFocus::Preview;
             }
-            TabAction::Activate(id) => self.activate_workspace_tab(id),
+            TabAction::ActivateTerminal(id) => {
+                self.activate_group_key(tab_group::TabKey::Terminal(id))
+            }
+            TabAction::CloseTerminal(id) => {
+                let was_visible = self
+                    .terminals
+                    .active
+                    .as_ref()
+                    .is_some_and(|t| t.is_visible());
+                self.close_terminal_tab_by_id(id);
+                if self.terminals_in_main_group() && !was_visible {
+                    if let Some(term) = &mut self.terminals.active {
+                        term.set_visible(false);
+                    }
+                }
+            }
+            TabAction::NewTerminal => self.open_terminal_tab(),
+            TabAction::Activate(id) => self.activate_group_key(tab_group::TabKey::Document(id)),
             TabAction::Close(id) => {
-                let active = self.active_workspace_tab();
+                let active = if self.terminals_in_main_group() {
+                    match self.main_tab_group().active {
+                        Some(tab_group::TabKey::Document(id)) => Some(id),
+                        _ => None,
+                    }
+                } else {
+                    self.active_workspace_tab()
+                };
                 if let Some(next) = self.workspace_tabs.close(id) {
                     if active == Some(id) {
                         self.activate_workspace_tab(next);
@@ -424,6 +463,12 @@ impl App {
                 // transient preview; it never closes an editor or a PTY.
             }
             TabAction::Cycle(backward) => {
+                if self.terminals_in_main_group() {
+                    if let Some(key) = self.main_tab_group().adjacent(backward) {
+                        self.activate_group_key(key);
+                    }
+                    return;
+                }
                 let active = self.active_workspace_tab();
                 if let Some(id) = self.workspace_tabs.cycle(active, backward) {
                     self.activate_workspace_tab(id);

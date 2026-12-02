@@ -90,7 +90,7 @@ impl App {
         self.reconcile_terminal_focus();
     }
 
-    fn open_terminal_tab(&mut self) {
+    pub(super) fn open_terminal_tab(&mut self) {
         self.open_default_terminal(None);
     }
 
@@ -476,12 +476,12 @@ impl App {
         self.reconcile_terminal_focus();
     }
 
-    fn activate_terminal_tab(&mut self, id: u64) {
+    pub(super) fn activate_terminal_tab(&mut self, id: u64) {
         self.terminals.activate(id);
         self.reconcile_terminal_focus();
     }
 
-    fn close_terminal_tab_by_id(&mut self, id: u64) {
+    pub(super) fn close_terminal_tab_by_id(&mut self, id: u64) {
         if self.terminals.close_by_id(id) {
             self.reconcile_terminal_focus();
             self.session.status = "Terminal tab closed".into();
@@ -532,6 +532,7 @@ impl App {
                 let position = self.layout_state.toggle_terminal_position();
                 self.session.status = match position {
                     layout_state::TerminalPosition::Bottom => "Terminal dock: bottom".into(),
+                    layout_state::TerminalPosition::Main => "Terminal in workspace tabs".into(),
                     layout_state::TerminalPosition::Right => {
                         "Terminal dock: right (bottom on narrow screens)".into()
                     }
@@ -1663,16 +1664,18 @@ impl App {
             if let Some(position) = self.layout_header_hits.action_at(mouse.column, mouse.row) {
                 if matches!(mouse.kind, MouseEventKind::Down(MouseButton::Left)) {
                     self.layout_state.set_terminal_position(position);
-                    if !self
-                        .terminals
-                        .active
-                        .as_ref()
-                        .is_some_and(|t| t.is_visible())
+                    if position != layout_state::TerminalPosition::Main
+                        && !self
+                            .terminals
+                            .active
+                            .as_ref()
+                            .is_some_and(|t| t.is_visible())
                     {
                         self.toggle_terminal_panel();
                     }
                     self.session.status = match position {
                         layout_state::TerminalPosition::Bottom => "Terminal dock: bottom".into(),
+                        layout_state::TerminalPosition::Main => "Terminal in workspace tabs".into(),
                         layout_state::TerminalPosition::Right => {
                             "Terminal dock: right (bottom on narrow screens)".into()
                         }
@@ -1684,8 +1687,17 @@ impl App {
                 if matches!(mouse.kind, MouseEventKind::Down(MouseButton::Left)) {
                     self.handle_workspace_tab_action(action);
                 } else if matches!(mouse.kind, MouseEventKind::Down(MouseButton::Middle)) {
-                    if let workspace_tabs::TabAction::Activate(id) = action {
-                        self.handle_workspace_tab_action(workspace_tabs::TabAction::Close(id));
+                    let close = match action {
+                        workspace_tabs::TabAction::Activate(id) => {
+                            Some(workspace_tabs::TabAction::Close(id))
+                        }
+                        workspace_tabs::TabAction::ActivateTerminal(id) => {
+                            Some(workspace_tabs::TabAction::CloseTerminal(id))
+                        }
+                        _ => None,
+                    };
+                    if let Some(close) = close {
+                        self.handle_workspace_tab_action(close);
                     }
                 }
                 return;

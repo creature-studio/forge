@@ -47,6 +47,7 @@ pub(super) enum TerminalPosition {
     #[default]
     Bottom,
     Right,
+    Main,
 }
 
 #[derive(Clone, serde::Serialize, serde::Deserialize)]
@@ -91,7 +92,7 @@ impl LayoutState {
     pub(super) fn toggle_terminal_position(&mut self) -> TerminalPosition {
         let position = match self.terminal_position {
             TerminalPosition::Bottom => TerminalPosition::Right,
-            TerminalPosition::Right => TerminalPosition::Bottom,
+            TerminalPosition::Right | TerminalPosition::Main => TerminalPosition::Bottom,
         };
         self.set_terminal_position(position);
         position
@@ -151,7 +152,11 @@ impl LayoutState {
             dual,
             sidebar_width,
             terminal_width,
-            terminal_height: if terminal_open && !terminal_maximized && terminal_width == 0 {
+            terminal_height: if terminal_open
+                && !terminal_maximized
+                && terminal_width == 0
+                && self.terminal_position != TerminalPosition::Main
+            {
                 terminal_panel_height(height, self.terminal_height)
             } else {
                 0

@@ -10,7 +10,7 @@ pub(super) fn draw_workspace_header(
     model.layout_header_hits.clear();
     // Keep the existing one-row header. Dedicated layout controls never
     // obscure the workspace path/counts and do not change PTY geometry.
-    let dock_width = if area.width >= 78 { 27 } else { 0 };
+    let dock_width = if area.width >= 78 { 34 } else { 0 };
     let title_area = Rect::new(
         area.x,
         area.y,
@@ -80,6 +80,7 @@ pub(super) fn draw_workspace_header(
                     " Right  "
                 },
             ),
+            (27, 7, TerminalPosition::Main, " Tabs  "),
         ] {
             let normal = if model.layout_state.terminal_position() == position {
                 Style::default()
@@ -144,85 +145,47 @@ pub(super) fn draw_pane_heading(
     )
 }
 
-/// Render only pinned tabs. The existing Preview remains the transient tab;
-/// selecting a file does not create an unbounded list of tabs.
+/// Render the document group, or the unified document + PTY group.
 pub(super) fn draw_workspace_tab_strip(
     frame: &mut Frame<'_>,
     area: Rect,
     model: &mut App,
     p: Palette,
 ) -> Rect {
-    use crate::workspace_tabs::TabAction;
+    use crate::{tab_group::TabKey, workspace_tabs::TabAction};
     use unicode_width::UnicodeWidthStr;
-    let transient = model.transient_workspace_label();
-    if (model.workspace_tabs.tabs().is_empty() && (transient.is_none() || area.height < 6))
-        || area.width < 12
+    let group = model.main_tab_group();
+    let unified = model.terminals_in_main_group();
+    if area.width < 12
         || area.height < 4
+        || (group.items.is_empty() && !unified)
+        || (!unified && model.workspace_tabs.tabs().is_empty() && area.height < 6)
     {
         return area;
     }
-    let active = model.active_workspace_tab();
-    let mut name_counts = HashMap::new();
-    for tab in model.workspace_tabs.tabs() {
-        *name_counts.entry(tab.path().file_name()).or_insert(0usize) += 1;
-    }
-    let tabs: Vec<_> = model
-        .workspace_tabs
-        .tabs()
+    let controls = if group.items.len() > 1 { 6 } else { 0 };
+    let new_width = if unified { 3 } else { 0 };
+    let available = area.width.saturating_sub(controls + new_width);
+    let tab_width = |item: &crate::tab_group::TabItem| {
+        let chrome = if item.key == TabKey::Transient { 2 } else { 4 };
+        (item.label.width().min(22) as u16 + chrome)
+            .min(26)
+            .min(available)
+    };
+    let current_index = group
+        .items
         .iter()
-        .map(|tab| {
-            let path = tab.path();
-            let name = path
-                .file_name()
-                .unwrap_or(path.as_os_str())
-                .to_string_lossy();
-            let duplicate = name_counts.get(&path.file_name()).copied().unwrap_or(0) > 1;
-            let label = if duplicate {
-                path.strip_prefix(model.files.root())
-                    .unwrap_or(path)
-                    .display()
-                    .to_string()
-            } else {
-                name.into_owned()
-            };
-            let label = match &tab.content {
-                workspace_tabs::TabContent::File(_) => label,
-                workspace_tabs::TabContent::WorkingDiff { side, .. } => format!(
-                    "{} · {label}",
-                    if *side == DiffSide::Staged { "S" } else { "U" }
-                ),
-            };
-            (tab.id, label)
-        })
-        .collect();
-    let controls = if tabs.len() > 1 { 6 } else { 0 };
-    // Always reserve space for the active transient document, without
-    // adding it to the pinned registry or hiding it behind overflow.
-    let transient_width = transient
-        .as_ref()
-        .map(|label| {
-            let maximum = if tabs.is_empty() {
-                area.width
-            } else {
-                area.width.saturating_sub(controls) / 2
-            };
-            (label.width().min(22) as u16 + 4).min(maximum)
-        })
+        .position(|item| Some(item.key) == group.active)
         .unwrap_or(0);
-    let available = area.width.saturating_sub(controls + transient_width);
-    let tab_width = |label: &str| (label.width() as u16 + 4).min(24).min(available);
-    let active_index = tabs
+    let mut used: u32 = group
+        .items
         .iter()
-        .position(|(id, _)| Some(*id) == active)
-        .unwrap_or(0);
-    let mut start = 0;
-    let mut used: u32 = tabs
-        .iter()
-        .take(active_index + 1)
-        .map(|(_, label)| u32::from(tab_width(label)))
+        .take(current_index + 1)
+        .map(|item| u32::from(tab_width(item)))
         .sum();
-    while start < active_index && used > u32::from(available) {
-        used -= u32::from(tab_width(&tabs[start].1));
+    let mut start = 0;
+    while start < current_index && used > u32::from(available) {
+        used -= u32::from(tab_width(&group.items[start]));
         start += 1;
     }
     let normal = Style::default().fg(p.fg_dim).bg(p.bg);
@@ -233,50 +196,49 @@ pub(super) fn draw_workspace_tab_strip(
         .add_modifier(Modifier::BOLD);
     let mut x = area.x;
     let limit = area.x + available;
-    for (id, label) in tabs.iter().skip(start) {
-        let width = tab_width(label);
+    for item in group.items.iter().skip(start) {
+        let width = tab_width(item);
         if width < 4 || x.saturating_add(width) > limit {
             break;
         }
-        let style = if active == Some(*id) {
+        let style = if Some(item.key) == group.active {
             active_style
         } else {
             normal
         };
-        let body = Rect::new(x, area.y, width - 2, 1);
-        let text = format!(" {}", fit_label(label, usize::from(width - 3), true));
-        model.workspace_tab_hits.draw_text(
-            frame,
-            body,
-            TabAction::Activate(*id),
-            &text,
-            style,
-            hover,
-        );
-        model.workspace_tab_hits.draw_text(
-            frame,
-            Rect::new(body.right(), area.y, 2, 1),
-            TabAction::Close(*id),
-            "× ",
-            style,
-            hover,
-        );
-        x += width;
-    }
-    if let Some(label) = transient {
-        let rect = Rect::new(x, area.y, transient_width, 1);
+        let (activate, close) = match item.key {
+            TabKey::Document(id) => (TabAction::Activate(id), Some(TabAction::Close(id))),
+            TabKey::Terminal(id) => (
+                TabAction::ActivateTerminal(id),
+                Some(TabAction::CloseTerminal(id)),
+            ),
+            TabKey::Transient => (TabAction::FocusPreview, None),
+        };
+        let body_width = width - if close.is_some() { 2 } else { 0 };
+        let body = Rect::new(x, area.y, body_width, 1);
         let text = format!(
-            " {} ",
-            fit_label(&label, usize::from(transient_width.saturating_sub(2)), true)
+            " {}",
+            fit_label(&item.label, usize::from(body_width.saturating_sub(1)), true)
         );
-        model.workspace_tab_hits.draw_text(
-            frame,
-            rect,
-            TabAction::FocusPreview,
-            &text,
-            active_style.add_modifier(Modifier::ITALIC),
-            hover,
-        );
+        let style = if item.key == TabKey::Transient {
+            style.add_modifier(Modifier::ITALIC)
+        } else {
+            style
+        };
+        model
+            .workspace_tab_hits
+            .draw_text(frame, body, activate, &text, style, hover);
+        if let Some(action) = close {
+            model.workspace_tab_hits.draw_text(
+                frame,
+                Rect::new(body.right(), area.y, 2, 1),
+                action,
+                "× ",
+                style,
+                hover,
+            );
+        }
+        x += width;
     }
     if controls > 0 {
         for (i, (label, action)) in [
@@ -288,13 +250,28 @@ pub(super) fn draw_workspace_tab_strip(
         {
             model.workspace_tab_hits.draw_text(
                 frame,
-                Rect::new(area.right() - 6 + i as u16 * 3, area.y, 3, 1),
+                Rect::new(
+                    area.right() - controls - new_width + i as u16 * 3,
+                    area.y,
+                    3,
+                    1,
+                ),
                 action,
                 label,
                 normal,
                 hover,
             );
         }
+    }
+    if unified {
+        model.workspace_tab_hits.draw_text(
+            frame,
+            Rect::new(area.right() - new_width, area.y, new_width, 1),
+            TabAction::NewTerminal,
+            " + ",
+            Style::default().fg(p.accent).bg(p.bg),
+            hover,
+        );
     }
     Rect::new(area.x, area.y + 1, area.width, area.height - 1)
 }

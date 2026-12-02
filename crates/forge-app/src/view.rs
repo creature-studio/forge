@@ -514,6 +514,12 @@ pub fn Workspace(props: &mut WorkspaceProps, mut hooks: Hooks) -> impl Into<AnyE
         .active
         .as_ref()
         .is_some_and(|t| t.is_visible());
+    let main_terminal = terminal_open && model.terminals_in_main_group();
+    let focus = if main_terminal {
+        PaneFocus::Preview
+    } else {
+        focus
+    };
     let terminal_maximized = model
         .terminals
         .active
@@ -551,13 +557,15 @@ pub fn Workspace(props: &mut WorkspaceProps, mut hooks: Hooks) -> impl Into<AnyE
         model.commit_file_links.clear();
         model.workspace_tab_hits.clear();
         model.layout_header_hits.clear();
+        model.terminal_tab_hits.clear();
+        model.terminal_tab_bar = Rect::default();
     }
     element!(PaletteProvider(palette: palette) {
         ContextProvider(value: Context::owned(app)) {
             View(flex_direction: Direction::Vertical) {
                 if terminal_maximized {
                     View(height: Constraint::Min(0)) {
-                        NativePane(kind: PaneKind::Terminal)
+                        NativePane(kind: if main_terminal { PaneKind::MainTerminal } else { PaneKind::Terminal })
                     }
                 } else {
                 View(height: Constraint::Length(1)) {
@@ -577,7 +585,7 @@ pub fn Workspace(props: &mut WorkspaceProps, mut hooks: Hooks) -> impl Into<AnyE
                     }
                     if show_preview {
                         View(width: Constraint::Min(0)) {
-                            NativePane(kind: PaneKind::Preview)
+                            NativePane(kind: if main_terminal { PaneKind::MainTerminal } else { PaneKind::Preview })
                         }
                     }
                     if terminal_width > 0 {
@@ -746,6 +754,7 @@ enum PaneKind {
     Sidebar,
     Preview,
     Terminal,
+    MainTerminal,
     Divider,
     TerminalDivider,
     Footer,
@@ -883,6 +892,7 @@ impl Component for NativePane {
                     | PaneKind::Sidebar
                     | PaneKind::Preview
                     | PaneKind::Terminal
+                    | PaneKind::MainTerminal
                     | PaneKind::Divider
                     | PaneKind::TerminalDivider
                     | PaneKind::Footer
@@ -1245,9 +1255,20 @@ impl Component for NativePane {
                     self.palette.accent,
                 );
             }
-            PaneKind::Terminal => {
-                let inner =
-                    terminal_tabs::draw_tab_strip(drawer.frame, area, &mut model, self.palette);
+            PaneKind::Terminal | PaneKind::MainTerminal => {
+                let inner = if matches!(self.kind, PaneKind::MainTerminal) {
+                    let body =
+                        draw_workspace_tab_strip(drawer.frame, area, &mut model, self.palette);
+                    terminal_tabs::draw_terminal_bar(
+                        drawer.frame,
+                        body,
+                        &mut model,
+                        self.palette,
+                        false,
+                    )
+                } else {
+                    terminal_tabs::draw_tab_strip(drawer.frame, area, &mut model, self.palette)
+                };
                 // Cursor ownership follows exactly the normal text-input route;
                 // dialogs, editors and active find inputs must never inherit it.
                 let owns_keyboard = model.typing_owner() == input_router::KeyOwner::Terminal;

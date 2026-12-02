@@ -31,6 +31,7 @@ use files_state::FilesState;
 mod layout_state;
 mod navigation;
 mod preview_state;
+mod tab_group;
 mod workspace_storage;
 mod workspace_tabs;
 use preview_state::PreviewState;
