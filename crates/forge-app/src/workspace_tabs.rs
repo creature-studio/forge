@@ -8,6 +8,7 @@ pub(super) type TabId = u64;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum TabAction {
     Pin,
+    FocusPreview,
     Activate(TabId),
     Close(TabId),
     Cycle(bool),
@@ -233,6 +234,31 @@ impl App {
             .map(|t| t.id)
     }
 
+    /// The unpinned document occupies a visible transient tab. It is
+    /// replaced by the next ordinary file/diff selection.
+    pub(super) fn transient_workspace_label(&self) -> Option<String> {
+        if self.active_workspace_tab().is_some() {
+            return None;
+        }
+        let filename = |path: &Path| {
+            path.file_name()
+                .unwrap_or(path.as_os_str())
+                .to_string_lossy()
+                .into_owned()
+        };
+        if let Some(path) = self.workspace_document() {
+            return Some(filename(path));
+        }
+        if let Some((_, path, side)) = self.workspace_diff() {
+            return Some(format!(
+                "{} · {}",
+                if side == DiffSide::Staged { "S" } else { "U" },
+                filename(Path::new(path))
+            ));
+        }
+        None
+    }
+
     pub(super) fn can_pin_workspace_document(&self) -> bool {
         if self.preview_state.preview_loading || self.active_workspace_tab().is_some() {
             return false;
@@ -381,6 +407,10 @@ impl App {
                         self.workspace_tabs.pin(path, bookmark);
                     }
                 }
+            }
+            TabAction::FocusPreview => {
+                self.focus_workspace_input();
+                self.session.focus = PaneFocus::Preview;
             }
             TabAction::Activate(id) => self.activate_workspace_tab(id),
             TabAction::Close(id) => {

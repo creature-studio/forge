@@ -7,7 +7,17 @@ pub(super) fn draw_workspace_header(
     model: &mut App,
     p: Palette,
 ) {
-    let rows = Layout::vertical([Constraint::Length(1), Constraint::Min(0)]).split(area);
+    model.layout_header_hits.clear();
+    // Keep the existing one-row header. Dedicated layout controls never
+    // obscure the workspace path/counts and do not change PTY geometry.
+    let dock_width = if area.width >= 78 { 27 } else { 0 };
+    let title_area = Rect::new(
+        area.x,
+        area.y,
+        area.width.saturating_sub(dock_width),
+        area.height,
+    );
+    let rows = Layout::vertical([Constraint::Length(1), Constraint::Min(0)]).split(title_area);
     // The footer owns the branch and upstream divergence. Use the header
     // for complementary workspace counts instead of duplicating or cropping
     // a raw "## branch...origin" line.
@@ -31,8 +41,8 @@ pub(super) fn draw_workspace_header(
     };
     let right_width = branch
         .width()
-        .min(area.width.saturating_sub(4) as usize / 2);
-    let path_width = (area.width as usize)
+        .min(title_area.width.saturating_sub(4) as usize / 2);
+    let path_width = (title_area.width as usize)
         .saturating_sub(14 + right_width + if right_width > 0 { 2 } else { 0 });
     draw_balanced_line(
         frame,
@@ -51,6 +61,44 @@ pub(super) fn draw_workspace_header(
         branch,
         p,
     );
+    if dock_width > 0 && area.height > 0 {
+        use layout_state::TerminalPosition;
+        let x = area.right() - dock_width;
+        frame.render_widget(
+            Paragraph::new(" Terminal: ").style(Style::default().fg(p.fg_dim)),
+            Rect::new(x, area.y, 11, 1),
+        );
+        for (offset, width, position, label) in [
+            (11, 8, TerminalPosition::Bottom, " Bottom "),
+            (
+                19,
+                8,
+                TerminalPosition::Right,
+                if area.width < 110 {
+                    " Right* "
+                } else {
+                    " Right  "
+                },
+            ),
+        ] {
+            let normal = if model.layout_state.terminal_position() == position {
+                Style::default()
+                    .fg(p.on_accent)
+                    .bg(p.selection)
+                    .add_modifier(Modifier::BOLD)
+            } else {
+                Style::default().fg(p.accent).bg(p.bg)
+            };
+            model.layout_header_hits.draw_text(
+                frame,
+                Rect::new(x + offset, area.y, width, 1),
+                position,
+                label,
+                normal,
+                Style::default().fg(p.on_accent).bg(p.accent),
+            );
+        }
+    }
 }
 
 pub(super) fn draw_pane_heading(
@@ -106,7 +154,11 @@ pub(super) fn draw_workspace_tab_strip(
 ) -> Rect {
     use crate::workspace_tabs::TabAction;
     use unicode_width::UnicodeWidthStr;
-    if model.workspace_tabs.tabs().is_empty() || area.width < 12 || area.height < 3 {
+    let transient = model.transient_workspace_label();
+    if (model.workspace_tabs.tabs().is_empty() && (transient.is_none() || area.height < 6))
+        || area.width < 12
+        || area.height < 4
+    {
         return area;
     }
     let active = model.active_workspace_tab();
@@ -144,15 +196,29 @@ pub(super) fn draw_workspace_tab_strip(
         })
         .collect();
     let controls = if tabs.len() > 1 { 6 } else { 0 };
-    let available = area.width.saturating_sub(controls);
+    // Always reserve space for the active transient document, without
+    // adding it to the pinned registry or hiding it behind overflow.
+    let transient_width = transient
+        .as_ref()
+        .map(|label| {
+            let maximum = if tabs.is_empty() {
+                area.width
+            } else {
+                area.width.saturating_sub(controls) / 2
+            };
+            (label.width().min(22) as u16 + 4).min(maximum)
+        })
+        .unwrap_or(0);
+    let available = area.width.saturating_sub(controls + transient_width);
     let tab_width = |label: &str| (label.width() as u16 + 4).min(24).min(available);
     let active_index = tabs
         .iter()
         .position(|(id, _)| Some(*id) == active)
         .unwrap_or(0);
     let mut start = 0;
-    let mut used: u32 = tabs[..=active_index]
+    let mut used: u32 = tabs
         .iter()
+        .take(active_index + 1)
         .map(|(_, label)| u32::from(tab_width(label)))
         .sum();
     while start < active_index && used > u32::from(available) {
@@ -196,6 +262,21 @@ pub(super) fn draw_workspace_tab_strip(
             hover,
         );
         x += width;
+    }
+    if let Some(label) = transient {
+        let rect = Rect::new(x, area.y, transient_width, 1);
+        let text = format!(
+            " {} ",
+            fit_label(&label, usize::from(transient_width.saturating_sub(2)), true)
+        );
+        model.workspace_tab_hits.draw_text(
+            frame,
+            rect,
+            TabAction::FocusPreview,
+            &text,
+            active_style.add_modifier(Modifier::ITALIC),
+            hover,
+        );
     }
     if controls > 0 {
         for (i, (label, action)) in [
@@ -319,7 +400,20 @@ pub(super) fn draw_preview_heading(
             p,
         );
     }
-    Rect::new(body.x, body.y, area.width, body.height)
+    // For a single transient tab, reuse the old blank heading row so
+    // opening a file does not shift source geometry or shrink the preview.
+    let reuse_gap = model.workspace_tabs.tabs().is_empty()
+        && area.height >= 6
+        && model
+            .workspace_tab_hits
+            .iter()
+            .any(|(_, action)| *action == workspace_tabs::TabAction::FocusPreview);
+    Rect::new(
+        body.x,
+        body.y - u16::from(reuse_gap),
+        area.width,
+        body.height + u16::from(reuse_gap),
+    )
 }
 
 pub(super) fn draw_markdown_tabs(frame: &mut Frame<'_>, area: Rect, model: &mut App, p: Palette) {

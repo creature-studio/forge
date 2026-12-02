@@ -550,6 +550,7 @@ pub fn Workspace(props: &mut WorkspaceProps, mut hooks: Hooks) -> impl Into<AnyE
         model.activity_hits.clear();
         model.commit_file_links.clear();
         model.workspace_tab_hits.clear();
+        model.layout_header_hits.clear();
     }
     element!(PaletteProvider(palette: palette) {
         ContextProvider(value: Context::owned(app)) {

@@ -83,13 +83,18 @@ impl LayoutState {
         self.terminal_position
     }
 
-    pub(super) fn toggle_terminal_position(&mut self) -> TerminalPosition {
+    pub(super) fn set_terminal_position(&mut self, position: TerminalPosition) {
         self.splitter.cancel();
-        self.terminal_position = match self.terminal_position {
+        self.terminal_position = position;
+    }
+
+    pub(super) fn toggle_terminal_position(&mut self) -> TerminalPosition {
+        let position = match self.terminal_position {
             TerminalPosition::Bottom => TerminalPosition::Right,
             TerminalPosition::Right => TerminalPosition::Bottom,
         };
-        self.terminal_position
+        self.set_terminal_position(position);
+        position
     }
 
     pub(super) fn sidebar_visible(&self) -> bool {

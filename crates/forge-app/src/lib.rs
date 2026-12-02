@@ -220,6 +220,7 @@ struct App {
     preview_state: PreviewState,
     workspace_tabs: workspace_tabs::WorkspaceTabs,
     workspace_tab_hits: HoverTargets<workspace_tabs::TabAction>,
+    layout_header_hits: HoverTargets<layout_state::TerminalPosition>,
     // Preserve the previous Files preview while the Git tab owns the viewer.
     // A directory selection must not initiate a new preview.
     files_preview: Option<(Option<Preview>, usize, bool, EntryKind)>,
@@ -496,6 +497,7 @@ fn create_workspace_at(color_mode: ColorMode, cwd: PathBuf) -> App {
         preview_state: PreviewState::new(),
         workspace_tabs: workspace_tabs::WorkspaceTabs::default(),
         workspace_tab_hits: HoverTargets::default(),
+        layout_header_hits: HoverTargets::default(),
         files_preview: None,
         session: SessionState {
             status: config_warning.unwrap_or_else(|| format!("palette:{}", color_mode.as_str())),

@@ -1551,6 +1551,7 @@ impl App {
             // reach the generic click/drag/selection router: after repeated
             // Esc the cursor moving must not silently switch pane or Activity.
             self.workspace_tab_hits.hover_at(mouse.column, mouse.row);
+            self.layout_header_hits.hover_at(mouse.column, mouse.row);
             self.terminal_tab_hits.hover_at(mouse.column, mouse.row);
             self.activity_hits.hover_at(mouse.column, mouse.row);
             self.commit_file_links.hover_at(mouse.column, mouse.row);
@@ -1659,6 +1660,26 @@ impl App {
             self.session.activity_pressed = None;
         }
         if !modal {
+            if let Some(position) = self.layout_header_hits.action_at(mouse.column, mouse.row) {
+                if matches!(mouse.kind, MouseEventKind::Down(MouseButton::Left)) {
+                    self.layout_state.set_terminal_position(position);
+                    if !self
+                        .terminals
+                        .active
+                        .as_ref()
+                        .is_some_and(|t| t.is_visible())
+                    {
+                        self.toggle_terminal_panel();
+                    }
+                    self.session.status = match position {
+                        layout_state::TerminalPosition::Bottom => "Terminal dock: bottom".into(),
+                        layout_state::TerminalPosition::Right => {
+                            "Terminal dock: right (bottom on narrow screens)".into()
+                        }
+                    };
+                }
+                return;
+            }
             if let Some(action) = self.workspace_tab_hits.action_at(mouse.column, mouse.row) {
                 if matches!(mouse.kind, MouseEventKind::Down(MouseButton::Left)) {
                     self.handle_workspace_tab_action(action);

@@ -728,15 +728,22 @@ async fn markdown_renders_preview_and_code_at_all_workspace_sizes() {
             }
             if width >= 28 {
                 // Activity Bar reserves four columns
-                let heading_y = 1; // compact single-row workspace header
                 let footer_height = if height >= 12 { 3 } else { 2 };
-                let pane_height = height - heading_y - footer_height;
+                let pane_height = height - 1 - footer_height;
+                // The transient document tab reuses the old heading gap.
+                let heading_y = 1 + u16::from(pane_height >= 6);
+                if pane_height >= 6 {
+                    let tab = (0..width)
+                        .map(|x| buffer[(x, 1)].symbol())
+                        .collect::<String>();
+                    assert!(tab.contains("README.MD"), "{tab}");
+                }
                 let heading = (0..width)
                     .map(|x| buffer[(x, heading_y)].symbol())
                     .collect::<String>();
                 assert!(heading.contains("Code"), "{heading}");
                 // The first content line follows the usual heading gap.
-                let content_y = heading_y + 1 + u16::from(pane_height >= 6);
+                let content_y = 2 + u16::from(pane_height >= 6);
                 let first_content = (0..width)
                     .map(|x| buffer[(x, content_y)].symbol())
                     .collect::<String>();
@@ -1376,15 +1383,21 @@ async fn collapsing_sidebar_expands_preview_without_removing_activity_bar() {
     collapsed.set_sidebar_visible(false);
     let visible_buffer = render_frames(element!(Workspace(initial: Some(visible))), 120, 30, 3);
     let collapsed_buffer = render_frames(element!(Workspace(initial: Some(collapsed))), 120, 30, 3);
-    let line = |buffer: &ratatui::buffer::Buffer| {
+    let line = |buffer: &ratatui::buffer::Buffer, y| {
         (0..120)
-            .map(|x| buffer[(x, 1)].symbol())
+            .map(|x| buffer[(x, y)].symbol())
             .collect::<String>()
     };
-    let before = line(&visible_buffer);
-    let after = line(&collapsed_buffer);
-    assert!(before.contains("EXPLORER"), "{before}");
-    assert!(!after.contains("EXPLORER"), "{after}");
+    assert!(line(&visible_buffer, 1).contains("EXPLORER"));
+    assert!(!line(&collapsed_buffer, 1).contains("EXPLORER"));
+    assert!(line(&visible_buffer, 1)
+        .replace(" ", "")
+        .contains("中文文件.rs"));
+    assert!(line(&collapsed_buffer, 1)
+        .replace(" ", "")
+        .contains("中文文件.rs"));
+    let before = line(&visible_buffer, 2);
+    let after = line(&collapsed_buffer, 2);
     assert!(before.contains("Preview") && after.contains("Preview"));
     assert!(
         after.find("Preview").unwrap() + 20 < before.find("Preview").unwrap(),
