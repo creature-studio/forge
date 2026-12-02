@@ -177,6 +177,12 @@ impl LayoutState {
         position
     }
 
+    pub(super) fn dock_custom(&mut self, axis: SplitAxis, terminal_first: bool) {
+        self.set_terminal_position(TerminalPosition::Custom);
+        self.custom.axis = axis;
+        self.custom.terminal_first = terminal_first;
+    }
+
     pub(super) fn custom(&self) -> CustomLayout {
         self.custom
     }

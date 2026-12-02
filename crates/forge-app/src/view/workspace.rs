@@ -251,6 +251,11 @@ pub(super) fn draw_workspace_tab_strip(
             " {}",
             fit_label(&item.label, usize::from(body_width.saturating_sub(1)), true)
         );
+        let style = if model.tab_interaction.dragging(item.key) {
+            hover
+        } else {
+            style
+        };
         let style = if item.key == TabKey::Transient {
             style.add_modifier(Modifier::ITALIC)
         } else {

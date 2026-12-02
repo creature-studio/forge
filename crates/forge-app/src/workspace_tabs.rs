@@ -279,6 +279,39 @@ impl App {
                 .is_some_and(|path| path.starts_with(self.files.root()))
     }
 
+    /// Pin the exact selected file even if its asynchronous preview is
+    /// still loading. Never capture the previous document's bookmark.
+    pub(super) fn pin_selected_file_tab(&mut self) {
+        if self.write_busy() {
+            return;
+        }
+        let Some(entry) = self
+            .files
+            .visible
+            .get(self.files.selected)
+            .map(|row| &row.entry)
+        else {
+            return;
+        };
+        if entry.kind == EntryKind::Directory || !entry.path.starts_with(self.files.root()) {
+            return;
+        }
+        let path = entry.path.clone();
+        let current = self.workspace_document() == Some(path.as_path());
+        let bookmark = if current && !self.preview_state.preview_loading {
+            self.workspace_bookmark()
+        } else {
+            Bookmark {
+                line: 1,
+                ..Bookmark::default()
+            }
+        };
+        self.workspace_tabs.pin(path, bookmark);
+        if !current {
+            self.open_selected();
+        }
+    }
+
     fn workspace_bookmark(&self) -> Bookmark {
         Bookmark {
             line: self.preview_source_line().max(1),
@@ -454,6 +487,7 @@ impl App {
                 } else {
                     self.active_workspace_tab()
                 };
+                self.tab_interaction.forget(tab_group::TabKey::Document(id));
                 if let Some(next) = self.workspace_tabs.close(id) {
                     if active == Some(id) {
                         self.activate_workspace_tab(next);

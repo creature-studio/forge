@@ -483,6 +483,7 @@ impl App {
 
     pub(super) fn close_terminal_tab_by_id(&mut self, id: u64) {
         if self.terminals.close_by_id(id) {
+            self.tab_interaction.forget(tab_group::TabKey::Terminal(id));
             self.reconcile_terminal_focus();
             self.session.status = "Terminal tab closed".into();
         }
@@ -1583,6 +1584,9 @@ impl App {
             return;
         }
         let modal = self.modal_open();
+        if self.continue_tab_drag(mouse, modal) {
+            return;
+        }
         if !modal && self.inline_selection_continuation(mouse) {
             return;
         }
@@ -1691,6 +1695,15 @@ impl App {
             }
             if let Some(action) = self.workspace_tab_hits.action_at(mouse.column, mouse.row) {
                 if matches!(mouse.kind, MouseEventKind::Down(MouseButton::Left)) {
+                    match action {
+                        workspace_tabs::TabAction::Activate(id) => {
+                            self.begin_tab_drag(tab_group::TabKey::Document(id), mouse)
+                        }
+                        workspace_tabs::TabAction::ActivateTerminal(id) => {
+                            self.begin_tab_drag(tab_group::TabKey::Terminal(id), mouse)
+                        }
+                        _ => {}
+                    }
                     self.handle_workspace_tab_action(action);
                 } else if matches!(mouse.kind, MouseEventKind::Down(MouseButton::Middle)) {
                     let close = match action {
@@ -1772,6 +1785,9 @@ impl App {
             match mouse.kind {
                 MouseEventKind::Down(MouseButton::Left) => {
                     if let Some(action) = action {
+                        if let TerminalTabAction::Activate(id) = action {
+                            self.begin_tab_drag(tab_group::TabKey::Terminal(id), mouse);
+                        }
                         self.handle_terminal_tab_action(action);
                     }
                 }
@@ -2177,7 +2193,7 @@ impl App {
 
                         if is_double {
                             if !is_dir {
-                                self.open_selected();
+                                self.pin_selected_file_tab();
                             }
                             self.files.last_list_click = None;
                         } else if is_dir {

@@ -221,6 +221,7 @@ struct App {
     preview_state: PreviewState,
     workspace_tabs: workspace_tabs::WorkspaceTabs,
     workspace_tab_hits: HoverTargets<workspace_tabs::TabAction>,
+    tab_interaction: tab_group::TabInteraction,
     layout_header_hits: HoverTargets<layout_state::LayoutHeaderAction>,
     // Preserve the previous Files preview while the Git tab owns the viewer.
     // A directory selection must not initiate a new preview.
@@ -498,6 +499,7 @@ fn create_workspace_at(color_mode: ColorMode, cwd: PathBuf) -> App {
         preview_state: PreviewState::new(),
         workspace_tabs: workspace_tabs::WorkspaceTabs::default(),
         workspace_tab_hits: HoverTargets::default(),
+        tab_interaction: tab_group::TabInteraction::default(),
         layout_header_hits: HoverTargets::default(),
         files_preview: None,
         session: SessionState {
@@ -958,6 +960,7 @@ impl App {
         self.reset_inline_diff();
         self.preview_state = PreviewState::new();
         self.workspace_tabs.reset();
+        self.tab_interaction = tab_group::TabInteraction::default();
         self.workspace_tab_hits.clear();
         self.request_dir(self.files.root().to_path_buf());
     }

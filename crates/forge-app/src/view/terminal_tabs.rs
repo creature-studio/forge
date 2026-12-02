@@ -150,6 +150,14 @@ pub(super) fn draw_terminal_bar(
             if tab.ended { "!" } else { "" },
             if tab.history > 0 { " ↑" } else { "" }
         );
+        let (fg, bg) = if model
+            .tab_interaction
+            .dragging(crate::tab_group::TabKey::Terminal(id))
+        {
+            (palette.on_accent, palette.accent)
+        } else {
+            (fg, bg)
+        };
         let body = Rect::new(x, bar.y, width.saturating_sub(3), 1);
         model.terminal_tab_hits.draw_text(
             frame,
