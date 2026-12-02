@@ -523,6 +523,7 @@ pub fn Workspace(props: &mut WorkspaceProps, mut hooks: Hooks) -> impl Into<AnyE
         dual,
         sidebar_width,
         terminal_height,
+        terminal_width,
         show_list,
         show_preview,
     } = model.layout_state.plan(
@@ -575,6 +576,14 @@ pub fn Workspace(props: &mut WorkspaceProps, mut hooks: Hooks) -> impl Into<AnyE
                     if show_preview {
                         View(width: Constraint::Min(0)) {
                             NativePane(kind: PaneKind::Preview)
+                        }
+                    }
+                    if terminal_width > 0 {
+                        View(width: Constraint::Length(1)) {
+                            NativePane(kind: PaneKind::TerminalDivider)
+                        }
+                        View(width: Constraint::Length(terminal_width)) {
+                            NativePane(kind: PaneKind::Terminal)
                         }
                     }
                 }
@@ -1219,14 +1228,16 @@ impl Component for NativePane {
             }
             PaneKind::TerminalDivider => {
                 model.layout_state.geometry.terminal_divider = area;
+                let axis = if area.width == 1 && area.height > 1 {
+                    SplitterAxis::TerminalVertical
+                } else {
+                    SplitterAxis::Horizontal
+                };
                 Splitter::draw(
                     drawer.frame,
                     area,
-                    SplitterAxis::Horizontal,
-                    model
-                        .layout_state
-                        .splitter
-                        .highlighted(SplitterAxis::Horizontal),
+                    axis,
+                    model.layout_state.splitter.highlighted(axis),
                     self.palette.border,
                     self.palette.accent,
                 );

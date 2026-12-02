@@ -13,6 +13,7 @@ use ratatui::{
 pub(super) enum Axis {
     Vertical,
     Horizontal,
+    TerminalVertical,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -34,7 +35,13 @@ impl SplitterState {
         if sidebar_visible && layout.sidebar_divider.contains(point) {
             Some(Axis::Vertical)
         } else if layout.terminal_divider.contains(point) {
-            Some(Axis::Horizontal)
+            Some(
+                if layout.terminal_divider.width == 1 && layout.terminal_divider.height > 1 {
+                    Axis::TerminalVertical
+                } else {
+                    Axis::Horizontal
+                },
+            )
         } else {
             None
         }
@@ -67,7 +74,7 @@ impl SplitterState {
         let point = Position::new(event.column, event.row);
         if let Some(axis) = self.active {
             let coordinate = match axis {
-                Axis::Vertical => event.column,
+                Axis::Vertical | Axis::TerminalVertical => event.column,
                 Axis::Horizontal => event.row,
             };
             return match event.kind {
@@ -130,7 +137,7 @@ impl Splitter {
         let style = Style::default().fg(if highlighted { accent } else { border });
         let buffer = frame.buffer_mut();
         match axis {
-            Axis::Vertical => {
+            Axis::Vertical | Axis::TerminalVertical => {
                 let mid = area.height / 2;
                 for offset in 0..area.height {
                     let symbol = if area.height >= 3 && offset.abs_diff(mid) <= 1 {

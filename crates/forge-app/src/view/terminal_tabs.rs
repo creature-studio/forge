@@ -68,17 +68,22 @@ pub(super) fn draw_tab_strip(
     } else {
         " SEL "
     };
+    let position_label = match model.layout_state.terminal_position() {
+        layout_state::TerminalPosition::Bottom => " ▥ ",
+        layout_state::TerminalPosition::Right => " ▤ ",
+    };
     let controls: Vec<_> = if area.width < 24 {
         vec![
             (" + ", TerminalTabAction::New),
             (" ▾ ", TerminalTabAction::Profiles),
         ]
-    } else if area.width < 42 {
+    } else if area.width < 48 {
         vec![
             (" + ", TerminalTabAction::New),
             (" ▾ ", TerminalTabAction::Profiles),
             (" ‹ ", TerminalTabAction::Previous),
             (" › ", TerminalTabAction::Next),
+            (position_label, TerminalTabAction::TogglePosition),
         ]
     } else {
         vec![
@@ -87,6 +92,7 @@ pub(super) fn draw_tab_strip(
             (" ‹ ", TerminalTabAction::Previous),
             (" › ", TerminalTabAction::Next),
             (" □ ", TerminalTabAction::Maximize),
+            (position_label, TerminalTabAction::TogglePosition),
             (mouse_mode_label, TerminalTabAction::ToggleMouseRouting),
             (" / ", TerminalTabAction::Search),
             (" ? ", TerminalTabAction::Help),
@@ -342,6 +348,14 @@ fn tab_action_hint(model: &App, action: TerminalTabAction) -> (String, Option<St
                 Some("Ctrl+Shift+M".into()),
             )
         }
+        TerminalTabAction::TogglePosition => (
+            match model.layout_state.terminal_position() {
+                layout_state::TerminalPosition::Bottom => "Move terminal right",
+                layout_state::TerminalPosition::Right => "Move terminal to bottom",
+            }
+            .into(),
+            None,
+        ),
         TerminalTabAction::Search => ("Find terminal output".into(), Some("Ctrl+Shift+F".into())),
         TerminalTabAction::Help => ("Terminal help".into(), Some("F4".into())),
         TerminalTabAction::Hide => ("Hide terminal".into(), Some("F8".into())),
@@ -378,6 +392,30 @@ mod tests {
             row: rect.y,
             modifiers: KeyModifiers::NONE,
         });
+    }
+
+    #[tokio::test]
+    async fn docking_keeps_live_tab_identity_and_focus() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut app = create_workspace_at(ColorMode::Ansi16, dir.path().to_owned());
+        app.handle_key(KeyEvent::new(KeyCode::F(8), KeyModifiers::NONE));
+        let id = app.terminals.active.as_ref().unwrap().id;
+        let focus = app.terminals.active.as_ref().unwrap().is_focused();
+        paint(&mut app, 120);
+        click(&mut app, TerminalTabAction::TogglePosition);
+        assert_eq!(
+            app.layout_state.terminal_position(),
+            layout_state::TerminalPosition::Right
+        );
+        assert_eq!(app.terminals.active.as_ref().unwrap().id, id);
+        assert_eq!(app.terminals.active.as_ref().unwrap().is_focused(), focus);
+        paint(&mut app, 44);
+        click(&mut app, TerminalTabAction::TogglePosition);
+        assert_eq!(
+            app.layout_state.terminal_position(),
+            layout_state::TerminalPosition::Bottom
+        );
+        assert_eq!(app.terminals.active.as_ref().unwrap().id, id);
     }
 
     #[tokio::test]

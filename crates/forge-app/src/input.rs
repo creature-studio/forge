@@ -528,6 +528,15 @@ impl App {
                     term.maximized = !term.maximized;
                 }
             }
+            TerminalTabAction::TogglePosition => {
+                let position = self.layout_state.toggle_terminal_position();
+                self.session.status = match position {
+                    layout_state::TerminalPosition::Bottom => "Terminal dock: bottom".into(),
+                    layout_state::TerminalPosition::Right => {
+                        "Terminal dock: right (bottom on narrow screens)".into()
+                    }
+                };
+            }
             TerminalTabAction::ToggleMouseRouting => self.toggle_terminal_mouse_routing(),
             TerminalTabAction::Search => {
                 if let Some(term) = &mut self.terminals.active {
@@ -1600,6 +1609,11 @@ impl App {
             SplitterGesture::Moved(SplitterAxis::Horizontal, row)
             | SplitterGesture::Released(SplitterAxis::Horizontal, row) => {
                 self.layout_state.resize_terminal_at(row);
+                return;
+            }
+            SplitterGesture::Moved(SplitterAxis::TerminalVertical, column)
+            | SplitterGesture::Released(SplitterAxis::TerminalVertical, column) => {
+                self.layout_state.resize_terminal_width_at(column);
                 return;
             }
             SplitterGesture::Moved(SplitterAxis::Vertical, column)
@@ -2927,6 +2941,54 @@ changed
         assert_eq!(app.typing_owner(), input_router::KeyOwner::Terminal);
         app.handle_mouse(event(up, 36, 25));
         assert!(app.pointer_capture().is_none());
+    }
+
+    #[tokio::test]
+    async fn right_terminal_splitter_captures_independently_of_sidebar() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut app = create_workspace_at(ColorMode::Ansi16, dir.path().to_path_buf());
+        app.handle_key(KeyEvent::new(KeyCode::F(8), KeyModifiers::NONE));
+        app.layout_state.toggle_terminal_position();
+        app.layout_state.geometry.window = Rect::new(0, 0, 160, 43);
+        app.layout_state.geometry.activity = Rect::new(0, 1, 5, 39);
+        app.layout_state.geometry.sidebar_divider = Rect::new(35, 1, 1, 39);
+        app.layout_state.geometry.terminal_divider = Rect::new(95, 1, 1, 39);
+        let id = app.terminals.active.as_ref().unwrap().id;
+        let send = |app: &mut App, kind, column, row| {
+            app.handle_mouse(MouseEvent {
+                kind,
+                column,
+                row,
+                modifiers: KeyModifiers::NONE,
+            });
+        };
+        send(&mut app, MouseEventKind::Down(MouseButton::Left), 95, 10);
+        assert!(app
+            .layout_state
+            .splitter
+            .dragging(SplitterAxis::TerminalVertical));
+        send(&mut app, MouseEventKind::Drag(MouseButton::Left), 35, 10);
+        assert_eq!(
+            app.layout_state
+                .plan(160, 43, PaneFocus::List, true, false, 5)
+                .terminal_width,
+            95
+        );
+        send(&mut app, MouseEventKind::Up(MouseButton::Left), 119, 10);
+        assert_eq!(
+            app.layout_state
+                .plan(160, 43, PaneFocus::List, true, false, 5)
+                .terminal_width,
+            40
+        );
+        assert_eq!(app.layout_state.sidebar_width(), 30);
+        assert_eq!(app.layout_state.terminal_height(), None);
+        assert!(!app
+            .layout_state
+            .splitter
+            .dragging(SplitterAxis::TerminalVertical));
+        assert_eq!(app.terminals.active.as_ref().unwrap().id, id);
+        assert!(!app.terminals.active.as_ref().unwrap().captures_left_drag());
     }
 
     #[tokio::test]

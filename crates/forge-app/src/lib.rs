@@ -204,6 +204,7 @@ enum TerminalTabAction {
     Previous,
     Next,
     Maximize,
+    TogglePosition,
     ToggleMouseRouting,
     Search,
     Help,
