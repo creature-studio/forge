@@ -52,6 +52,14 @@ impl App {
     }
 
     fn toggle_terminal_panel(&mut self) {
+        if self.agent_desktop() {
+            if self.agent_session_ids().is_empty() {
+                self.open_terminal_tab();
+            } else {
+                self.select_agent_session();
+            }
+            return;
+        }
         if let Some(detached) = self.detached_terminal_id() {
             if self.main_terminal_id().is_some()
                 && self
@@ -491,16 +499,33 @@ impl App {
     }
 
     fn activate_terminal_number(&mut self, position: usize) {
+        if self.agent_desktop() {
+            if let Some(id) = self.agent_session_ids().get(position).copied() {
+                self.activate_terminal_tab(id);
+            }
+            return;
+        }
         self.terminals.activate_number(position);
         self.reconcile_terminal_focus();
     }
 
     fn switch_terminal_tab(&mut self, backwards: bool) {
+        if self.agent_desktop() {
+            if let Some(tab_group::TabKey::Terminal(id)) =
+                self.terminal_tab_group().adjacent(backwards)
+            {
+                self.activate_terminal_tab(id);
+            }
+            return;
+        }
         self.terminals.switch(backwards);
         self.reconcile_terminal_focus();
     }
 
     pub(super) fn activate_terminal_tab(&mut self, id: u64) {
+        if self.agent_desktop() && !self.agent_session_ids().contains(&id) {
+            return;
+        }
         self.terminals.activate(id);
         self.reconcile_terminal_focus();
     }
@@ -510,7 +535,18 @@ impl App {
         let main = self.main_terminal_id();
         if self.terminals.close_by_id(id) {
             self.tab_interaction.forget(tab_group::TabKey::Terminal(id));
-            self.after_split_terminal_close(id, was_detached, main);
+            if self.agent_desktop() {
+                if !self
+                    .terminals
+                    .active
+                    .as_ref()
+                    .is_some_and(|t| self.agent_session_ids().contains(&t.id))
+                {
+                    self.select_agent_session();
+                }
+            } else {
+                self.after_split_terminal_close(id, was_detached, main);
+            }
             self.reconcile_terminal_focus();
             self.session.status = "Terminal tab closed".into();
         }
@@ -688,6 +724,17 @@ impl App {
     }
 
     pub(super) fn handle_key(&mut self, key: KeyEvent) {
+        if key.modifiers == (KeyModifiers::ALT | KeyModifiers::SHIFT) {
+            let target = match key.code {
+                KeyCode::Left | KeyCode::Char('1' | '!') => Some(desktop::Desktop::Files),
+                KeyCode::Right | KeyCode::Char('2' | '@') => Some(desktop::Desktop::Agent),
+                _ => None,
+            };
+            if let Some(target) = target {
+                self.switch_desktop(target);
+                return;
+            }
+        }
         // Keyboard input cancels unfinished pointer activation. In particular,
         // Esc followed by mouse movement/release must not finish a stale
         // Files/Git Activity Bar click.
@@ -767,11 +814,17 @@ impl App {
                 }
             }
         }
-        if owner == input_router::KeyOwner::Workspace && self.inline_action_key(key) {
+        if !self.agent_desktop()
+            && owner == input_router::KeyOwner::Workspace
+            && self.inline_action_key(key)
+        {
             return;
         }
         // Passive Find leaves workspace navigation available.
-        if self.preview_state.find.open && matches!(key.code, KeyCode::F(1) | KeyCode::F(2)) {
+        if !self.agent_desktop()
+            && self.preview_state.find.open
+            && matches!(key.code, KeyCode::F(1) | KeyCode::F(2))
+        {
             self.close_file_find();
         }
         // Alt+1..8 selects the *visible tab number* from anywhere in the
@@ -795,9 +848,10 @@ impl App {
         // The VS Code palette chord is an explicit host shortcut when the
         // PTY is focused too. Honor user bindings instead of stealing a chord
         // which was rebound to another action.
-        if key
-            .modifiers
-            .contains(KeyModifiers::CONTROL | KeyModifiers::SHIFT)
+        if !self.agent_desktop()
+            && key
+                .modifiers
+                .contains(KeyModifiers::CONTROL | KeyModifiers::SHIFT)
             && matches!(key.code, KeyCode::Char('p' | 'P'))
             && self.keys.remap(key, false).is_some_and(|mapped| {
                 mapped.code == KeyCode::Char('k') && mapped.modifiers == KeyModifiers::CONTROL
@@ -855,7 +909,11 @@ impl App {
                     self.open_terminal_tab();
                     return;
                 }
-                KeyCode::Char('W' | 'w') if self.terminals.active.is_some() => {
+                KeyCode::Char('W' | 'w')
+                    if self.terminals.active.as_ref().is_some_and(|t| {
+                        !self.agent_desktop() || self.agent_session_ids().contains(&t.id)
+                    }) =>
+                {
                     self.close_terminal_tab();
                     return;
                 }
@@ -946,6 +1004,9 @@ impl App {
             || (key.code == KeyCode::Enter
                 && key.modifiers == KeyModifiers::CONTROL | KeyModifiers::SHIFT)
         {
+            if self.agent_desktop() {
+                return;
+            }
             if self.detached_terminal_id().is_some() {
                 self.session.status = "Merge independent terminal group before maximizing".into();
                 return;
@@ -979,6 +1040,10 @@ impl App {
             }
         }
 
+        if self.agent_desktop() {
+            // The desktop has no file or Git selection to act on.
+            return;
+        }
         if self.scm.pending_write.is_none() {
             self.session.write_status = None;
         }
@@ -1494,7 +1559,7 @@ impl App {
         )
     }
 
-    fn cancel_pointer_capture(&mut self) {
+    pub(super) fn cancel_pointer_capture(&mut self) {
         self.layout_state.splitter.cancel();
         self.scrollbar_drag = None;
         self.preview_state.presentation.selection.end_drag();
@@ -1584,6 +1649,7 @@ impl App {
             // A pointer move is presentation-only. Never let Hover events
             // reach the generic click/drag/selection router: after repeated
             // Esc the cursor moving must not silently switch pane or Activity.
+            self.desktop_hits.hover_at(mouse.column, mouse.row);
             self.workspace_tab_hits.hover_at(mouse.column, mouse.row);
             self.layout_header_hits.hover_at(mouse.column, mouse.row);
             self.terminal_tab_hits.hover_at(mouse.column, mouse.row);
@@ -1615,6 +1681,14 @@ impl App {
             return;
         }
         let modal = self.modal_open();
+        if !modal {
+            if let Some(target) = self.desktop_hits.action_at(mouse.column, mouse.row) {
+                if matches!(mouse.kind, MouseEventKind::Down(MouseButton::Left)) {
+                    self.switch_desktop(target);
+                }
+                return;
+            }
+        }
         if self.continue_tab_drag(mouse, modal) {
             return;
         }
@@ -1876,6 +1950,9 @@ impl App {
                 return;
             }
             _ => {}
+        }
+        if self.agent_desktop() && !self.modal_open() {
+            return;
         }
         let col = mouse.column;
         let row = mouse.row;

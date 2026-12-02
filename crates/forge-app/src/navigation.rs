@@ -173,6 +173,7 @@ impl App {
         }
         match resolve_terminal_location(&root, &path) {
             Ok(target) => {
+                self.change_desktop(desktop::Desktop::Files);
                 self.focus_workspace_input();
                 if let Some(term) = &mut self.terminals.active {
                     term.maximized = false;
@@ -332,6 +333,7 @@ impl App {
         if self.write_busy() || path == self.files.root() {
             return;
         }
+        self.change_desktop(desktop::Desktop::Files);
         self.save_workspace_state();
         // Capture identity (absolute path) rather than a fragile row index.
         let current_root = self.files.root().to_path_buf();

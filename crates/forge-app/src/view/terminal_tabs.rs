@@ -92,6 +92,16 @@ pub(super) fn draw_terminal_bar(
     };
     // The main group already owns new-session and group navigation.
     // Keep only PTY-specific controls on the secondary toolbar.
+    if model.agent_desktop() {
+        controls.retain(|(_, action)| {
+            !matches!(
+                action,
+                TerminalTabAction::TogglePosition
+                    | TerminalTabAction::Maximize
+                    | TerminalTabAction::Hide
+            )
+        });
+    }
     if !show_tabs && area.width >= 12 {
         controls.retain(|(_, action)| {
             !matches!(

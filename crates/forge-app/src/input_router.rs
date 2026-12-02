@@ -171,8 +171,8 @@ impl App {
     fn input_context(&self) -> InputContext {
         InputContext {
             modal: self.modal_owner(),
-            find_open: self.preview_state.find.open,
-            find_active: self.preview_state.find.input_active,
+            find_open: !self.agent_desktop() && self.preview_state.find.open,
+            find_active: !self.agent_desktop() && self.preview_state.find.input_active,
             terminal_focused: self
                 .terminals
                 .active

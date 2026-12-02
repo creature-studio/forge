@@ -124,7 +124,22 @@ impl TabGroup {
 }
 
 impl App {
+    pub(super) fn cancel_tab_drag(&mut self) {
+        self.tab_interaction.drag = None;
+    }
+
+    pub(super) fn reconcile_desktop_split(&mut self) {
+        if self.tab_interaction.detached.is_some() && self.detached_terminal_id().is_none() {
+            self.clear_detached_terminal();
+            self.layout_state
+                .set_terminal_position(layout_state::TerminalPosition::Main);
+        }
+    }
+
     pub(super) fn detached_terminal_id(&self) -> Option<u64> {
+        if self.agent_desktop() {
+            return None;
+        }
         self.tab_interaction
             .detached
             .filter(|id| self.terminals.get(*id).is_some())
@@ -153,6 +168,9 @@ impl App {
     }
 
     pub(super) fn record_main_terminal_selection(&mut self) {
+        if self.agent_desktop() {
+            return;
+        }
         if self.tab_interaction.detached.is_some() && self.detached_terminal_id().is_none() {
             self.clear_detached_terminal();
             self.layout_state
@@ -198,6 +216,9 @@ impl App {
     }
 
     pub(super) fn begin_tab_drag(&mut self, key: TabKey, mouse: MouseEvent) {
+        if self.agent_desktop() {
+            return;
+        }
         if key == TabKey::Transient || self.write_busy() {
             return;
         }
@@ -350,17 +371,25 @@ impl App {
     }
 
     pub(super) fn terminals_in_main_group(&self) -> bool {
-        self.layout_state.terminal_position() == layout_state::TerminalPosition::Main
-            || self.detached_terminal_id().is_some()
+        !self.agent_desktop()
+            && (self.layout_state.terminal_position() == layout_state::TerminalPosition::Main
+                || self.detached_terminal_id().is_some())
     }
 
     pub(super) fn terminal_tab_group(&self) -> TabGroup {
-        let active = self.terminals.active.as_ref().map(|t| t.id);
+        let allowed = self.agent_desktop().then(|| self.agent_session_ids());
+        let active = self
+            .terminals
+            .active
+            .as_ref()
+            .map(|t| t.id)
+            .filter(|id| allowed.as_ref().is_none_or(|ids| ids.contains(id)));
         let mut items: Vec<_> = self
             .terminals
             .inactive()
             .iter()
             .chain(self.terminals.active.iter())
+            .filter(|term| allowed.as_ref().is_none_or(|ids| ids.contains(&term.id)))
             .map(|term| TabItem {
                 key: TabKey::Terminal(term.id),
                 label: term.draw_tab_title(),

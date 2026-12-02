@@ -8,10 +8,41 @@ pub(super) fn draw_workspace_header(
     p: Palette,
 ) {
     model.layout_header_hits.clear();
+    model.desktop_hits.clear();
+    let desktop_width = if area.width >= 32 { 15 } else { 0 };
+    if desktop_width > 0 {
+        for (offset, width, desktop, label) in [
+            (0, 7, desktop::Desktop::Files, " Files "),
+            (7, 8, desktop::Desktop::Agent, " Agent  "),
+        ] {
+            let style = if model.active_desktop() == desktop {
+                Style::default()
+                    .fg(p.fg)
+                    .bg(p.selection)
+                    .add_modifier(Modifier::BOLD)
+            } else {
+                Style::default().fg(p.fg_dim).bg(p.bg)
+            };
+            model.desktop_hits.draw_text(
+                frame,
+                Rect::new(area.right() - desktop_width + offset, area.y, width, 1),
+                desktop,
+                label,
+                style,
+                Style::default().fg(p.on_accent).bg(p.accent),
+            );
+        }
+    }
+    let area = Rect::new(
+        area.x,
+        area.y,
+        area.width.saturating_sub(desktop_width),
+        area.height,
+    );
     // Keep the existing one-row header. Dedicated layout controls never
     // obscure the workspace path/counts and do not change PTY geometry.
     let custom = model.layout_state.terminal_position() == layout_state::TerminalPosition::Custom;
-    let dock_width = if area.width >= 78 {
+    let dock_width = if !model.agent_desktop() && area.width >= 63 {
         if custom {
             62
         } else {
@@ -83,7 +114,7 @@ pub(super) fn draw_workspace_header(
                 19,
                 8,
                 TerminalPosition::Right,
-                if area.width < 110 {
+                if area.width + desktop_width < 110 {
                     " Right* "
                 } else {
                     " Right  "

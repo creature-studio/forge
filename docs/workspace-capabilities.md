@@ -6,6 +6,8 @@
 
 Git 变更文件可以按 `o`、双击，或在 Git/Diff 右键菜单选择 **Open file in Files**，跳转到 Files 文件树并加载工作区版本；单击仍显示 Diff，缺失文件不会创建。Git CHANGES 目录或 Files 目录的 **Discard changes…** 只覆盖范围内的已跟踪未暂存改动，并列出文件等待确认；未跟踪、冲突以及已暂存内容保留。
 
+顶部 **Files / Agent** 是同一项目内的桌面切换（`Alt+Shift+Left/Right`，支持时也可用 `Alt+Shift+1/2`）。Files 保留原来的文件、Git、Tab 与布局；Agent 使用专注会话的全宽终端视图，列出当前项目拥有的实时 PTY 会话。切换不会创建进程、改变项目根目录或中断后台任务；+ / F8 可显式新建会话，▾ 可选择配置的 Shell profile（包括用户配置的 Agent 启动命令）。Agent 中 Ctrl+右键打开有效项目文件位置时返回 Files。编辑器、模态对话框和进行中的写入暂时阻止桌面切换。关闭 Terminal Tab 仍会结束对应会话。桌面选择和每项目最近 Agent 会话目前仅在本次运行中保存，重启默认进入 Files；既有布局与终端恢复规则不变。尚无独立 Agent 协议状态、Agent 会话侧栏或用户自定义桌面。
+
 左侧 Activity Bar 的 Files / Git 图标可点击切换，也支持 `F1` / `F2`。Files 负责浏览、搜索和文件操作，Stage / Unstage 的菜单、快捷键及命令入口仅出现在 Git 页。两页切换时保留各自的选中位置，并清空多选标记。
 
 主工作区标题栏的 **[Pin]**（窄屏下可能显示为 **+**）可固定源码文件和工作区 Git Diff。普通文件选择仍是临时预览。Tab 栏中 **U** 表示未暂存 Diff、**S** 表示已暂存 Diff；同一路径的源码、U、S 分别拥有独立 Tab。鼠标点击切换，× 或中键关闭，‹ / › 循环切换。重新激活会按原始路径、仓库和 Git side 重新读取，并恢复浏览位置；当前 Diff Tab 会同步 Git 侧栏到准确的变更行，源码 Tab 会切回 Files。已消失的变更不会被重定向到另一侧或另一文件。历史 commit Diff 暂不支持固定；Tab 暂不跨工作区切换或应用重启保存。

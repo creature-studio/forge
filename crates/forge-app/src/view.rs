@@ -523,6 +523,7 @@ pub fn Workspace(props: &mut WorkspaceProps, mut hooks: Hooks) -> impl Into<AnyE
     } else {
         terminal_size.1
     };
+    let agent_desktop = model.agent_desktop();
     let detached = model.detached_terminal_id().is_some();
     let terminal_open = detached
         || model
@@ -574,6 +575,7 @@ pub fn Workspace(props: &mut WorkspaceProps, mut hooks: Hooks) -> impl Into<AnyE
         model.activity_hits.clear();
         model.commit_file_links.clear();
         model.workspace_tab_hits.clear();
+        model.desktop_hits.clear();
         model.layout_header_hits.clear();
         model.terminal_tab_hits.clear();
         model.terminal_tab_bar = Rect::default();
@@ -582,7 +584,17 @@ pub fn Workspace(props: &mut WorkspaceProps, mut hooks: Hooks) -> impl Into<AnyE
     element!(PaletteProvider(palette: palette) {
         ContextProvider(value: Context::owned(app)) {
             View(flex_direction: Direction::Vertical) {
-                if terminal_maximized {
+                if agent_desktop {
+                    View(height: Constraint::Length(1)) {
+                        NativePane(kind: PaneKind::Header)
+                    }
+                    View(height: Constraint::Min(0)) {
+                        NativePane(kind: PaneKind::Terminal)
+                    }
+                    View(height: Constraint::Length(1)) {
+                        NativePane(kind: PaneKind::Footer)
+                    }
+                } else if terminal_maximized {
                     View(height: Constraint::Min(0)) {
                         NativePane(kind: if main_terminal { PaneKind::MainTerminal } else { PaneKind::Terminal })
                     }
@@ -1317,8 +1329,26 @@ impl Component for NativePane {
                 let id = if matches!(self.kind, PaneKind::MainTerminal) {
                     model.main_terminal_id()
                 } else {
-                    model.terminals.active.as_ref().map(|term| term.id)
+                    model
+                        .terminals
+                        .active
+                        .as_ref()
+                        .filter(|term| {
+                            !model.agent_desktop()
+                                || (term.is_visible()
+                                    && model.agent_session_ids().contains(&term.id))
+                        })
+                        .map(|term| term.id)
                 };
+                if model.agent_desktop() && id.is_none() {
+                    drawer.frame.render_widget(
+                        Paragraph::new(
+                            "No sessions in this project.  + / F8: New shell  |  ▾: Choose profile",
+                        )
+                        .style(Style::default().fg(self.palette.fg_dim)),
+                        inner,
+                    );
+                }
                 let owns_keyboard = model.typing_owner() == input_router::KeyOwner::Terminal
                     && model.terminals.active.as_ref().map(|term| term.id) == id;
                 if let Some(id) = id {
@@ -1409,6 +1439,17 @@ impl Component for NativePane {
                 }
             }
             PaneKind::Footer => {
+                if model.agent_desktop() {
+                    drawer.frame.render_widget(
+                        Paragraph::new(
+                            " Alt+Shift+Left: Files  |  F8: Session  |  + New  |  Alt+1..8: Switch",
+                        )
+                        .style(Style::default().fg(self.palette.fg_dim)),
+                        area,
+                    );
+                    model.layout_state.geometry.footer = area;
+                    return;
+                }
                 model.layout_state.geometry.git_sync_status =
                     draw_workspace_footer(drawer.frame, area, &model, self.palette);
                 model.layout_state.geometry.footer = area;
