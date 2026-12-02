@@ -78,7 +78,7 @@
 .hero-brand {
   margin: 0 0 6px;
   padding-bottom: 0.09em;
-  font-size: clamp(56px, 5.3vw, 80px);
+  font-size: clamp(48px, 4.8vw, 76px);
   font-weight: 820;
   line-height: 1.08;
   letter-spacing: -0.062em;
@@ -1058,7 +1058,7 @@ html.js-ready .reveal-section.is-visible {
   }
 
   .hero-brand {
-    font-size: 54px;
+    font-size: clamp(36px, 10vw, 54px);
   }
 
   .hero-headline {

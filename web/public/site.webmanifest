@@ -1,6 +1,6 @@
 {
-  "name": "Forge — 终端里的文件与 Git 工作台",
-  "short_name": "Forge",
+  "name": "Forge TUI — 终端里的文件与 Git 工作台",
+  "short_name": "Forge TUI",
   "description": "文件树、Diff、历史、搜索和内嵌终端，一个工作区完成整套文件与 Git 工作流。",
   "start_url": "./",
   "scope": "./",

@@ -74,12 +74,14 @@ const localTranslatedPath = hasTranslation ? translatedUrl.replace('https://forg
     {hasTranslation && <link rel="alternate" hreflang={english ? 'zh-CN' : 'en'} href={translatedUrl} />}
     {kind === 'home' && <link rel="alternate" hreflang="x-default" href="https://forge.runs-on.dev/en/" />}
     <meta property="og:type" content={articleMeta ? "article" : "website"} />
+    <meta property="og:site_name" content="Forge TUI" />
     <meta property="og:title" content={title} />
     <meta property="og:description" content={description} />
     <meta property="og:url" content={canonical} />
     <meta property="og:image" content="https://forge.runs-on.dev/assets/og-cover.png" />
     <meta name="twitter:card" content="summary_large_image" />
     <script type="application/ld+json" set:html={JSON.stringify(structured)} />
+    {kind === "home" && path === "/" && <script type="application/ld+json" set:html={JSON.stringify({ "@context": "https://schema.org", "@type": "WebSite", name: "Forge TUI", url: "https://forge.runs-on.dev/" })} />}
   </head>
   <body>
     <a class="skip" href="#main">{english ? 'Skip to content' : '跳到正文'}</a>
