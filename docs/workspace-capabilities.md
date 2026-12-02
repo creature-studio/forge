@@ -2,6 +2,8 @@
 
 这 17 项能力已接入 TUI。启动 `target/debug/forge`，按 `Ctrl+K` 打开可搜索的命令面板；输入名称后按 Enter 执行。`F5` 帮助中也包含各项操作，`F4` 可查看当前有效键位。本文列出默认键位，用户重绑后以 `F4` 为准。界面沿用英文标签。
 
+顶部 **File / Edit / View / Go / Help** 使用原有可搜索命令面板的分类视图，共享命令执行与确认逻辑；窄窗口收为 **Menu**。在 Agent 中打开菜单不会停止会话，选择工作区命令时切换到 Files 后执行，避免直接对隐藏文件选择操作。Agent 宽屏（至少 80 列、20 行）右侧只显示当前会话标题及关闭、配置、搜索等 PTY 操作，左侧列表负责切换会话；小窗口保留会话 Tab 作为导航入口。当前菜单不是锚定式下拉菜单，尚未统一全部快捷键与右键菜单的注册表。
+
 主界面 `F9` 或命令面板 `Settings` 可打开独立的设置界面，保存 Tree Sticky Scroll / Compact Folders / Show hidden files 配置并打开 F4 键位管理；用户配置写入 `config.toml`（FORGE_HOME 或 ~/.forge）。
 
 Git 变更文件可以按 `o`、双击，或在 Git/Diff 右键菜单选择 **Open file in Files**，跳转到 Files 文件树并加载工作区版本；单击仍显示 Diff，缺失文件不会创建。Git CHANGES 目录或 Files 目录的 **Discard changes…** 只覆盖范围内的已跟踪未暂存改动，并列出文件等待确认；未跟踪、冲突以及已暂存内容保留。

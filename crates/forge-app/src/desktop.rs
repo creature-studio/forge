@@ -129,6 +129,7 @@ impl App {
         self.terminal_tab_hits.clear();
         self.workspace_tab_hits.clear();
         self.desktop_hits.clear();
+        self.menu_hits.clear();
         self.agent_hits.clear();
         self.activity_hits.clear();
         self.tab_interaction.clear_rendered();

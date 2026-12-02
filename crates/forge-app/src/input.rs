@@ -1630,6 +1630,7 @@ impl App {
             // reach the generic click/drag/selection router: after repeated
             // Esc the cursor moving must not silently switch pane or Activity.
             self.desktop_hits.hover_at(mouse.column, mouse.row);
+            self.menu_hits.hover_at(mouse.column, mouse.row);
             self.agent_hits.hover_at(mouse.column, mouse.row);
             self.workspace_tab_hits.hover_at(mouse.column, mouse.row);
             self.terminal_tab_hits.hover_at(mouse.column, mouse.row);
@@ -1662,6 +1663,13 @@ impl App {
         }
         let modal = self.modal_open();
         if !modal {
+            if let Some(menu) = self.menu_hits.action_at(mouse.column, mouse.row) {
+                if matches!(mouse.kind, MouseEventKind::Down(MouseButton::Left)) {
+                    self.cancel_pointer_capture();
+                    self.open_command_menu(menu);
+                }
+                return;
+            }
             if self.agent_desktop() {
                 if let Some(action) = self.agent_hits.action_at(mouse.column, mouse.row) {
                     if matches!(mouse.kind, MouseEventKind::Down(MouseButton::Left)) {

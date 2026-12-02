@@ -572,6 +572,7 @@ pub fn Workspace(props: &mut WorkspaceProps, mut hooks: Hooks) -> impl Into<AnyE
         model.commit_file_links.clear();
         model.workspace_tab_hits.clear();
         model.desktop_hits.clear();
+        model.menu_hits.clear();
         model.agent_hits.clear();
         model.terminal_tab_hits.clear();
         model.terminal_tab_bar = Rect::default();
@@ -1440,7 +1441,17 @@ impl Component for NativePane {
                         )
                     }
                 } else {
-                    terminal_tabs::draw_tab_strip(drawer.frame, area, &mut model, self.palette)
+                    let window = drawer.frame.area();
+                    if model.agent_desktop() && window.width >= 80 && window.height >= 20 {
+                        terminal_tabs::draw_agent_session_header(
+                            drawer.frame,
+                            area,
+                            &mut model,
+                            self.palette,
+                        )
+                    } else {
+                        terminal_tabs::draw_tab_strip(drawer.frame, area, &mut model, self.palette)
+                    }
                 };
                 // Cursor ownership follows exactly the normal text-input route;
                 // dialogs, editors and active find inputs must never inherit it.

@@ -25,6 +25,66 @@ pub(super) fn draw_tab_strip(
     draw_terminal_bar(frame, area, model, palette, true)
 }
 
+/// When the sidebar has room for session selection, display only the
+/// selected session's title and PTY-specific controls. Small screens keep tabs.
+pub(super) fn draw_agent_session_header(
+    frame: &mut Frame<'_>,
+    area: Rect,
+    model: &mut App,
+    palette: Palette,
+) -> Rect {
+    let inner = draw_terminal_bar(frame, area, model, palette, false);
+    if area.height == 0 {
+        return inner;
+    }
+    let title = model
+        .terminals
+        .active
+        .as_ref()
+        .filter(|t| model.agent_session_ids().contains(&t.id) && t.is_visible())
+        .map(|t| {
+            (
+                t.id,
+                t.agent_name()
+                    .map(str::to_owned)
+                    .unwrap_or_else(|| t.draw_tab_title()),
+            )
+        });
+    let right = model
+        .terminal_tab_hits
+        .iter()
+        .map(|(rect, _)| rect.x)
+        .min()
+        .unwrap_or(area.right());
+    let width = right.saturating_sub(area.x);
+    if let Some((id, title)) = title {
+        let label_width = width.saturating_sub(3);
+        if label_width > 0 {
+            frame.render_widget(
+                Paragraph::new(shorten(&format!(" {title}"), label_width as usize))
+                    .style(Style::default().fg(palette.fg).add_modifier(Modifier::BOLD)),
+                Rect::new(area.x, area.y, label_width, 1),
+            );
+        }
+        if width >= 3 {
+            model.terminal_tab_hits.draw_text(
+                frame,
+                Rect::new(area.x + label_width, area.y, 3, 1),
+                TerminalTabAction::Close(id),
+                " × ",
+                Style::default().fg(palette.fg_dim),
+                Style::default().fg(palette.on_accent).bg(palette.accent),
+            );
+        }
+    } else {
+        frame.render_widget(
+            Paragraph::new(" Session").style(Style::default().fg(palette.fg_dim)),
+            Rect::new(area.x, area.y, width, 1),
+        );
+    }
+    inner
+}
+
 pub(super) fn draw_terminal_bar(
     frame: &mut Frame<'_>,
     area: Rect,

@@ -38,7 +38,34 @@ pub(super) fn draw_workspace_header(
         area.width.saturating_sub(desktop_width),
         area.height,
     );
-    let title_area = area;
+    model.menu_hits.clear();
+    use tools::CommandMenu;
+    let menus: &[(CommandMenu, &str, u16)] = if area.width >= 70 {
+        &[
+            (CommandMenu::File, " File ", 6),
+            (CommandMenu::Edit, " Edit ", 6),
+            (CommandMenu::View, " View ", 6),
+            (CommandMenu::Go, " Go ", 4),
+            (CommandMenu::Help, " Help ", 6),
+        ]
+    } else if area.width >= 22 {
+        &[(CommandMenu::All, " Menu ", 6)]
+    } else {
+        &[]
+    };
+    let mut x = area.x;
+    for &(menu, label, width) in menus {
+        model.menu_hits.draw_text(
+            frame,
+            Rect::new(x, area.y, width, 1),
+            menu,
+            label,
+            Style::default().fg(p.fg_dim).bg(p.bg),
+            Style::default().fg(p.on_accent).bg(p.accent),
+        );
+        x += width;
+    }
+    let title_area = Rect::new(x, area.y, area.right().saturating_sub(x), area.height);
     let rows = Layout::vertical([Constraint::Length(1), Constraint::Min(0)]).split(title_area);
     // The footer owns the branch and upstream divergence. Use the header
     // for complementary workspace counts instead of duplicating or cropping

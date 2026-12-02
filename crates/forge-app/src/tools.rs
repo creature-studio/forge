@@ -391,7 +391,89 @@ fn search_row(root: &Path, hit: forge_fs::workspace::SearchHit) -> ToolRow {
     }
 }
 
+/// Menu categories are projections of the command registry, not a second
+/// set of implementations. The same confirmation and validation paths apply.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum CommandMenu {
+    File,
+    Edit,
+    View,
+    Go,
+    Help,
+    All,
+}
+
+impl CommandMenu {
+    pub(super) fn title(self) -> &'static str {
+        match self {
+            Self::File => "File",
+            Self::Edit => "Edit",
+            Self::View => "View",
+            Self::Go => "Go",
+            Self::Help => "Help",
+            Self::All => "Commands",
+        }
+    }
+    fn contains(self, command: Command) -> bool {
+        use Command::*;
+        match self {
+            Self::File => matches!(
+                command,
+                Workspaces
+                    | NewFile
+                    | NewDirectory
+                    | OpenFile
+                    | Editor
+                    | Rename
+                    | Copy
+                    | Move
+                    | Delete
+            ),
+            Self::Edit => matches!(
+                command,
+                EditText | Mark | MarkAll | ClearMarks | FindContent | Lines
+            ),
+            Self::View => matches!(
+                command,
+                Filters
+                    | All
+                    | Modified
+                    | Untracked
+                    | Extension
+                    | Hidden
+                    | Exclusions
+                    | TreeStickyScroll
+                    | CompactFolders
+                    | HistoryFileView
+                    | Settings
+                    | CycleTheme
+                    | ToggleCodeWrap
+                    | ToggleOverviewRuler
+                    | ToggleStagedGutter
+                    | ToggleUnstagedGutter
+            ),
+            Self::Go => matches!(
+                command,
+                FindFile
+                    | FindContent
+                    | FileHistory
+                    | History
+                    | Graph
+                    | Branches
+                    | Stashes
+                    | Conflicts
+                    | Workspaces
+                    | Worktrees
+                    | Sync
+            ),
+            Self::Help => matches!(command, ShortcutSettings | Settings),
+            Self::All => true,
+        }
+    }
+}
+
 pub(super) struct Panel {
+    pub(super) menu: Option<CommandMenu>,
     history_has_older: bool,
     pub kind: PanelKind,
     pub title: String,
@@ -632,6 +714,7 @@ impl Panel {
         Self {
             kind,
             history_has_older: false,
+            menu: None,
             title: title.into(),
             input: tui_input::Input::default(),
             rows: Vec::new(),
@@ -1103,6 +1186,18 @@ impl App {
         }
     }
 
+    pub(super) fn open_command_menu(&mut self, menu: CommandMenu) {
+        if self.modal_open() || self.write_busy() {
+            return;
+        }
+        self.open_tools(PanelKind::Commands);
+        if let Some(panel) = &mut self.tools.panel {
+            panel.menu = Some(menu);
+            panel.title = menu.title().into();
+        }
+        self.reload_tools();
+    }
+
     pub(super) fn open_tools(&mut self, kind: PanelKind) {
         self.remember_search_panel();
         self.cancel_tool_read();
@@ -1384,6 +1479,7 @@ Git Worktrees are managed separately with W."
                                 | Command::Exclusions
                         )
                 })
+                .filter(|(command, _)| panel.menu.is_none_or(|menu| menu.contains(*command)))
                 .filter(|(_, label)| label.to_lowercase().contains(&query.to_lowercase()))
                 .map(|(c, label)| ToolRow {
                     label: if matches!(c, Command::TreeStickyScroll) {
@@ -1988,5 +2084,20 @@ Git Worktrees are managed separately with W."
                 .await?
             },
         ));
+    }
+}
+
+#[cfg(test)]
+mod menu_tests {
+    use super::*;
+    #[test]
+    fn menu_categories_reuse_existing_commands() {
+        assert!(CommandMenu::File.contains(Command::NewFile));
+        assert!(CommandMenu::Edit.contains(Command::EditText));
+        assert!(CommandMenu::View.contains(Command::Settings));
+        assert!(CommandMenu::Go.contains(Command::FindFile));
+        assert!(CommandMenu::Help.contains(Command::ShortcutSettings));
+        assert!(!CommandMenu::Help.contains(Command::Delete));
+        assert!(!CommandMenu::File.contains(Command::Stage));
     }
 }

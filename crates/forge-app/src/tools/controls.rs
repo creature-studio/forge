@@ -154,7 +154,19 @@ impl App {
 
     pub(crate) fn activate_tool_row(&mut self, kind: PanelKind, value: RowValue) {
         match value {
-            RowValue::Command(c) => self.run_command(c),
+            RowValue::Command(c) => {
+                // File commands must never target a hidden Files selection.
+                if self.agent_desktop()
+                    && self.tools.panel.as_ref().is_some_and(|p| p.menu.is_some())
+                {
+                    self.close_tools();
+                    self.switch_desktop(desktop::Desktop::Files);
+                    if self.agent_desktop() {
+                        return;
+                    }
+                }
+                self.run_command(c);
+            }
             RowValue::File(path, line) => {
                 self.close_tools();
                 self.reveal_file(path, line);
