@@ -49,7 +49,10 @@ with tempfile.TemporaryDirectory(prefix="forge-terminal-dock-") as tmp:
 
     try:
         wait(lambda s: "workspace.txt" in s, "workspace")
-        terminal.send(b"\x1b[19~")
+        row = terminal.capture().splitlines()[0]
+        x = row.index("Bottom") + 1
+        mouse(0, x, 0)
+        mouse(0, x, 0, True)
         time.sleep(.5)
         shell("PS1='DOCK_TEST> '; export FORGE_DOCK_TOKEN=retained; stty size > bottom-size")
         bottom = dimensions("bottom-size")

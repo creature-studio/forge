@@ -1002,6 +1002,8 @@ mod tests {
         use crossterm::event::{MouseButton, MouseEvent, MouseEventKind};
         let dir = tempfile::tempdir().unwrap();
         let mut app = create_workspace_at(ColorMode::Ansi16, dir.path().to_owned());
+        app.layout_state
+            .set_terminal_position(crate::layout_state::TerminalPosition::Bottom);
         app.handle_key(KeyEvent::new(KeyCode::F(8), KeyModifiers::NONE));
         app.layout_state.geometry.list = Rect::new(0, 2, 26, 20);
         app.layout_state.geometry.list_inner = Rect::new(1, 3, 24, 18);

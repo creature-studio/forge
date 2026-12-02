@@ -407,6 +407,8 @@ mod tests {
     async fn docking_keeps_live_tab_identity_and_focus() {
         let dir = tempfile::tempdir().unwrap();
         let mut app = create_workspace_at(ColorMode::Ansi16, dir.path().to_owned());
+        app.layout_state
+            .set_terminal_position(crate::layout_state::TerminalPosition::Bottom);
         app.handle_key(KeyEvent::new(KeyCode::F(8), KeyModifiers::NONE));
         let id = app.terminals.active.as_ref().unwrap().id;
         let focus = app.terminals.active.as_ref().unwrap().is_focused();

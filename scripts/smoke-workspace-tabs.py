@@ -89,7 +89,8 @@ with tempfile.TemporaryDirectory(prefix="forge-workspace-tabs-") as tmp:
         wait(lambda s: not any("alpha.txt" in row and "×" in row for row in s.splitlines()), "last tab unpinned")
         has("[Pin]")
         # The previous milestone's right dock must leave the pin action usable.
-        terminal.send(b"\x1b[19~")
+        row = has("Terminal:").splitlines()[0]
+        click(row.index("Bottom") + 1, 0)
         rows = has("▥").splitlines()
         y = next(i for i, row in enumerate(rows) if "▥" in row)
         click(rows[y].rindex("▥"), y)

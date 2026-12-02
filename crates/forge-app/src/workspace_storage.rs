@@ -429,7 +429,7 @@ mod tests {
         assert!(other.layout_state.sidebar_visible());
         assert_eq!(
             other.layout_state.terminal_position(),
-            layout_state::TerminalPosition::Bottom
+            layout_state::TerminalPosition::Main
         );
         assert_eq!(
             other.layout_state.custom(),
@@ -452,7 +452,7 @@ mod tests {
         let plan = restored
             .layout_state
             .plan(120, 40, PaneFocus::Preview, true, false, 5);
-        assert_eq!(plan.custom_split.unwrap().terminal_size, 12);
+        assert_eq!(plan.split.unwrap().terminal_size, 12);
         assert_eq!(restored.files.selected_entry().unwrap().path, file);
         assert!(restored.terminals.active.is_none());
 

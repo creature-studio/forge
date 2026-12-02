@@ -529,10 +529,10 @@ pub fn Workspace(props: &mut WorkspaceProps, mut hooks: Hooks) -> impl Into<AnyE
         dual,
         sidebar_width,
         terminal_height,
-        terminal_width,
-        custom_split,
+        split,
         show_list,
         show_preview,
+        ..
     } = model.layout_state.plan(
         width,
         height,
@@ -584,7 +584,7 @@ pub fn Workspace(props: &mut WorkspaceProps, mut hooks: Hooks) -> impl Into<AnyE
                     if dual && show_list {
                         View(width: Constraint::Length(1)) { NativePane(kind: PaneKind::Divider) }
                     }
-                    if let Some(split) = custom_split {
+                    if let Some(split) = split {
                         View(width: Constraint::Min(0), flex_direction: if split.axis == layout_state::SplitAxis::Columns { Direction::Horizontal } else { Direction::Vertical }) {
                             if split.terminal_first {
                                 View(width: if split.axis == layout_state::SplitAxis::Columns { Constraint::Length(split.terminal_size) } else { Constraint::Percentage(100) },
@@ -613,14 +613,6 @@ pub fn Workspace(props: &mut WorkspaceProps, mut hooks: Hooks) -> impl Into<AnyE
                     } else if show_preview {
                         View(width: Constraint::Min(0)) {
                             NativePane(kind: if main_terminal { PaneKind::MainTerminal } else { PaneKind::Preview })
-                        }
-                    }
-                    if terminal_width > 0 {
-                        View(width: Constraint::Length(1)) {
-                            NativePane(kind: PaneKind::TerminalDivider)
-                        }
-                        View(width: Constraint::Length(terminal_width)) {
-                            NativePane(kind: PaneKind::Terminal)
                         }
                     }
                 }

@@ -94,7 +94,7 @@ with tempfile.TemporaryDirectory(prefix="forge-unified-tabs-") as tmp:
         select_file("alpha.txt")
         has("WORKTREE_ALPHA")
         pin()
-        header("Tabs")
+        # A fresh workspace must already use the unified group.
         wait(lambda s: "alpha.txt" in s.splitlines()[1][35:] and s.splitlines()[1].rstrip().endswith("+"), "main tab group")
         new()
         time.sleep(.5)

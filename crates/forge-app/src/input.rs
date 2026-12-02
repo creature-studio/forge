@@ -2941,6 +2941,8 @@ changed
     async fn preview_and_scrollbar_capture_survive_drag_into_terminal() {
         let dir = tempfile::tempdir().unwrap();
         let mut app = create_workspace_at(ColorMode::Ansi16, dir.path().to_path_buf());
+        app.layout_state
+            .set_terminal_position(crate::layout_state::TerminalPosition::Bottom);
         app.handle_key(KeyEvent::new(KeyCode::F(8), KeyModifiers::NONE));
         let preview = Rect::new(30, 2, 60, 15);
         let terminal = Rect::new(30, 20, 60, 10);
@@ -2999,6 +3001,8 @@ changed
     async fn right_terminal_splitter_captures_independently_of_sidebar() {
         let dir = tempfile::tempdir().unwrap();
         let mut app = create_workspace_at(ColorMode::Ansi16, dir.path().to_path_buf());
+        app.layout_state
+            .set_terminal_position(crate::layout_state::TerminalPosition::Bottom);
         app.handle_key(KeyEvent::new(KeyCode::F(8), KeyModifiers::NONE));
         app.layout_state.toggle_terminal_position();
         app.layout_state.geometry.window = Rect::new(0, 0, 160, 43);
