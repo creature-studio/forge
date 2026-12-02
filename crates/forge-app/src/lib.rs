@@ -1215,6 +1215,7 @@ impl App {
 
     /// Reset the preview for a new diff and return the repository root.
     fn begin_diff(&mut self, source: DiffSource) -> Option<PathBuf> {
+        self.remember_workspace_tab();
         let Some(repo) = self.repo_root() else {
             self.session.status = "not a git repository".into();
             return None;
@@ -1238,6 +1239,9 @@ impl App {
     }
 
     fn request_diff(&mut self, rela: String, side: DiffSide) {
+        let repo = self.repo_root();
+        self.workspace_tabs
+            .cancel_unrelated_diff_restore(repo.as_deref(), &rela, side);
         let source = DiffSource::Working(side);
         let Some(repo) = self.begin_diff(source.clone()) else {
             return;
@@ -1260,6 +1264,7 @@ impl App {
 
     /// Diff of one file as changed by `oid` (read-only history view).
     fn request_commit_diff(&mut self, oid: String, short: String, rela: String) {
+        self.workspace_tabs.cancel_unrelated_restore(None);
         let source = DiffSource::Commit {
             oid: oid.clone(),
             short,
@@ -1313,6 +1318,8 @@ impl App {
             }
         }
         let Some(entry) = self.selected_scm_entry().cloned() else {
+            self.remember_workspace_tab();
+            self.workspace_tabs.cancel_unrelated_restore(None);
             self.session.status.clear();
             self.preview_state.preview_mode = PreviewMode::Diff;
             self.services.jobs.cancel_key("git:diff");
@@ -1801,6 +1808,7 @@ impl App {
                     }
                     let hunk_count = diff.hunks().len();
                     self.preview_state.hunk_index = if hunk_count == 0 { None } else { Some(0) };
+                    let bookmark = self.workspace_tabs.take_diff_restore(&diff, &source);
                     self.set_file_diff(diff);
                     self.preview_state.preview_loading = false;
                     self.preview_state.preview_mode = PreviewMode::Diff;
@@ -1815,6 +1823,15 @@ impl App {
                             .map(|i| i.min(hunk_count.saturating_sub(1)))
                             .filter(|_| hunk_count > 0);
                         self.session.focus = resume.focus;
+                    }
+                    if let Some((row, column, hunk)) = bookmark {
+                        self.preview_state.presentation.preview_scroll =
+                            row.min(self.preview_state.diff_row_count().saturating_sub(1));
+                        self.preview_state.presentation.preview_scroll_x = column;
+                        self.preview_state.hunk_index = hunk
+                            .map(|i| i.min(hunk_count.saturating_sub(1)))
+                            .filter(|_| hunk_count > 0);
+                        self.session.focus = PaneFocus::Preview;
                     }
                     // Left chip + preview header carry identity; middle status blank.
                     self.session.status.clear();
@@ -2189,6 +2206,8 @@ impl App {
     }
 
     fn leave_git_sidebar(&mut self) {
+        self.remember_workspace_tab();
+        self.workspace_tabs.cancel_unrelated_restore(None);
         self.tools.marks.clear();
         self.session.activity = ActivityTab::Files;
         self.session.focus = PaneFocus::List;

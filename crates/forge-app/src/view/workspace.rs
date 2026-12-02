@@ -106,17 +106,10 @@ pub(super) fn draw_workspace_tab_strip(
 ) -> Rect {
     use crate::workspace_tabs::TabAction;
     use unicode_width::UnicodeWidthStr;
-    if model.in_git_sidebar()
-        || model.workspace_tabs.tabs().is_empty()
-        || area.width < 12
-        || area.height < 3
-    {
+    if model.workspace_tabs.tabs().is_empty() || area.width < 12 || area.height < 3 {
         return area;
     }
-    let active = model
-        .workspace_document()
-        .and_then(|path| model.workspace_tabs.for_path(path))
-        .map(|tab| tab.id);
+    let active = model.active_workspace_tab();
     let mut name_counts = HashMap::new();
     for tab in model.workspace_tabs.tabs() {
         *name_counts.entry(tab.path().file_name()).or_insert(0usize) += 1;
@@ -139,6 +132,13 @@ pub(super) fn draw_workspace_tab_strip(
                     .to_string()
             } else {
                 name.into_owned()
+            };
+            let label = match &tab.content {
+                workspace_tabs::TabContent::File(_) => label,
+                workspace_tabs::TabContent::WorkingDiff { side, .. } => format!(
+                    "{} · {label}",
+                    if *side == DiffSide::Staged { "S" } else { "U" }
+                ),
             };
             (tab.id, label)
         })
@@ -291,7 +291,12 @@ pub(super) fn draw_preview_heading(
         model.layout_state.geometry.open_file_tab = rect;
     }
     if pin_width > 0 {
-        let rect = Rect::new(area.right() - tabs_width - pin_width, area.y, pin_width, 1);
+        let rect = Rect::new(
+            area.right() - tabs_width - open_file_chip - pin_width,
+            area.y,
+            pin_width,
+            1,
+        );
         model.workspace_tab_hits.draw_text(
             frame,
             rect,

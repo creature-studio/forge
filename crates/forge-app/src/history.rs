@@ -512,6 +512,8 @@ impl App {
     }
 
     pub(super) fn request_commit_details(&mut self, oid: String) {
+        self.remember_workspace_tab();
+        self.workspace_tabs.cancel_unrelated_restore(None);
         // A new history selection invalidates a queued link from another commit.
         if self
             .history

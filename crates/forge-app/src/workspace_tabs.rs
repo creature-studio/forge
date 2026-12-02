@@ -19,11 +19,17 @@ pub(super) struct Bookmark {
     row: usize,
     column: usize,
     markdown_code: bool,
+    hunk: Option<usize>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) enum TabContent {
     File(PathBuf),
+    WorkingDiff {
+        repo: PathBuf,
+        path: String,
+        side: DiffSide,
+    },
 }
 
 #[derive(Debug, Clone)]
@@ -37,6 +43,7 @@ impl WorkspaceTab {
     pub(super) fn path(&self) -> &Path {
         match &self.content {
             TabContent::File(path) => path,
+            TabContent::WorkingDiff { path, .. } => Path::new(path),
         }
     }
 }
@@ -54,7 +61,13 @@ impl WorkspaceTabs {
     }
 
     pub(super) fn for_path(&self, path: &Path) -> Option<&WorkspaceTab> {
-        self.tabs.iter().find(|tab| tab.path() == path)
+        self.tabs
+            .iter()
+            .find(|tab| matches!(&tab.content, TabContent::File(p) if p == path))
+    }
+
+    fn for_diff(&self, repo: &Path, path: &str, side: DiffSide) -> Option<&WorkspaceTab> {
+        self.tabs.iter().find(|tab| matches!(&tab.content, TabContent::WorkingDiff { repo: r, path: p, side: s } if r == repo && p == path && *s == side))
     }
 
     fn get(&self, id: TabId) -> Option<&WorkspaceTab> {
@@ -62,7 +75,11 @@ impl WorkspaceTabs {
     }
 
     fn pin(&mut self, path: PathBuf, bookmark: Bookmark) -> TabId {
-        if let Some(tab) = self.tabs.iter_mut().find(|tab| tab.path() == path) {
+        self.pin_content(TabContent::File(path), bookmark)
+    }
+
+    fn pin_content(&mut self, content: TabContent, bookmark: Bookmark) -> TabId {
+        if let Some(tab) = self.tabs.iter_mut().find(|tab| tab.content == content) {
             tab.bookmark = bookmark;
             return tab.id;
         }
@@ -70,14 +87,14 @@ impl WorkspaceTabs {
         let id = self.next_id;
         self.tabs.push(WorkspaceTab {
             id,
-            content: TabContent::File(path),
+            content,
             bookmark,
         });
         id
     }
 
-    fn remember(&mut self, path: &Path, bookmark: Bookmark) {
-        if let Some(tab) = self.tabs.iter_mut().find(|tab| tab.path() == path) {
+    fn remember(&mut self, id: TabId, bookmark: Bookmark) {
+        if let Some(tab) = self.tabs.iter_mut().find(|tab| tab.id == id) {
             tab.bookmark = bookmark;
         }
     }
@@ -112,8 +129,12 @@ impl WorkspaceTabs {
         if self
             .restore
             .and_then(|id| self.get(id))
-            .map(WorkspaceTab::path)
+            .and_then(|tab| match &tab.content {
+                TabContent::File(path) => Some(path.as_path()),
+                _ => None,
+            })
             != target
+            || target.is_none()
         {
             self.restore = None;
         }
@@ -121,12 +142,42 @@ impl WorkspaceTabs {
 
     pub(super) fn take_restore(&mut self, path: &Path) -> Option<Bookmark> {
         let tab = self.restore.and_then(|id| self.get(id))?;
-        if tab.path() != path {
+        if !matches!(&tab.content, TabContent::File(p) if p == path) {
             return None;
         }
         let bookmark = tab.bookmark;
         self.restore = None;
         Some(bookmark)
+    }
+
+    pub(super) fn cancel_unrelated_diff_restore(
+        &mut self,
+        repo: Option<&Path>,
+        path: &str,
+        side: DiffSide,
+    ) {
+        if !self.restore.and_then(|id| self.get(id)).is_some_and(|tab| {
+            matches!(&tab.content, TabContent::WorkingDiff { repo: r, path: p, side: s }
+                if Some(r.as_path()) == repo && p == path && *s == side)
+        }) {
+            self.restore = None;
+        }
+    }
+
+    pub(super) fn take_diff_restore(
+        &mut self,
+        diff: &FileDiff,
+        source: &DiffSource,
+    ) -> Option<(usize, usize, Option<usize>)> {
+        let tab = self.restore.and_then(|id| self.get(id))?;
+        if !matches!(&tab.content, TabContent::WorkingDiff { repo, path, side }
+            if *repo == diff.repo_root && *path == diff.path && *side == diff.side && *source == DiffSource::Working(*side))
+        {
+            return None;
+        }
+        let bookmark = tab.bookmark;
+        self.restore = None;
+        Some((bookmark.row, bookmark.column, bookmark.hunk))
     }
 
     pub(super) fn reset(&mut self) {
@@ -151,12 +202,52 @@ impl App {
             .map(|p| p.path.as_path())
     }
 
+    fn workspace_diff(&self) -> Option<(&Path, &str, DiffSide)> {
+        if !self.in_git_sidebar() || !matches!(self.preview_state.preview_mode, PreviewMode::Diff) {
+            return None;
+        }
+        let DiffSource::Working(side) = self.preview_state.diff_source else {
+            return None;
+        };
+        let diff = self.preview_state.file_diff.as_ref()?;
+        (diff.side == side).then_some((diff.repo_root.as_path(), diff.path.as_str(), side))
+    }
+
+    pub(super) fn active_workspace_tab(&self) -> Option<TabId> {
+        if let Some((repo, path, side)) = self.workspace_diff() {
+            return self.workspace_tabs.for_diff(repo, path, side).map(|t| t.id);
+        }
+        if self.preview_state.preview_loading && self.in_git_sidebar() {
+            if let Some(pending) = &self.preview_state.pending_diff {
+                if let DiffSource::Working(side) = pending.source {
+                    return self
+                        .repo_root()
+                        .as_deref()
+                        .and_then(|repo| self.workspace_tabs.for_diff(repo, &pending.path, side))
+                        .map(|t| t.id);
+                }
+            }
+        }
+        self.workspace_document()
+            .and_then(|path| self.workspace_tabs.for_path(path))
+            .map(|t| t.id)
+    }
+
     pub(super) fn can_pin_workspace_document(&self) -> bool {
-        !self.preview_state.preview_loading
-            && self.preview_state.document_kind() != EntryKind::Directory
-            && self.workspace_document().is_some_and(|path| {
-                path.starts_with(self.files.root()) && self.workspace_tabs.for_path(path).is_none()
-            })
+        if self.preview_state.preview_loading || self.active_workspace_tab().is_some() {
+            return false;
+        }
+        if self.workspace_diff().is_some() {
+            return self
+                .preview_state
+                .file_diff
+                .as_ref()
+                .is_some_and(|diff| self.diff_matches_selection(diff));
+        }
+        self.preview_state.document_kind() != EntryKind::Directory
+            && self
+                .workspace_document()
+                .is_some_and(|path| path.starts_with(self.files.root()))
     }
 
     fn workspace_bookmark(&self) -> Bookmark {
@@ -165,6 +256,7 @@ impl App {
             row: self.preview_state.presentation.preview_scroll,
             column: self.preview_state.presentation.preview_scroll_x,
             markdown_code: self.preview_state.markdown_code,
+            hunk: self.preview_state.hunk_index,
         }
     }
 
@@ -172,13 +264,9 @@ impl App {
         if self.preview_state.preview_loading {
             return;
         }
-        if let Some(path) = self
-            .workspace_document()
-            .filter(|path| self.workspace_tabs.for_path(path).is_some())
-            .map(Path::to_owned)
-        {
+        if let Some(id) = self.active_workspace_tab() {
             let bookmark = self.workspace_bookmark();
-            self.workspace_tabs.remember(&path, bookmark);
+            self.workspace_tabs.remember(id, bookmark);
         }
     }
 
@@ -199,9 +287,16 @@ impl App {
         let Some(tab) = self.workspace_tabs.get(id) else {
             return;
         };
-        let path = tab.path().to_owned();
-        let line = tab.bookmark.line.max(1);
-        if self.workspace_document() == Some(path.as_path()) && !self.preview_state.preview_loading
+        let content = tab.content.clone();
+        let bookmark = tab.bookmark;
+        if self.active_workspace_tab() == Some(id)
+            && !self.preview_state.preview_loading
+            && (matches!(content, TabContent::File(_))
+                || self
+                    .preview_state
+                    .file_diff
+                    .as_ref()
+                    .is_some_and(|d| self.diff_matches_selection(d)))
         {
             self.focus_workspace_input();
             self.session.focus = PaneFocus::Preview;
@@ -209,30 +304,87 @@ impl App {
         }
         self.remember_workspace_tab();
         self.focus_workspace_input();
-        self.reveal_file(path, line);
-        if self.navigation.has_pending() {
-            self.workspace_tabs.restore = Some(id);
+        match content {
+            TabContent::File(path) => {
+                if self.in_git_sidebar() {
+                    self.leave_git_sidebar();
+                }
+                self.reveal_file(path.clone(), bookmark.line.max(1));
+                if self.navigation.has_pending() {
+                    self.workspace_tabs.restore = Some(id);
+                } else if self.workspace_document() == Some(path.as_path())
+                    && !self.preview_state.preview_loading
+                {
+                    self.apply_workspace_bookmark(bookmark);
+                }
+            }
+            TabContent::WorkingDiff { repo, path, side } => {
+                // Until all write commands are independent of SCM selection,
+                // bind the existing Git row to the exact repository/path/side.
+                // A disappeared change must never select another file or side.
+                if self.repo_root().as_deref() != Some(repo.as_path()) {
+                    self.session.status = "Diff tab belongs to another repository".into();
+                    return;
+                }
+                let (u, s) = self.scm_slices();
+                let entries = if side == DiffSide::Unstaged { u } else { s };
+                if !entries.iter().any(|e| e.path == path && e.side == side) {
+                    self.session.status =
+                        format!("Diff tab no longer has {} changes: {path}", side.label());
+                    return;
+                }
+                let column = if side == DiffSide::Unstaged {
+                    StagingColumn::Unstaged
+                } else {
+                    StagingColumn::Staged
+                };
+                if !self.in_git_sidebar() {
+                    self.enter_git_sidebar();
+                }
+                expand_ancestors_for_path(self.scm.expanded_mut(column), &path);
+                let rows = self.scm_rows();
+                let (u, s) = self.scm_slices();
+                let Some(index) = rows.iter().position(|row| {
+                    scm_entry(row, u, s).is_some_and(|e| e.path == path && e.side == side)
+                }) else {
+                    self.session.status = "Cannot locate exact Git change for tab".into();
+                    return;
+                };
+                self.scm.scm_selected = index;
+                self.scm.follow_selection = true;
+                self.navigation.cancel_diff_resume();
+                self.request_diff(path, side);
+                if self.preview_state.pending_diff.is_some() {
+                    self.workspace_tabs.restore = Some(id);
+                }
+                self.session.focus = PaneFocus::Preview;
+            }
         }
     }
 
     pub(super) fn handle_workspace_tab_action(&mut self, action: TabAction) {
-        if self.in_git_sidebar() || self.write_busy() {
+        if self.write_busy() {
             return;
         }
         match action {
             TabAction::Pin => {
                 if self.can_pin_workspace_document() {
-                    let path = self.workspace_document().unwrap().to_owned();
                     let bookmark = self.workspace_bookmark();
-                    self.workspace_tabs.pin(path, bookmark);
+                    if let Some((repo, path, side)) = self.workspace_diff() {
+                        let content = TabContent::WorkingDiff {
+                            repo: repo.to_owned(),
+                            path: path.to_owned(),
+                            side,
+                        };
+                        self.workspace_tabs.pin_content(content, bookmark);
+                    } else if let Some(path) = self.workspace_document().map(Path::to_owned) {
+                        self.workspace_tabs.pin(path, bookmark);
+                    }
                 }
             }
             TabAction::Activate(id) => self.activate_workspace_tab(id),
             TabAction::Close(id) => {
-                let active = self
-                    .workspace_document()
-                    .and_then(|path| self.workspace_tabs.for_path(path))
-                    .map(|tab| tab.id);
+                let active = self.active_workspace_tab();
                 if let Some(next) = self.workspace_tabs.close(id) {
                     if active == Some(id) {
                         self.activate_workspace_tab(next);
@@ -242,10 +394,7 @@ impl App {
                 // transient preview; it never closes an editor or a PTY.
             }
             TabAction::Cycle(backward) => {
-                let active = self
-                    .workspace_document()
-                    .and_then(|path| self.workspace_tabs.for_path(path))
-                    .map(|tab| tab.id);
+                let active = self.active_workspace_tab();
                 if let Some(id) = self.workspace_tabs.cycle(active, backward) {
                     self.activate_workspace_tab(id);
                 }

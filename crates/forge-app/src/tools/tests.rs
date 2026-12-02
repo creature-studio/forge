@@ -2230,6 +2230,96 @@ async fn open_changed_file_switches_from_git_diff_to_files_view() {
 }
 
 #[tokio::test]
+async fn workspace_mixed_tabs_bind_exact_git_side_and_write_only_target() {
+    use crate::workspace_tabs::TabAction;
+    let (dir, mut app) = fixture();
+    let root = dir.path();
+    git(root, &["add", "a.rs"]);
+    std::fs::write(root.join("a.rs"), "second change\n").unwrap();
+    finish(&mut app).await;
+    app.scm
+        .set_status(Some(app.services.git.status(root).unwrap()));
+    app.reveal_file(root.join("a.rs"), 1);
+    finish(&mut app).await;
+    app.handle_workspace_tab_action(TabAction::Pin);
+    let source = app.active_workspace_tab().unwrap();
+
+    fn select_diff(app: &mut App, path: &str, side: DiffSide) {
+        let column = if side == DiffSide::Staged {
+            StagingColumn::Staged
+        } else {
+            StagingColumn::Unstaged
+        };
+        expand_ancestors_for_path(app.scm.expanded_mut(column), path);
+        let rows = app.scm_rows();
+        let (u, s) = app.scm_slices();
+        app.scm.scm_selected = rows
+            .iter()
+            .position(|row| scm_entry(row, u, s).is_some_and(|e| e.path == path && e.side == side))
+            .unwrap();
+        app.request_diff_for_scm_selection();
+    }
+
+    app.enter_git_sidebar();
+    select_diff(&mut app, "a.rs", DiffSide::Unstaged);
+    finish(&mut app).await;
+    app.handle_workspace_tab_action(TabAction::Pin);
+    let unstaged = app.active_workspace_tab().unwrap();
+    select_diff(&mut app, "a.rs", DiffSide::Staged);
+    finish(&mut app).await;
+    app.handle_workspace_tab_action(TabAction::Pin);
+    let staged = app.active_workspace_tab().unwrap();
+    assert_ne!(source, staged);
+    assert_ne!(staged, unstaged);
+    assert_eq!(app.workspace_tabs.tabs().len(), 3);
+
+    select_diff(&mut app, "folder/nested/b.rs", DiffSide::Unstaged);
+    finish(&mut app).await;
+    app.handle_workspace_tab_action(TabAction::Activate(source));
+    finish(&mut app).await;
+    assert!(!app.in_git_sidebar());
+    assert_eq!(app.workspace_document(), Some(root.join("a.rs").as_path()));
+
+    app.handle_workspace_tab_action(TabAction::Activate(staged));
+    finish(&mut app).await;
+    assert_eq!(app.active_workspace_tab(), Some(staged));
+    assert_eq!(app.selected_scm_entry().unwrap().side, DiffSide::Staged);
+    assert!(app.stage_target(ContextAction::StageHunk).is_err());
+    assert_eq!(
+        app.stage_target(ContextAction::UnstageHunk).unwrap().path,
+        PathBuf::from("a.rs")
+    );
+
+    app.handle_workspace_tab_action(TabAction::Activate(unstaged));
+    finish(&mut app).await;
+    assert_eq!(app.active_workspace_tab(), Some(unstaged));
+    assert_eq!(app.selected_scm_entry().unwrap().side, DiffSide::Unstaged);
+    assert!(app.stage_target(ContextAction::UnstageHunk).is_err());
+    assert_eq!(
+        app.stage_target(ContextAction::StageHunk).unwrap().path,
+        PathBuf::from("a.rs")
+    );
+
+    let neighbor = git(root, &["diff", "--", "folder/nested/b.rs"]);
+    app.request_hunk_write(true);
+    finish(&mut app).await;
+    assert!(git(root, &["diff", "--", "a.rs"]).is_empty());
+    assert!(git(root, &["diff", "--cached", "--", "a.rs"]).contains("second change"));
+    assert_eq!(git(root, &["diff", "--", "folder/nested/b.rs"]), neighbor);
+    assert!(git(root, &["diff", "--cached", "--", "folder/nested/b.rs"]).is_empty());
+
+    app.handle_workspace_tab_action(TabAction::Activate(source));
+    finish(&mut app).await;
+    app.handle_workspace_tab_action(TabAction::Activate(unstaged));
+    assert!(app
+        .session
+        .status
+        .contains("no longer has unstaged changes"));
+    assert_eq!(app.active_workspace_tab(), Some(source));
+    assert!(!app.in_git_sidebar());
+}
+
+#[tokio::test]
 async fn open_file_reveals_cold_nested_directory_through_filters_and_keeps_tree_focused() {
     let (dir, mut app) = fixture();
     let root = dir.path();
