@@ -449,6 +449,7 @@ impl CommandMenu {
                     | CycleTheme
                     | ToggleCodeWrap
                     | ToggleOverviewRuler
+                    | ToggleInlineBlame
                     | ToggleStagedGutter
                     | ToggleUnstagedGutter
             ),
@@ -536,6 +537,7 @@ pub(super) enum Command {
     ToggleUnstagedGutter,
     ToggleCodeWrap,
     ToggleOverviewRuler,
+    ToggleInlineBlame,
     CycleTerminalRestore,
     ToggleTerminalHistory,
     ShortcutSettings,
@@ -613,6 +615,7 @@ const COMMANDS: &[(Command, &str)] = &[
     (Command::Extension, "Filter: extension…"),
     (Command::Hidden, "Filter: toggle hidden files"),
     (Command::Exclusions, "Filter: excluded directory names…"),
+    (Command::ToggleInlineBlame, "View: toggle inline Git blame"),
     (Command::TreeStickyScroll, "View: toggle Tree Sticky Scroll"),
     (Command::CompactFolders, "View: toggle Compact Folders"),
     (Command::HistoryFileView, "View: toggle Git Tree / Flat"),
@@ -1373,6 +1376,17 @@ Git Worktrees are managed separately with W."
                         }
                     ),
                     value: RowValue::Command(Command::ToggleOverviewRuler),
+                },
+                ToolRow {
+                    label: format!(
+                        "Inline Git blame [{}]",
+                        if self.config.git.blame.show_inline {
+                            "On"
+                        } else {
+                            "Off"
+                        }
+                    ),
+                    value: RowValue::Command(Command::ToggleInlineBlame),
                 },
                 ToolRow {
                     label: format!(

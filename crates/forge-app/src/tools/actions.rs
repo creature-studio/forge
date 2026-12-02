@@ -92,6 +92,25 @@ impl App {
                     }
                 }
             }
+            ToggleInlineBlame => {
+                let mut next = self.config.clone();
+                next.git.blame.show_inline = !next.git.blame.show_inline;
+                match next.save() {
+                    Ok(()) => {
+                        self.config = next;
+                        self.session.status = format!("Inline Git blame: {} · saved", if self.config.git.blame.show_inline { "On" } else { "Off" });
+                        let selected = self.tools.panel.as_ref().map_or(0, |p| p.selected);
+                        self.reload_tools();
+                        if let Some(p) = &mut self.tools.panel {
+                            p.selected = selected.min(p.rows.len().saturating_sub(1));
+                        }
+                    }
+                    Err(err) => {
+                        self.session.status = format!("Inline Git blame not saved: {err}");
+                        if let Some(p) = &mut self.tools.panel { p.message = self.session.status.clone(); }
+                    }
+                }
+            }
             ToggleOverviewRuler => {
                 let mut next = self.config.clone();
                 next.show_overview_ruler = !next.show_overview_ruler;

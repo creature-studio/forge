@@ -136,6 +136,8 @@ with tempfile.TemporaryDirectory(prefix="forge-blame-") as temp:
     second = git("rev-parse", "HEAD")
     file.write_text(file.read_text().replace("third source", "working change"))
     (root / "z.txt").write_text("untracked source\n")
+    (config / "forge").mkdir(parents=True, exist_ok=True)
+    (config / "forge" / "config.toml").write_text("[git.blame]\nshow_inline = true\n")
     terminal = Terminal(root, env)
 
     def send(*keys):
@@ -212,12 +214,14 @@ with tempfile.TemporaryDirectory(prefix="forge-blame-") as temp:
         wait("Uncommitted changes")
         print("PASS: external edit refreshes matching preview and blame")
 
-        send("Escape", "End")
+        # Select the actual file tree row; Esc can leave preview focus
+        # unchanged, depending on current navigation state.
+        click_source("z.txt")
         wait("untracked source")
         wait("Uncommitted changes")
         print("PASS: untracked file attribution")
 
-        send("Home", "Down", "Down")
+        click_source("m.md")
         wait("MarkdownChanged")
         send("F6")
         assert "Commit details" not in screen(), "formatted Markdown must not guess source positions"
@@ -237,6 +241,20 @@ with tempfile.TemporaryDirectory(prefix="forge-blame-") as temp:
         wait(first)
         send("Escape")
         print("PASS: Markdown Code CJK continuation and next source line resolve different commits")
+
+        # A fresh configuration hides inline blame but preserves the popup.
+        terminal.close()
+        config.joinpath("forge/config.toml").write_text("")
+        terminal = Terminal(root, env)
+        time.sleep(.6)
+        click_source("a.txt")
+        wait("external edit")
+        assert "Blame Author ·" not in screen() and "Uncommitted changes" not in screen()
+        send("F6")
+        wait("Commit details")
+        wait("Uncommitted changes")
+        send("Escape")
+        print("PASS: default hidden inline blame preserves F6 popup")
 
         # Restart under disabled preferences to verify persistence and dispatch.
         config.joinpath("forge").mkdir(parents=True, exist_ok=True)

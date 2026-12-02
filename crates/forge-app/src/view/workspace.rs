@@ -201,7 +201,7 @@ pub(super) fn draw_workspace_tab_strip(
     let normal = Style::default().fg(p.fg_dim).bg(p.bg);
     let hover = Style::default().fg(p.on_accent).bg(p.selection);
     let active_style = Style::default()
-        .fg(p.fg)
+        .fg(p.accent)
         .bg(p.selection)
         .add_modifier(Modifier::BOLD);
     let mut x = area.x;
@@ -327,28 +327,58 @@ pub(super) fn draw_preview_heading(
     if model.inline_diff_hint() {
         detail = format!("F7 Peek · {detail}");
     }
-    let body = draw_pane_heading(
-        frame,
-        Rect::new(
-            area.x,
-            area.y,
-            area.width
-                .saturating_sub(tabs_width + open_file_chip + pin_width),
-            area.height,
-        ),
-        p,
-        if model.session.activity == ActivityTab::Git
-            && matches!(model.selected_scm_row(), Some(ScmRow::Commit { .. }))
-        {
-            "Commit"
-        } else if matches!(model.preview_state.preview_mode, PreviewMode::Diff) {
-            "Diff"
-        } else {
-            "Preview"
-        },
-        &detail,
-        model.session.focus == PaneFocus::Preview,
+    let heading = Rect::new(
+        area.x,
+        area.y,
+        area.width
+            .saturating_sub(tabs_width + open_file_chip + pin_width),
+        area.height,
     );
+    let body = if matches!(model.preview_state.preview_mode, PreviewMode::File)
+        && !detail.is_empty()
+        && model.preview_state.preview.is_some()
+        && !model.preview_state.preview_loading
+    {
+        let focused = model.session.focus == PaneFocus::Preview;
+        let width = heading.width.saturating_sub(3) as usize;
+        frame.render_widget(
+            Paragraph::new(Line::from(vec![
+                Span::styled(
+                    if focused { " › " } else { "   " },
+                    Style::default().fg(p.accent),
+                ),
+                Span::styled(
+                    fit_label(&detail, width, true),
+                    Style::default().fg(p.fg_dim),
+                ),
+            ])),
+            Rect::new(heading.x, heading.y, heading.width, heading.height.min(1)),
+        );
+        let gap = u16::from(heading.height >= 6);
+        Rect::new(
+            heading.x,
+            heading.y.saturating_add(1 + gap),
+            heading.width,
+            heading.height.saturating_sub(1 + gap),
+        )
+    } else {
+        draw_pane_heading(
+            frame,
+            heading,
+            p,
+            if model.session.activity == ActivityTab::Git
+                && matches!(model.selected_scm_row(), Some(ScmRow::Commit { .. }))
+            {
+                "Commit"
+            } else if matches!(model.preview_state.preview_mode, PreviewMode::Diff) {
+                "Diff"
+            } else {
+                "Preview"
+            },
+            &detail,
+            model.session.focus == PaneFocus::Preview,
+        )
+    };
     if open_file_chip > 0 {
         let rect = Rect::new(area.right() - open_file_chip, area.y, open_file_chip, 1);
         let hovered = model.activity_hits.is_hovered(rect);

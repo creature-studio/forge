@@ -1,6 +1,6 @@
 # Line blame and commit details
 
-Forge's Files viewer attributes the current source line to its Git commit. The
+Forge's Files viewer can attribute the current source line to its Git commit. Inline attribution is off by default; enable it from View / Inline Git blame or Settings. The
 annotation shows the author, relative age, short SHA and subject. Click a source
 row to make it current; after scrolling, the first visible row becomes current.
 Wrapped source rows, including Markdown Code and CJK continuations, use the
@@ -29,12 +29,12 @@ assignments to F6 take priority over the new default.
 ## Preferences
 
 Use the existing `$FORGE_HOME/config.toml`, or
-`~/.forge/config.toml`. Missing values default to `true`:
+`~/.forge/config.toml`. Missing values use these defaults:
 
 ```toml
 [git.blame]
 enabled = true
-show_inline = true
+show_inline = false
 show_popup = true
 show_uncommitted = true
 ```
@@ -42,7 +42,7 @@ show_uncommitted = true
 `enabled` disables all attribution work. Inline display and popup access can be
 disabled separately. Disabling both skips background attribution work.
 `show_uncommitted = false` hides uncommitted attribution and its popup.
-Preferences take effect when the workspace next starts. The existing settings
+Inline display can also be toggled immediately from the View menu or Settings. The existing settings
 writer preserves this nested table when updating other preferences.
 
 ## Bounds and behavior

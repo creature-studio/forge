@@ -42,6 +42,7 @@ fn fixture() -> (tempfile::TempDir, PathBuf) {
 
 async fn app_with_blame(root: &Path, path: &Path) -> App {
     let mut app = create_workspace_at(ColorMode::Ansi16, root.to_owned());
+    app.config.git.blame.show_inline = true;
     app.files.pending_lists.clear();
     app.scm.pending_status = None;
     app.preview_state.preview = Some(forge_fs::preview_from_bytes(

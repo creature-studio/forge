@@ -1398,10 +1398,15 @@ async fn collapsing_sidebar_expands_preview_without_removing_activity_bar() {
         .contains("中文文件.rs"));
     let before = line(&visible_buffer, 2);
     let after = line(&collapsed_buffer, 2);
-    assert!(before.contains("Preview") && after.contains("Preview"));
+    assert!(!before.contains("Preview") && !after.contains("Preview"));
+    let before_path = before.replace(" ", "");
+    let after_path = after.replace(" ", "");
+    assert!(before_path.contains("中文文件.rs") && after_path.contains("中文文件.rs"));
+    let before_start = before.rfind('中').unwrap();
+    let after_start = after.rfind('中').unwrap();
     assert!(
-        after.find("Preview").unwrap() + 20 < before.find("Preview").unwrap(),
-        "Preview should reclaim Sidebar columns: {before:?} => {after:?}"
+        after_start + 20 < before_start,
+        "Document path should reclaim Sidebar columns: {before:?} => {after:?}"
     );
     assert_eq!(
         collapsed_buffer[(2, 2)].symbol(),

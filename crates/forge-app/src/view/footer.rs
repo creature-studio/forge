@@ -254,7 +254,24 @@ pub(super) fn draw_workspace_footer(
         keys_area.x += width as u16;
         keys_area.width = keys_area.width.saturating_sub(width as u16);
     }
-    let keys = footer_shortcuts(model, keys_area.width as usize);
+    let mut keys = footer_shortcuts(model, keys_area.width as usize);
+    if matches!(
+        presentation.context,
+        FooterContext::FilesList | FooterContext::FilesPreview
+    ) && !model.inline_peek_open()
+        && !model.preview_state.presentation.selection.active()
+    {
+        // Preserve the primary navigation and escape/help hints. The full
+        // shortcut catalog is still available in F5 and the command menus.
+        let mut ordinary = 0;
+        keys.retain(|hint| {
+            if matches!(hint.key, "Esc" | "F5" | "Ctrl+B" | "F3") {
+                return true;
+            }
+            ordinary += 1;
+            ordinary <= 3
+        });
+    }
     let mut spans = vec![Span::raw(" ")];
     for interaction::Shortcut { key, label } in keys {
         let display_key = if presentation.context.is_regular_pane() {

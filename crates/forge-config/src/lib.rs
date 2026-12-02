@@ -223,7 +223,7 @@ impl Default for BlameConfig {
     fn default() -> Self {
         Self {
             enabled: true,
-            show_inline: true,
+            show_inline: false,
             show_popup: true,
             show_uncommitted: true,
         }
@@ -487,7 +487,7 @@ FORGE_TEST = "yes"
     #[test]
     fn nested_blame_preferences_default_independently() {
         let old: Config = toml::from_str("").unwrap();
-        assert!(old.git.blame.enabled && old.git.blame.show_inline);
+        assert!(old.git.blame.enabled && !old.git.blame.show_inline);
         assert!(old.git.blame.show_popup && old.git.blame.show_uncommitted);
         let custom: Config =
             toml::from_str("[git.blame]\nshow_inline = false\nshow_uncommitted = false").unwrap();
