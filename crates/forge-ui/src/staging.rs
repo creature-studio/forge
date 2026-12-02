@@ -390,29 +390,37 @@ pub fn build_scm_rows_with_compact(
         count: unstaged.len(),
         column: StagingColumn::Unstaged,
     });
-    let u_tree = build_dir_tree(unstaged);
-    flatten_dir(
-        &u_tree,
-        "",
-        0,
-        StagingColumn::Unstaged,
-        expanded_unstaged,
-        &mut rows,
-    );
+    if history.flat_files {
+        push_flat_changes(&mut rows, unstaged, StagingColumn::Unstaged);
+    } else {
+        let u_tree = build_dir_tree(unstaged);
+        flatten_dir(
+            &u_tree,
+            "",
+            0,
+            StagingColumn::Unstaged,
+            expanded_unstaged,
+            &mut rows,
+        );
+    }
     rows.push(ScmRow::Section {
         title: "STAGED",
         count: staged.len(),
         column: StagingColumn::Staged,
     });
-    let s_tree = build_dir_tree(staged);
-    flatten_dir(
-        &s_tree,
-        "",
-        0,
-        StagingColumn::Staged,
-        expanded_staged,
-        &mut rows,
-    );
+    if history.flat_files {
+        push_flat_changes(&mut rows, staged, StagingColumn::Staged);
+    } else {
+        let s_tree = build_dir_tree(staged);
+        flatten_dir(
+            &s_tree,
+            "",
+            0,
+            StagingColumn::Staged,
+            expanded_staged,
+            &mut rows,
+        );
+    }
     if compact {
         rows = compact_scm_rows(&rows);
     }
@@ -420,11 +428,23 @@ pub fn build_scm_rows_with_compact(
     rows
 }
 
+fn push_flat_changes(rows: &mut Vec<ScmRow>, entries: &[ChangeEntry], column: StagingColumn) {
+    let mut indices: Vec<_> = (0..entries.len()).collect();
+    indices.sort_by(|&a, &b| entries[a].path.cmp(&entries[b].path));
+    rows.extend(indices.into_iter().map(|index| ScmRow::Change {
+        column,
+        index,
+        depth: 0,
+    }));
+}
+
 /// Commit graph data for the HISTORY accordion.
 #[derive(Debug)]
 pub struct HistoryView<'a> {
     /// Whether the section itself is open.
     pub expanded: bool,
+    /// Shared SCM file presentation mode; the commit graph remains unchanged.
+    pub flat_files: bool,
     /// A commit-graph load is in flight.
     pub loading: bool,
     /// Commits in display order (children before parents).
@@ -467,6 +487,18 @@ fn push_history_rows(rows: &mut Vec<ScmRow>, history: &HistoryView<'_>, compact:
             // Still loading; the commit row shows the hint itself.
             continue;
         };
+        if history.flat_files {
+            // Keep stable indices into the original change list. Sort only
+            // this presentation, so file identity and historical Diff agree.
+            let mut indices: Vec<_> = (0..changes.len()).collect();
+            indices.sort_by(|&a, &b| changes[a].path.cmp(&changes[b].path));
+            rows.extend(indices.into_iter().map(|file| ScmRow::CommitFile {
+                commit: index,
+                index: file,
+                depth: 1,
+            }));
+            continue;
+        }
         for row in
             flatten_changes_with_compact(&commit.id, changes, history.expanded_dirs, 1, compact)
         {
@@ -703,7 +735,15 @@ pub fn draw_scm_sidebar_rows(
                         StagingColumn::Staged => state.staged.get(*ei),
                     };
                     match entry {
-                        Some(e) => change_item(theme, e, *depth, is_sel, focused, body.width),
+                        Some(e) => change_item(
+                            theme,
+                            e,
+                            *depth,
+                            state.history.flat_files,
+                            is_sel,
+                            focused,
+                            body.width,
+                        ),
                         None => ListItem::new(Line::from("")),
                     }
                 }
@@ -716,6 +756,7 @@ pub fn draw_scm_sidebar_rows(
                     *count,
                     *expanded,
                     *loading,
+                    state.history.flat_files,
                     state.history.upstream,
                     state.history.ahead,
                     state.history.behind,
@@ -793,6 +834,7 @@ pub fn draw_scm_sidebar_rows(
                                 theme,
                                 change,
                                 visual_depth,
+                                state.history.flat_files,
                                 is_sel,
                                 focused,
                                 body.width,
@@ -837,6 +879,7 @@ fn history_section_item(
     count: usize,
     expanded: bool,
     loading: bool,
+    flat_files: bool,
     upstream: &UpstreamStatus,
     ahead: usize,
     behind: usize,
@@ -885,6 +928,12 @@ fn history_section_item(
             Style::default().fg(rgb(theme.muted)).bg(rgb(bg)),
         ),
     ];
+    if flat_files {
+        spans.push(Span::styled(
+            " Flat",
+            Style::default().fg(rgb(theme.accent)).bg(rgb(bg)),
+        ));
+    }
     if loading {
         spans.push(Span::styled(
             " loading…",
@@ -1133,6 +1182,7 @@ fn commit_file_item(
     theme: &Theme,
     change: &CommitChange,
     depth: u16,
+    flat: bool,
     selected: bool,
     focused: bool,
     row_width: u16,
@@ -1175,7 +1225,20 @@ fn commit_file_item(
         .saturating_sub(1)
         .max(4);
     let label = truncate_end(basename, max_name);
-    let used = prefix_cols + label.width();
+    // Prioritize basename and use remaining columns for the parent path.
+    // Preserve the tail of the path, which is usually the useful distinction.
+    let parent = change
+        .path
+        .rsplit_once('/')
+        .map(|(dir, _)| dir)
+        .unwrap_or("");
+    let remaining = max_name.saturating_sub(label.width() + 2);
+    let hint = if flat && !parent.is_empty() && remaining >= 2 {
+        format!("  {}", truncate_left(parent, remaining))
+    } else {
+        String::new()
+    };
+    let used = prefix_cols + label.width() + hint.width();
     let pad_style = Style::default().bg(rgb(bg));
     let mut gutter_style = Style::default().fg(rgb(gutter_fg)).bg(rgb(bg));
     if !(selected && focused) {
@@ -1188,6 +1251,16 @@ fn commit_file_item(
         Span::styled(gutter_tok, gutter_style),
         Span::styled(icon_tok, Style::default().fg(rgb(icon_fg)).bg(rgb(bg))),
         Span::styled(label, name_style),
+        Span::styled(
+            hint,
+            Style::default()
+                .fg(rgb(if selected && focused {
+                    theme.selection_fg
+                } else {
+                    theme.muted
+                }))
+                .bg(rgb(bg)),
+        ),
         Span::styled(
             " ".repeat((row_width as usize).saturating_sub(used).max(1)),
             pad_style,
@@ -1347,6 +1420,7 @@ fn change_item(
     theme: &Theme,
     entry: &ChangeEntry,
     depth: u16,
+    flat: bool,
     selected: bool,
     focused: bool,
     row_width: u16,
@@ -1399,7 +1473,18 @@ fn change_item(
         .saturating_sub(1)
         .max(4);
     let label = truncate_end(basename, max_name);
-    let used = prefix_cols + label.width();
+    let parent = entry
+        .path
+        .rsplit_once('/')
+        .map(|(dir, _)| dir)
+        .unwrap_or("");
+    let remaining = max_name.saturating_sub(label.width() + 2);
+    let hint = if flat && !parent.is_empty() && remaining >= 2 {
+        format!("  {}", truncate_left(parent, remaining))
+    } else {
+        String::new()
+    };
+    let used = prefix_cols + label.width() + hint.width();
     let pad_len = (row_width as usize).saturating_sub(used);
     let pad_style = Style::default().bg(rgb(bg));
     let mut gutter_style = Style::default().fg(rgb(gutter_fg)).bg(rgb(bg));
@@ -1413,6 +1498,16 @@ fn change_item(
         Span::styled(gutter_tok, gutter_style),
         Span::styled(icon_tok, Style::default().fg(rgb(icon_fg)).bg(rgb(bg))),
         Span::styled(label, name_style),
+        Span::styled(
+            hint,
+            Style::default()
+                .fg(rgb(if selected && focused {
+                    theme.selection_fg
+                } else {
+                    theme.muted
+                }))
+                .bg(rgb(bg)),
+        ),
     ];
     spans.push(Span::styled(" ".repeat(pad_len.max(1)), pad_style));
     ListItem::new(Line::from(spans)).style(Style::default().bg(rgb(bg)))
@@ -1802,6 +1897,7 @@ mod tests {
     #[derive(Default)]
     struct History {
         open: bool,
+        flat_files: bool,
         commits: Vec<GraphCommit>,
         layout: GraphLayout,
         expanded_commits: HashSet<String>,
@@ -1820,6 +1916,7 @@ mod tests {
         fn view(&self) -> HistoryView<'_> {
             HistoryView {
                 expanded: self.open,
+                flat_files: self.flat_files,
                 loading: false,
                 commits: &self.commits,
                 layout: &self.layout,
@@ -2278,6 +2375,37 @@ mod tests {
         assert_eq!(super::truncate_left("short.rs", 20), "short.rs");
         assert_eq!(super::truncate_left("abcdefghij", 4), "…hij");
     }
+    #[test]
+    fn flat_scm_lists_every_change_on_its_own_side_without_expanding_folders() {
+        let changes = vec![
+            entry("z/deep/a.rs", DiffSide::Unstaged),
+            entry("a/deep/a.rs", DiffSide::Unstaged),
+        ];
+        let staged = vec![
+            entry("z/deep/a.rs", DiffSide::Staged),
+            entry("nested/b.rs", DiffSide::Staged),
+        ];
+        let history = History {
+            flat_files: true,
+            ..History::default()
+        };
+        let empty = HashSet::new();
+        let rows =
+            build_scm_rows_with_compact(&changes, &staged, &empty, &empty, &history.view(), true);
+        assert!(!rows.iter().any(|r| matches!(r, ScmRow::Folder { .. })));
+        let files = rows.iter().enumerate().filter_map(|(i, r)| {
+            if let ScmRow::Change { column, depth, .. } = r {
+                assert_eq!(*depth, 0);
+                assert!(matches!(rows[find_scm_parent_row(&rows, i).unwrap()], ScmRow::Section { column: c, .. } if c == *column));
+                Some(scm_entry(r, &changes, &staged).unwrap().path.as_str())
+            } else { None }
+        }).collect::<Vec<_>>();
+        assert_eq!(
+            files,
+            vec!["a/deep/a.rs", "z/deep/a.rs", "nested/b.rs", "z/deep/a.rs"]
+        );
+    }
+
     #[test]
     fn history_section_lists_commits_and_expands_files() {
         let mut history = History {

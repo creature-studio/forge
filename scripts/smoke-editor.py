@@ -52,6 +52,10 @@ with tempfile.TemporaryDirectory(prefix='forge-editor-') as directory:
         raise AssertionError((path.read_text(), expected, transcript[-3000:]))
     try:
         drain(1)
+        # Terminal keyboard capability probing can take >1s on a quiet PTY.
+        deadline = time.monotonic() + 4
+        while b'\x1b[?2004h' not in transcript and time.monotonic() < deadline:
+            drain(.15)
         assert b'\x1b[?2004h' in transcript, 'Forge did not enable bracketed paste; terminal paste will arrive as individual keys'
         send(b'\x05')
         drain(.5)

@@ -172,29 +172,56 @@ impl FileDiff {
             .hunks()
             .into_iter()
             .find(|h| index > h.start && index < h.end)?;
-        if !matches!(
-            self.lines.get(index)?.kind,
-            DiffLineKind::Add | DiffLineKind::Delete
-        ) {
+        self.range_patch(&hunk, &[index], self.side == DiffSide::Staged)
+    }
+
+    /// Transform one reviewed hunk into an atomic patch for selected original
+    /// diff rows. Reverse means current new side -> partially restored old side.
+    /// The caller validates the reviewed diff before applying the result.
+    pub fn range_patch(&self, hunk: &DiffHunk, indices: &[usize], reverse: bool) -> Option<String> {
+        if indices.is_empty()
+            || !self.hunks().contains(hunk)
+            || indices.iter().any(|&i| {
+                i <= hunk.start
+                    || i >= hunk.end
+                    || !matches!(
+                        self.lines.get(i).map(|l| &l.kind),
+                        Some(DiffLineKind::Add | DiffLineKind::Delete)
+                    )
+            })
+        {
             return None;
         }
-        let reverse = self.side == DiffSide::Staged;
+        let selected_indices: std::collections::HashSet<_> = indices.iter().copied().collect();
+        // Renames/copies and mode-only changes are not line selections.
+        if self.lines[..hunk.start]
+            .iter()
+            .any(|l| l.text.starts_with("rename from ") || l.text.starts_with("copy from "))
+        {
+            return None;
+        }
         let ranges: Vec<_> = hunk.header.split_whitespace().collect();
         let range = ranges.get(if reverse { 2 } else { 1 })?;
         let start: usize = range.get(1..)?.split(',').next()?.parse().ok()?;
         let mut body = String::new();
         let (mut old_count, mut new_count) = (0, 0);
-        let mut kept = false;
+        // A no-newline marker denotes EOF on the side(s) owning its row.
+        // Partial replacement may keep such a row while adding another row
+        // after it. Git's patch format cannot represent that as two separate
+        // lines: reject the selection instead of silently joining content.
+        let mut kept_prefix = None;
+        let (mut old_eof, mut new_eof) = (false, false);
         for (offset, line) in self.lines[hunk.start + 1..hunk.end].iter().enumerate() {
             if line.text.starts_with("\\ No newline") {
-                if kept {
+                if let Some(prefix) = kept_prefix.take() {
+                    old_eof |= prefix != '+';
+                    new_eof |= prefix != '-';
                     body.push_str(&line.text);
                     body.push('\n');
                 }
-                kept = false;
                 continue;
             }
-            let selected = hunk.start + 1 + offset == index;
+            let selected = selected_indices.contains(&(hunk.start + 1 + offset));
             let prefix = match (&line.kind, reverse, selected) {
                 (DiffLineKind::Context, _, _) => Some(' '),
                 (DiffLineKind::Add, false, true) | (DiffLineKind::Delete, true, true) => Some('+'),
@@ -205,6 +232,9 @@ impl FileDiff {
                 _ => None,
             };
             if let Some(prefix) = prefix {
+                if (old_eof && prefix != '+') || (new_eof && prefix != '-') {
+                    return None;
+                }
                 if prefix != '+' {
                     old_count += 1;
                 }
@@ -214,10 +244,8 @@ impl FileDiff {
                 body.push(prefix);
                 body.push_str(line.text.get(1..)?);
                 body.push('\n');
-                kept = true;
-            } else {
-                kept = false;
             }
+            kept_prefix = prefix;
         }
         let old_header = self
             .lines
@@ -275,8 +303,12 @@ impl FileDiff {
             if base_missing { "/dev/null" } else { &a },
             if target_missing { "/dev/null" } else { &b }
         ));
-        let old_start = if old_count == 0 { 0 } else { start.max(1) };
-        let new_start = if new_count == 0 { 0 } else { start.max(1) };
+        let old_start = start;
+        let new_start = match (old_count, new_count) {
+            (0, n) if n > 0 => start.checked_add(1)?,
+            (n, 0) if n > 0 => start.saturating_sub(1),
+            _ => start,
+        };
         patch.push_str(&format!(
             "@@ -{old_start},{old_count} +{new_start},{new_count} @@\n{body}"
         ));

@@ -33,6 +33,7 @@ impl App {
             ActivityAction::Search => self.open_tools(tools::PanelKind::Content),
             ActivityAction::Terminal => self.toggle_terminal_panel(),
             ActivityAction::Settings => self.open_tools(tools::PanelKind::Settings),
+            ActivityAction::HistoryFileView => self.run_command(tools::Command::HistoryFileView),
             ActivityAction::Collapse => self.set_sidebar_visible(false),
         }
     }
@@ -726,6 +727,9 @@ impl App {
                     return;
                 }
             }
+        }
+        if owner == input_router::KeyOwner::Workspace && self.inline_action_key(key) {
+            return;
         }
         // Passive Find leaves workspace navigation available.
         if self.preview_state.find.open && matches!(key.code, KeyCode::F(1) | KeyCode::F(2)) {
@@ -1566,6 +1570,9 @@ impl App {
             return;
         }
         let modal = self.modal_open();
+        if !modal && self.inline_selection_continuation(mouse) {
+            return;
+        }
         if self.route_captured_mouse(mouse, modal) {
             return;
         }
@@ -1926,6 +1933,16 @@ impl App {
                             self.open_staging_folder_menu(flat, col, row);
                         } else if let Some(ScmRow::Section { .. }) = rows.get(flat) {
                             self.open_staging_section_menu(flat, col, row);
+                        } else if matches!(
+                            rows.get(flat),
+                            Some(
+                                ScmRow::HistorySection { .. }
+                                    | ScmRow::Commit { .. }
+                                    | ScmRow::CommitFolder { .. }
+                                    | ScmRow::CommitFile { .. }
+                            )
+                        ) {
+                            self.open_history_view_menu(col, row);
                         }
                     }
                 } else if over_list {

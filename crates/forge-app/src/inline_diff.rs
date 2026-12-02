@@ -8,6 +8,7 @@ use ratatui::{
     Frame,
 };
 use std::hash::{Hash, Hasher};
+use std::sync::Arc;
 
 mod peek_ui;
 
@@ -32,15 +33,21 @@ impl Change {
 
 #[derive(Clone, Debug)]
 struct Hunk {
+    // Preserve the exact reviewed patch, not the projected source rows.
+    review: DiffHunk,
+    diff: Arc<FileDiff>,
     header: String,
     lines: Vec<(DiffLineKind, String)>,
     // Worktree source-line coordinate of each displayed diff row.
     row_lines: Vec<Option<usize>>,
+    // Absolute row identity in the immutable reviewed diff.
+    patch_rows: Vec<usize>,
     marks: Vec<(usize, Change)>,
 }
 
 fn hunks(diff: &FileDiff, count: usize) -> Vec<Hunk> {
     let mut out = Vec::new();
+    let reviewed = Arc::new(diff.clone());
     for range in diff.hunks() {
         let mut parts = range.header.split_whitespace();
         if parts.next() != Some("@@") {
@@ -62,76 +69,96 @@ fn hunks(diff: &FileDiff, count: usize) -> Vec<Hunk> {
         if parts.next() != Some("@@") {
             continue;
         }
-        let mut hunk = Hunk {
-            header: range.header,
-            lines: Vec::new(),
-            row_lines: Vec::new(),
-            marks: Vec::new(),
-        };
         let body = &diff.lines[range.start + 1..range.end];
+        let mut projected = Vec::new();
         let mut i = 0;
         while i < body.len() {
-            match body[i].kind {
-                DiffLineKind::Context => {
-                    hunk.lines
-                        .push((DiffLineKind::Context, body[i].text.clone()));
-                    hunk.row_lines.push(Some(line.max(1)));
-                    line = line.saturating_add(1);
-                    i += 1;
-                }
-                DiffLineKind::Add | DiffLineKind::Delete => {
-                    let start = line;
-                    let (mut added, mut deleted) = (0, 0);
-                    while i < body.len()
-                        && matches!(
-                            body[i].kind,
-                            DiffLineKind::Add | DiffLineKind::Delete | DiffLineKind::Meta
-                        )
-                    {
-                        match body[i].kind {
-                            DiffLineKind::Add => {
-                                hunk.row_lines.push(Some(line.max(1)));
-                                added += 1;
-                                line = line.saturating_add(1);
-                            }
-                            DiffLineKind::Delete => {
-                                hunk.row_lines.push(Some(start.max(1)));
-                                deleted += 1;
-                            }
-                            _ => {
-                                i += 1;
-                                continue;
-                            }
-                        }
-                        hunk.lines
-                            .push((body[i].kind.clone(), body[i].text.clone()));
-                        i += 1;
-                    }
-                    if added > 0 {
-                        for n in start..start.saturating_add(added).min(count.saturating_add(1)) {
-                            if n > 0 {
-                                hunk.marks.push((
-                                    n,
-                                    if deleted > 0 {
-                                        Change::Modified
-                                    } else {
-                                        Change::Added
-                                    },
-                                ));
-                            }
-                        }
-                    } else if deleted > 0 {
-                        // The next surviving line anchors a deletion; EOF uses
-                        // the last line, and an empty file uses its empty row.
-                        hunk.marks
-                            .push((start.clamp(1, count.max(1)), Change::Deleted));
-                    }
-                }
-                _ => i += 1,
+            if body[i].kind == DiffLineKind::Context {
+                projected.push((i, Some(line.max(1))));
+                line = line.saturating_add(1);
+                i += 1;
+                continue;
             }
-        }
-        if !hunk.marks.is_empty() {
-            out.push(hunk);
+            if !matches!(body[i].kind, DiffLineKind::Add | DiffLineKind::Delete) {
+                i += 1;
+                continue;
+            }
+            let start = line;
+            let block_start = i;
+            let (mut added, mut deleted) = (0, 0);
+            let mut rows = Vec::new();
+            while i < body.len()
+                && matches!(
+                    body[i].kind,
+                    DiffLineKind::Add | DiffLineKind::Delete | DiffLineKind::Meta
+                )
+            {
+                match body[i].kind {
+                    DiffLineKind::Add => {
+                        rows.push((i, Some(line.max(1))));
+                        added += 1;
+                        line = line.saturating_add(1);
+                    }
+                    DiffLineKind::Delete => {
+                        rows.push((i, Some(start.clamp(1, count.max(1)))));
+                        deleted += 1;
+                    }
+                    _ => {}
+                }
+                i += 1;
+            }
+            let mut marks = Vec::new();
+            if added > 0 {
+                for n in start..start.saturating_add(added).min(count.saturating_add(1)) {
+                    if n > 0 {
+                        marks.push((
+                            n,
+                            if deleted > 0 {
+                                Change::Modified
+                            } else {
+                                Change::Added
+                            },
+                        ));
+                    }
+                }
+            } else if deleted > 0 {
+                marks.push((start.clamp(1, count.max(1)), Change::Deleted));
+            }
+            if !marks.is_empty() {
+                let left = projected.len().saturating_sub(3);
+                let mut display = projected[left..]
+                    .iter()
+                    .copied()
+                    .filter(|(index, _)| *index < block_start)
+                    .collect::<Vec<_>>();
+                display.extend(rows);
+                let mut after = i;
+                let mut next_line = line;
+                while after < body.len()
+                    && after < i + 3
+                    && body[after].kind == DiffLineKind::Context
+                {
+                    display.push((after, Some(next_line.max(1))));
+                    next_line = next_line.saturating_add(1);
+                    after += 1;
+                }
+                out.push(Hunk {
+                    review: range.clone(),
+                    diff: Arc::clone(&reviewed),
+                    header: range.header.clone(),
+                    lines: display
+                        .iter()
+                        .map(|(index, _)| (body[*index].kind.clone(), body[*index].text.clone()))
+                        .collect(),
+                    row_lines: display.iter().map(|(_, line)| *line).collect(),
+                    patch_rows: display
+                        .iter()
+                        .map(|(index, _)| range.start + 1 + *index)
+                        .collect(),
+                    marks,
+                });
+            }
+            projected.clear();
         }
     }
     out
@@ -357,6 +384,9 @@ pub(super) struct InlineDiff {
     anchor_line: Option<usize>,
     popup: Rect,
     offset: usize,
+    selected_rows: HashSet<usize>,
+    selection_anchor: Option<usize>,
+    drag_anchor: Option<usize>,
 }
 
 /// Count lines in bounded chunks, not by allocating the whole file or preview.
@@ -545,6 +575,9 @@ impl App {
 
     pub(super) fn tick_inline_diff(&mut self) {
         self.tick_overview_git();
+        if self.scm.pending_write.is_some() || self.tools.pending_task.is_some() {
+            return;
+        }
         let Some(path) = self.inline_path() else {
             return;
         };
@@ -608,6 +641,9 @@ impl App {
                 }
                 if self.inline_diff.active.as_ref().map(|r| &r.key) != Some(&read.key) {
                     self.inline_diff.open = None;
+                    self.inline_diff.selected_rows.clear();
+                    self.inline_diff.selection_anchor = None;
+                    self.inline_diff.drag_anchor = None;
                     self.inline_diff.anchor_line = None;
                     self.inline_diff.popup = Rect::default();
                 }
@@ -616,6 +652,9 @@ impl App {
             _ => {
                 self.inline_diff.active = None;
                 self.inline_diff.open = None;
+                self.inline_diff.selected_rows.clear();
+                self.inline_diff.selection_anchor = None;
+                self.inline_diff.drag_anchor = None;
                 self.inline_diff.anchor_line = None;
                 self.inline_diff.popup = Rect::default();
             }
@@ -636,6 +675,20 @@ impl App {
             DiffSide::Unstaged => self.config.git.show_unstaged_gutter,
             DiffSide::Staged => self.config.git.show_staged_gutter,
         }
+    }
+
+    // Unloaded source lines must not alias row zero in a paginated preview.
+    fn inline_source_row(&self, line: usize) -> Option<usize> {
+        self.preview_state
+            .presentation
+            .text_rows
+            .source_row_range(line)
+            .map(|range| range.start)
+            .or_else(|| {
+                (line == 1 && self.preview_state.preview.as_ref().is_some_and(|p|
+                    matches!(&p.content, PreviewContent::Text { lines, .. } if lines.is_empty())))
+                    .then_some(0)
+            })
     }
 
     fn visible_hunk_count(read: &Read) -> usize {
@@ -674,6 +727,9 @@ impl App {
     fn toggle_inline_hunk(&mut self, index: usize, source_line: Option<usize>) {
         if self.inline_diff.open == Some(index) {
             self.inline_diff.open = None;
+            self.inline_diff.selected_rows.clear();
+            self.inline_diff.selection_anchor = None;
+            self.inline_diff.drag_anchor = None;
             self.inline_diff.anchor_line = None;
             self.inline_diff.offset = 0;
         } else {
@@ -686,6 +742,9 @@ impl App {
             self.inline_diff.anchor_line = source_line;
         }
         self.inline_diff.popup = Rect::default();
+        self.inline_diff.selected_rows.clear();
+        self.inline_diff.selection_anchor = None;
+        self.inline_diff.drag_anchor = None;
         self.session.focus = PaneFocus::Preview;
     }
 
@@ -731,12 +790,8 @@ impl App {
                 })
                 .flat_map(|(index, hunk)| hunk.marks.iter().map(move |(line, _)| (index, *line)))
                 .filter(|(_, line)| {
-                    let row = self
-                        .preview_state
-                        .presentation
-                        .text_rows
-                        .source_to_row(*line);
-                    row >= top && row < bottom
+                    self.inline_source_row(*line)
+                        .is_some_and(|row| row >= top && row < bottom)
                 });
             visible_marks.min_by_key(|(index, line)| {
                 let row = self
@@ -769,6 +824,147 @@ impl App {
         })
     }
 
+    fn move_inline_hunk(&mut self, forward: bool) {
+        let target = self.inline_active().and_then(|read| {
+            let current = self.inline_diff.open?;
+            let (_, side) = Self::selected_hunk(read, current)?;
+            let start = if side == DiffSide::Staged {
+                read.hunks.len()
+            } else {
+                0
+            };
+            let count = if side == DiffSide::Staged {
+                read.staged_hunks.len()
+            } else {
+                read.hunks.len()
+            };
+            if count <= 1 {
+                return None;
+            }
+            let relative = current - start;
+            let next = start
+                + if forward {
+                    (relative + 1) % count
+                } else {
+                    (relative + count - 1) % count
+                };
+            let (hunk, _) = Self::selected_hunk(read, next)?;
+            Some((next, hunk.marks.first()?.0))
+        });
+        let Some((index, line)) = target else {
+            self.session.status = "No other changes on this side".into();
+            return;
+        };
+        self.toggle_inline_hunk(index, Some(line));
+        // Reuse the paginated overview jump, including off-screen hunks.
+        self.preview_state.navigation.pending_overview_line = Some(line);
+        self.advance_overview_jump();
+    }
+
+    fn perform_inline_action(&mut self, action: peek_ui::Action) {
+        use peek_ui::Action;
+        match action {
+            Action::Close => {
+                self.close_inline_peek();
+                return;
+            }
+            Action::Next => {
+                self.move_inline_hunk(true);
+                return;
+            }
+            Action::Previous => {
+                self.move_inline_hunk(false);
+                return;
+            }
+            _ => {}
+        }
+        if self.write_busy() {
+            return;
+        }
+        let Some((diff, hunk, side, indices)) = self.inline_active().and_then(|read| {
+            let (hunk, side) = Self::selected_hunk(read, self.inline_diff.open?)?;
+            let indices = hunk
+                .lines
+                .iter()
+                .enumerate()
+                .filter(|(row, (kind, _))| {
+                    matches!(kind, DiffLineKind::Add | DiffLineKind::Delete)
+                        && (self.inline_diff.selected_rows.is_empty()
+                            || self.inline_diff.selected_rows.contains(row))
+                })
+                .filter_map(|(row, _)| hunk.patch_rows.get(row).copied())
+                .collect::<Vec<_>>();
+            Some((Arc::clone(&hunk.diff), hunk.review.clone(), side, indices))
+        }) else {
+            return;
+        };
+        if !self.layer_enabled(side) || self.repo_root().as_ref() != Some(&diff.repo_root) {
+            self.session.status = "Change is no longer available; refresh and review again".into();
+            return;
+        }
+        if indices.is_empty() {
+            return;
+        }
+        match action {
+            Action::StageToggle => {
+                self.request_reviewed_selection_write(
+                    diff.repo_root.clone(),
+                    (*diff).clone(),
+                    hunk,
+                    indices,
+                );
+                self.close_inline_peek();
+                self.inline_diff.checked = None;
+            }
+            Action::Discard if side == DiffSide::Unstaged => {
+                let Some(patch) = diff.range_patch(&hunk, &indices, true) else {
+                    self.session.status = "Cannot construct a safe partial patch".into();
+                    return;
+                };
+                let detail =
+                    format!(
+                    "Discard this change in {} ({} diff rows)? Staged changes are preserved.\n\n{}",
+                    diff.path, indices.len(), patch
+                );
+                self.confirm(
+                    tools::Operation::DiscardSelection {
+                        diff: (*diff).clone(),
+                        hunk,
+                        indices,
+                    },
+                    detail,
+                    None,
+                );
+            }
+            _ => {}
+        }
+    }
+
+    pub(super) fn inline_action_key(&mut self, key: KeyEvent) -> bool {
+        if self.session.focus != PaneFocus::Preview
+            || !self.inline_peek_open()
+            || self.inline_active().is_none()
+            || !(key.modifiers.is_empty()
+                || (key.code == KeyCode::Char('+') && key.modifiers == KeyModifiers::SHIFT))
+        {
+            return false;
+        }
+        let side = self
+            .inline_active()
+            .and_then(|read| Self::selected_hunk(read, self.inline_diff.open?))
+            .map(|(_, side)| side);
+        let action = match key.code {
+            KeyCode::Char('+') if side == Some(DiffSide::Unstaged) => peek_ui::Action::StageToggle,
+            KeyCode::Char('-') if side == Some(DiffSide::Staged) => peek_ui::Action::StageToggle,
+            KeyCode::Char('x') if side == Some(DiffSide::Unstaged) => peek_ui::Action::Discard,
+            KeyCode::Char('n') => peek_ui::Action::Next,
+            KeyCode::Char('p') => peek_ui::Action::Previous,
+            _ => return false,
+        };
+        self.perform_inline_action(action);
+        true
+    }
+
     pub(super) fn inline_popup_contains(&self, column: u16, row: u16) -> bool {
         self.inline_active().is_some()
             && self.inline_diff.open.is_some()
@@ -778,6 +974,57 @@ impl App {
                 .contains(ratatui::layout::Position::new(column, row))
     }
 
+    fn inline_row_at(&self, point: ratatui::layout::Position) -> Option<usize> {
+        let popup = self.inline_diff.popup;
+        if !popup.contains(point)
+            || point.y < popup.y + 3
+            || point.y >= popup.bottom().saturating_sub(1)
+        {
+            return None;
+        }
+        let row = self.inline_diff.offset + (point.y - popup.y - 3) as usize;
+        let (hunk, _) = Self::selected_hunk(self.inline_active()?, self.inline_diff.open?)?;
+        hunk.lines.get(row).map(|_| row)
+    }
+
+    fn select_inline_range(&mut self, start: usize, end: usize) {
+        let rows = self
+            .inline_active()
+            .and_then(|read| Self::selected_hunk(read, self.inline_diff.open?))
+            .map(|(hunk, _)| {
+                (start.min(end)..=start.max(end))
+                    .filter(|&row| {
+                        hunk.lines.get(row).is_some_and(|(kind, _)| {
+                            matches!(kind, DiffLineKind::Add | DiffLineKind::Delete)
+                        })
+                    })
+                    .collect::<HashSet<_>>()
+            })
+            .unwrap_or_default();
+        self.inline_diff.selected_rows = rows;
+    }
+
+    pub(super) fn inline_selection_continuation(&mut self, mouse: MouseEvent) -> bool {
+        let Some(start) = self.inline_diff.drag_anchor else {
+            return false;
+        };
+        match mouse.kind {
+            MouseEventKind::Drag(MouseButton::Left) => {
+                if let Some(end) =
+                    self.inline_row_at(ratatui::layout::Position::new(mouse.column, mouse.row))
+                {
+                    self.select_inline_range(start, end);
+                }
+                true
+            }
+            MouseEventKind::Up(MouseButton::Left) => {
+                self.inline_diff.drag_anchor = None;
+                true
+            }
+            _ => false,
+        }
+    }
+
     pub(super) fn inline_mouse(&mut self, mouse: MouseEvent) -> bool {
         if self.inline_active().is_none() {
             return false;
@@ -785,13 +1032,40 @@ impl App {
         let point = ratatui::layout::Position::new(mouse.column, mouse.row);
         if self.inline_diff.open.is_some() && self.inline_diff.popup.contains(point) {
             match mouse.kind {
-                MouseEventKind::Down(MouseButton::Left)
-                    if mouse.row == self.inline_diff.popup.y
-                        && mouse.column >= self.inline_diff.popup.right().saturating_sub(3) =>
-                {
-                    self.inline_diff.open = None;
-                    self.inline_diff.anchor_line = None;
-                    self.inline_diff.popup = Rect::default();
+                MouseEventKind::Down(MouseButton::Left) => {
+                    let action = self
+                        .inline_active()
+                        .and_then(|read| Self::selected_hunk(read, self.inline_diff.open?))
+                        .and_then(|(_, side)| peek_ui::hit(self.inline_diff.popup, side, point));
+                    if let Some(action) = action {
+                        self.perform_inline_action(action);
+                    } else if let Some(row) = self.inline_row_at(point) {
+                        let changed = self
+                            .inline_active()
+                            .and_then(|read| Self::selected_hunk(read, self.inline_diff.open?))
+                            .and_then(|(h, _)| h.lines.get(row))
+                            .is_some_and(|(kind, _)| {
+                                matches!(kind, DiffLineKind::Add | DiffLineKind::Delete)
+                            });
+                        if mouse.modifiers.contains(KeyModifiers::SHIFT) {
+                            self.select_inline_range(
+                                self.inline_diff.selection_anchor.unwrap_or(row),
+                                row,
+                            );
+                        } else if mouse.modifiers.contains(KeyModifiers::CONTROL) {
+                            if changed && !self.inline_diff.selected_rows.remove(&row) {
+                                self.inline_diff.selected_rows.insert(row);
+                            }
+                            self.inline_diff.selection_anchor = Some(row);
+                        } else {
+                            self.inline_diff.selected_rows.clear();
+                            if changed {
+                                self.inline_diff.selected_rows.insert(row);
+                            }
+                            self.inline_diff.selection_anchor = Some(row);
+                            self.inline_diff.drag_anchor = Some(row);
+                        }
+                    }
                 }
                 MouseEventKind::ScrollDown => {
                     self.inline_diff.offset = self.inline_diff.offset.saturating_add(3)
@@ -813,9 +1087,9 @@ impl App {
             let staged_column = mouse.column == region.x;
             let index = self.inline_active().and_then(|r| {
                 let matches = |h: &Hunk| {
-                    h.marks.iter().any(|(n, _)| {
-                        self.preview_state.presentation.text_rows.source_to_row(*n) == row
-                    })
+                    h.marks
+                        .iter()
+                        .any(|(n, _)| self.inline_source_row(*n) == Some(row))
                 };
                 let staged = || {
                     self.layer_enabled(DiffSide::Staged)
@@ -857,6 +1131,9 @@ impl App {
 
     pub(super) fn close_inline_peek(&mut self) -> bool {
         if self.inline_diff.open.take().is_some() {
+            self.inline_diff.selected_rows.clear();
+            self.inline_diff.selection_anchor = None;
+            self.inline_diff.drag_anchor = None;
             self.inline_diff.anchor_line = None;
             self.inline_diff.popup = Rect::default();
             true
@@ -878,7 +1155,9 @@ impl App {
         if show_unstaged {
             for hunk in &active.hunks {
                 for (n, change) in &hunk.marks {
-                    let row = self.preview_state.presentation.text_rows.source_to_row(*n);
+                    let Some(row) = self.inline_source_row(*n) else {
+                        continue;
+                    };
                     if row < scroll || row >= scroll + area.height as usize {
                         continue;
                     }
@@ -904,7 +1183,9 @@ impl App {
         if show_staged {
             for hunk in &active.staged_hunks {
                 for (n, _) in &hunk.marks {
-                    let row = self.preview_state.presentation.text_rows.source_to_row(*n);
+                    let Some(row) = self.inline_source_row(*n) else {
+                        continue;
+                    };
                     if row < scroll || row >= scroll + area.height as usize {
                         continue;
                     }
@@ -942,7 +1223,7 @@ impl App {
             return;
         }
         let visible = |n: usize| {
-            let row = self.preview_state.presentation.text_rows.source_to_row(n);
+            let row = self.inline_source_row(n)?;
             (row >= scroll && row < scroll + area.height as usize).then_some(row)
         };
         // Clicking a gutter mark must anchor the peek to that mark. The old
@@ -962,10 +1243,20 @@ impl App {
             scroll,
             hunk,
             side,
-            self.inline_diff.open.unwrap_or(0) + 1,
-            Self::visible_hunk_count(active),
+            if side == DiffSide::Staged {
+                self.inline_diff.open.unwrap_or(0) - active.hunks.len() + 1
+            } else {
+                self.inline_diff.open.unwrap_or(0) + 1
+            },
+            if side == DiffSide::Staged {
+                active.staged_hunks.len()
+            } else {
+                active.hunks.len()
+            },
             self.inline_diff.offset,
             self.inline_diff.anchor_line,
+            &self.inline_diff.selected_rows,
+            |rect| !self.modal_open() && self.activity_hits.is_hovered(rect),
         ) else {
             return;
         };

@@ -439,6 +439,7 @@ pub(super) fn draw_settings(frame: &mut Frame<'_>, area: Rect, model: &mut App, 
             7 => "Git Gutter: unstaged",
             8 => "Terminal restore",
             9 => "Terminal history",
+            11 => "Git file view",
             _ => "Keyboard shortcuts",
         };
         let value = match i {
@@ -510,6 +511,13 @@ pub(super) fn draw_settings(frame: &mut Frame<'_>, area: Rect, model: &mut App, 
                     "[ Off ]"
                 }
             }
+            11 => {
+                if model.config.history_flat_files {
+                    "[ Flat ]"
+                } else {
+                    "[ Tree ]"
+                }
+            }
             _ => "[ Open F4 ]",
         };
         let width = inner.width as usize;
@@ -538,6 +546,7 @@ pub(super) fn draw_settings(frame: &mut Frame<'_>, area: Rect, model: &mut App, 
             7 => "Show Index → Working Tree changes in source line numbers.\nClick a changed number to inspect its unstaged hunk.",
             8 => "Auto: restore visible panel at startup or saved shells on open. Ask: choose saved tabs.\nManual: open a new shell; saved tabs stay in the profile menu. No command replay.",
             9 => "Save and restore recent terminal output locally. May include sensitive text. Turn Off to stop saving/restoring; live scrollback stays available.",
+            11 => "Tree groups files by directory. Flat lists files directly with their parent paths in CHANGES, STAGED and HISTORY.",
             _ => "Open the searchable F4 keyboard shortcuts view.\nExisting custom bindings remain unchanged.",
         };
         let detail = format!(" DESCRIPTION\n\n{desc}\n\nChanges save to ~/.forge/config.toml and survive a restart.\n{}",

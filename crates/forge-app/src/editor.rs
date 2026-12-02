@@ -295,6 +295,18 @@ enum ConflictAction {
     Both,
 }
 
+/// Local to a single editor buffer. Text edits remain owned by TextEditor.
+#[derive(Default)]
+struct EditorFind {
+    open: bool,
+    replacing: bool,
+    replace_field: bool,
+    query: String,
+    replacement: String,
+    matches: Vec<(usize, usize)>,
+    current: Option<usize>,
+}
+
 pub(super) struct TextEditor {
     document: TextDocument,
     lines: Vec<String>,
@@ -309,10 +321,14 @@ pub(super) struct TextEditor {
     confirm_close: bool,
     anchor: Option<(usize, usize)>,
     dragging: bool,
+    last_click: Option<(std::time::Instant, u16, u16, u8)>,
     // Wheel scrolling does not move the editing cursor.
     follow_cursor: bool,
     undo: Vec<Snapshot>,
     redo: Vec<Snapshot>,
+    // Consecutive printable keystrokes form a single undo action.
+    typing_run: Option<(usize, usize)>,
+    find: Option<EditorFind>,
     syntax_cache: EditorSyntaxCache,
     conflict_cache: OnceLock<Vec<ConflictBlock>>,
     conflict_mode: bool,
@@ -337,9 +353,12 @@ impl TextEditor {
             confirm_close: false,
             anchor: None,
             dragging: false,
+            last_click: None,
             follow_cursor: true,
             undo: Vec::new(),
             redo: Vec::new(),
+            typing_run: None,
+            find: None,
             syntax_cache: EditorSyntaxCache::default(),
             conflict_cache: OnceLock::new(),
             conflict_mode: false,
@@ -464,6 +483,7 @@ impl TextEditor {
         self.row = snapshot.row;
         self.col = snapshot.col;
         self.anchor = snapshot.anchor;
+        self.typing_run = None;
     }
     fn checkpoint(&mut self) {
         let (start, end) = self
@@ -472,6 +492,7 @@ impl TextEditor {
         self.checkpoint_range(start, end);
     }
     fn checkpoint_range(&mut self, start: usize, end: usize) {
+        self.typing_run = None;
         self.undo.push(self.snapshot(start, end));
         if self.undo.len() > 32 {
             self.undo.remove(0);
@@ -483,6 +504,7 @@ impl TextEditor {
         self.message.clear();
     }
     fn undo(&mut self, redo: bool) {
+        self.typing_run = None;
         let snapshot = if redo {
             self.redo.pop()
         } else {
@@ -581,7 +603,20 @@ impl TextEditor {
             self.message = "Text exceeds the editor's 2 MiB limit".into();
             return;
         }
-        self.checkpoint();
+        // Plain consecutive keystrokes share one undo snapshot; a paste,
+        // newline or selection replacement starts a separate action.
+        let typing = self.selection().is_none()
+            && value.chars().count() == 1
+            && !value.contains('\n')
+            && !value.contains('\t');
+        if !typing || self.typing_run != Some((self.row, self.col)) {
+            self.checkpoint();
+        } else {
+            self.dirty_cache.take();
+            self.conflict_cache.take();
+            self.conflict_hits.clear();
+            self.message.clear();
+        }
         self.remove_selection();
         self.byte_len += value.len();
         self.anchor = None;
@@ -598,7 +633,432 @@ impl TextEditor {
             self.lines.splice(self.row + 1..self.row + 1, added);
             self.row += parts.len() - 1;
         }
+        self.typing_run = typing.then_some((self.row, self.col));
     }
+
+    fn open_find(&mut self, replacing: bool) {
+        let selected = self
+            .selected_text()
+            .filter(|s| !s.is_empty() && s.len() <= 256 && !s.contains('\n'));
+        let mut find = self.find.take().unwrap_or_default();
+        if let Some(selected) = selected {
+            find.query = selected;
+        }
+        find.open = true;
+        find.replacing = replacing;
+        find.replace_field = false;
+        self.find = Some(find);
+        self.refresh_find();
+    }
+
+    fn refresh_find(&mut self) {
+        let Some(query) = self.find.as_ref().map(|f| f.query.clone()) else {
+            return;
+        };
+        let mut matches = Vec::new();
+        if !query.is_empty() {
+            'scan: for (row, line) in self.lines.iter().enumerate() {
+                for (col, _) in line.match_indices(query.as_str()) {
+                    matches.push((row, col));
+                    // Cap match metadata even for 2 MiB of repeated text.
+                    if matches.len() == 10_000 {
+                        break 'scan;
+                    }
+                }
+            }
+        }
+        let origin = self
+            .selection()
+            .map_or((self.row, self.col), |(start, _)| start);
+        let current = if matches.is_empty() {
+            None
+        } else {
+            Some(matches.iter().position(|pos| *pos >= origin).unwrap_or(0))
+        };
+        let find = self.find.as_mut().unwrap();
+        find.matches = matches;
+        find.current = current;
+        if let Some(i) = current {
+            self.reveal_find_match(i);
+        } else {
+            self.message = "No matches".into();
+        }
+    }
+
+    fn reveal_find_match(&mut self, i: usize) {
+        let Some(find) = self.find.as_mut() else {
+            return;
+        };
+        let Some(&(row, col)) = find.matches.get(i) else {
+            return;
+        };
+        let length = find.query.len();
+        find.current = Some(i);
+        self.row = row;
+        self.anchor = Some((row, col));
+        self.col = col + length;
+        self.follow_cursor = true;
+        self.typing_run = None;
+        self.message.clear();
+    }
+
+    fn find_next(&mut self, backward: bool) {
+        let Some(find) = self.find.as_ref() else {
+            return;
+        };
+        let len = find.matches.len();
+        if len == 0 {
+            self.message = "No matches".into();
+            return;
+        }
+        let next = match find.current {
+            Some(i) if backward => (i + len - 1) % len,
+            Some(i) => (i + 1) % len,
+            None => 0,
+        };
+        self.reveal_find_match(next);
+    }
+
+    fn replace_find_current(&mut self) {
+        let Some(find) = self.find.as_ref() else {
+            return;
+        };
+        let Some(index) = find.current else { return };
+        let Some(&(row, start)) = find.matches.get(index) else {
+            return;
+        };
+        let query = find.query.clone();
+        let replacement = find.replacement.clone();
+        if self.byte_len - query.len() + replacement.len() > text::MAX_TEXT_BYTES {
+            self.message = "Replacement exceeds 2 MiB limit".into();
+            return;
+        }
+        if self.lines[row].get(start..start + query.len()) != Some(query.as_str()) {
+            self.refresh_find();
+            return;
+        }
+        self.row = row;
+        self.anchor = Some((row, start));
+        self.col = start + query.len();
+        if replacement.is_empty() {
+            self.delete_selection();
+        } else {
+            self.insert(&replacement);
+        }
+        self.refresh_find();
+    }
+
+    fn replace_find_all(&mut self) {
+        let Some(find) = self.find.as_ref() else {
+            return;
+        };
+        if !find.replacing || find.query.is_empty() || find.matches.is_empty() {
+            return;
+        }
+        let original = self.value();
+        let count = original.matches(&find.query).count();
+        let rewritten = original.replace(&find.query, &find.replacement);
+        if rewritten.len() > text::MAX_TEXT_BYTES {
+            self.message = "Replacement exceeds 2 MiB limit".into();
+            return;
+        }
+        self.select_all();
+        if rewritten.is_empty() {
+            self.delete_selection();
+        } else {
+            self.insert(&rewritten);
+        }
+        self.refresh_find();
+        self.message = format!("Replaced {count} matches · Ctrl-Z to undo");
+    }
+
+    fn find_paste(&mut self, value: &str) {
+        let Some(find) = self.find.as_mut().filter(|f| f.open) else {
+            return;
+        };
+        let field = if find.replacing && find.replace_field {
+            &mut find.replacement
+        } else {
+            &mut find.query
+        };
+        let normalized = value.replace("\r\n", " ").replace(['\n', '\r'], " ");
+        if field.len().saturating_add(normalized.len()) > 512 {
+            return;
+        }
+        field.push_str(&normalized);
+        if !find.replace_field {
+            self.refresh_find();
+        }
+    }
+
+    fn find_key(&mut self, key: KeyEvent) -> bool {
+        let Some(find) = self.find.as_ref() else {
+            return false;
+        };
+        if !find.open {
+            return false;
+        }
+        let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+        let alt = key.modifiers.contains(KeyModifiers::ALT);
+        match key.code {
+            KeyCode::Esc => {
+                self.find.as_mut().unwrap().open = false;
+                self.message.clear();
+            }
+            KeyCode::Tab | KeyCode::BackTab => {
+                if self.find.as_ref().unwrap().replacing {
+                    let f = self.find.as_mut().unwrap();
+                    f.replace_field = !f.replace_field;
+                }
+            }
+            KeyCode::F(3) => self.find_next(key.modifiers.contains(KeyModifiers::SHIFT)),
+            KeyCode::Char('z') if ctrl => {
+                self.undo(false);
+                self.refresh_find();
+            }
+            KeyCode::Char('y') if ctrl => {
+                self.undo(true);
+                self.refresh_find();
+            }
+            KeyCode::Enter => {
+                if key.modifiers.contains(KeyModifiers::SHIFT) {
+                    self.find_next(true);
+                } else if self.find.as_ref().unwrap().replacing
+                    && self.find.as_ref().unwrap().replace_field
+                {
+                    self.replace_find_current();
+                } else {
+                    self.find_next(false);
+                }
+            }
+            KeyCode::Char('a') if alt && self.find.as_ref().unwrap().replacing => {
+                self.replace_find_all();
+            }
+            KeyCode::Backspace => {
+                let f = self.find.as_mut().unwrap();
+                let field = if f.replacing && f.replace_field {
+                    &mut f.replacement
+                } else {
+                    &mut f.query
+                };
+                field.pop();
+                if !f.replace_field {
+                    self.refresh_find();
+                }
+            }
+            KeyCode::Char(c) if !ctrl && !alt => self.find_paste(&c.to_string()),
+            _ => {}
+        }
+        true
+    }
+
+    fn newline(&mut self) {
+        let prefix = &self.lines[self.row][..self.col];
+        let mut indent: String = prefix
+            .chars()
+            .take_while(|c| matches!(c, ' ' | '\t'))
+            .take(256)
+            .collect();
+        if prefix.trim_end().ends_with(['{', '[', '(']) && indent.len() < 252 {
+            if indent.starts_with('\t') {
+                indent.push('\t');
+            } else {
+                indent.push_str("    ");
+            }
+        }
+        self.insert(&format!("\n{indent}"));
+    }
+
+    fn smart_home(&mut self) {
+        let first = self.lines[self.row]
+            .find(|c: char| !matches!(c, ' ' | '\t'))
+            .unwrap_or(self.lines[self.row].len());
+        self.col = if self.col == first { 0 } else { first };
+    }
+
+    fn select_word(&mut self) {
+        let line = &self.lines[self.row];
+        if line.is_empty() {
+            return;
+        }
+        let start = word_start(line, word_end(line, self.col));
+        let end = word_end(line, start);
+        if start != end {
+            self.anchor = Some((self.row, start));
+            self.col = end;
+        }
+    }
+
+    fn delete_word(&mut self, backward: bool) {
+        if self.selection().is_some() {
+            self.delete_selection();
+            return;
+        }
+        let old = (self.row, self.col);
+        let target = if backward {
+            word_start(&self.lines[self.row], self.col)
+        } else {
+            word_end(&self.lines[self.row], self.col)
+        };
+        if target != self.col {
+            self.anchor = Some(old);
+            self.col = target;
+            self.delete_selection();
+        } else if backward {
+            self.backspace();
+        } else {
+            self.delete();
+        }
+    }
+
+    fn smart_backspace(&mut self) {
+        if self.selection().is_some() {
+            self.delete_selection();
+            return;
+        }
+        let prefix = &self.lines[self.row][..self.col];
+        if !prefix.is_empty()
+            && prefix.bytes().all(|b| b == b' ' || b == b'\t')
+            && prefix.ends_with(' ')
+        {
+            let spaces = prefix.bytes().rev().take_while(|b| *b == b' ').count();
+            let remove = if spaces % 4 == 0 { 4 } else { spaces % 4 };
+            self.checkpoint();
+            let start = self.col - remove;
+            self.lines[self.row].drain(start..self.col);
+            self.col = start;
+            self.byte_len -= remove;
+        } else {
+            self.backspace();
+        }
+    }
+
+    fn indent_lines(&mut self, dedent: bool) {
+        if !dedent && self.selection().is_none() {
+            let line = &self.lines[self.row];
+            if line.starts_with('\t') {
+                self.insert("\t");
+            } else {
+                let cells = display_width(&line[..self.col]);
+                self.insert(&" ".repeat(4 - cells % 4));
+            }
+            return;
+        }
+        let selection = self.selection();
+        let first = selection.map_or(self.row, |(start, _)| start.0);
+        let mut last = selection.map_or(self.row, |(_, end)| end.0);
+        if let Some((start, end)) = selection {
+            if end.0 > start.0 && end.1 == 0 {
+                last -= 1;
+            }
+        }
+        let use_tabs = self.lines[first].starts_with('\t');
+        let mut edits = Vec::new();
+        let mut change: isize = 0;
+        for row in first..=last {
+            let line = &self.lines[row];
+            let delta = if dedent {
+                if line.starts_with('\t') {
+                    -1
+                } else {
+                    -(line.bytes().take_while(|b| *b == b' ').take(4).count() as isize)
+                }
+            } else if use_tabs {
+                1
+            } else {
+                4
+            };
+            edits.push((row, delta));
+            change += delta;
+        }
+        if change == 0 {
+            return;
+        }
+        if change > 0 && self.byte_len + change as usize > text::MAX_TEXT_BYTES {
+            self.message = "Text exceeds the editor's 2 MiB limit".into();
+            return;
+        }
+        self.checkpoint_range(first, last + 1);
+        for &(row, delta) in &edits {
+            if delta < 0 {
+                self.lines[row].drain(..(-delta) as usize);
+            } else if delta == 1 && use_tabs {
+                self.lines[row].insert(0, '\t');
+            } else if delta > 0 {
+                self.lines[row].insert_str(0, "    ");
+            }
+        }
+        let translate = |pos: (usize, usize)| {
+            let delta = edits
+                .iter()
+                .find(|(row, _)| *row == pos.0)
+                .map_or(0, |(_, delta)| *delta);
+            (pos.0, pos.1.saturating_add_signed(delta))
+        };
+        (self.row, self.col) = translate((self.row, self.col));
+        if let Some(anchor) = self.anchor {
+            self.anchor = Some(translate(anchor));
+        }
+        self.byte_len = self.byte_len.saturating_add_signed(change);
+    }
+
+    fn move_lines(&mut self, upward: bool) {
+        let selection = self.selection();
+        let first = selection.map_or(self.row, |(start, _)| start.0);
+        let mut last = selection.map_or(self.row, |(_, end)| end.0);
+        if let Some((start, end)) = selection {
+            if end.0 > start.0 && end.1 == 0 {
+                last -= 1;
+            }
+        }
+        if (upward && first == 0) || (!upward && last + 1 >= self.lines.len()) {
+            return;
+        }
+        let from = if upward { first - 1 } else { first };
+        let until = if upward { last + 1 } else { last + 2 };
+        self.checkpoint_range(from, until);
+        if upward {
+            self.lines[from..until].rotate_left(1);
+        } else {
+            self.lines[from..until].rotate_right(1);
+        }
+        let translate = |row: usize| {
+            if (first..=last).contains(&row) {
+                if upward {
+                    row - 1
+                } else {
+                    row + 1
+                }
+            } else if upward && row == first - 1 {
+                last
+            } else if !upward && row == last + 1 {
+                first
+            } else {
+                row
+            }
+        };
+        // A selection ending at column zero means its last line is excluded.
+        // Preserve that exclusive endpoint when the block crosses a neighbor.
+        let exclusive = selection.is_some_and(|(start, end)| end.0 > start.0 && end.1 == 0);
+        let translate_pos = |(row, col): (usize, usize)| {
+            if exclusive && row == last + 1 && col == 0 {
+                if upward {
+                    (last, 0)
+                } else if last + 2 < self.lines.len() {
+                    (last + 2, 0)
+                } else {
+                    (last + 1, self.lines[last + 1].len())
+                }
+            } else {
+                (translate(row), col)
+            }
+        };
+        let cursor = translate_pos((self.row, self.col));
+        let anchor = self.anchor.map(translate_pos);
+        (self.row, self.col) = cursor;
+        self.anchor = anchor;
+    }
+
     fn backspace(&mut self) {
         if self.delete_selection() {
             return;
@@ -710,6 +1170,56 @@ fn byte_at_cell(s: &str, cell: usize) -> usize {
         width += char_width(ch);
     }
     s.len()
+}
+
+fn is_word_char(c: char) -> bool {
+    c.is_alphanumeric() || c == '_'
+}
+
+fn word_start(line: &str, col: usize) -> usize {
+    let mut pos = col.min(line.len());
+    while pos > 0 {
+        let (index, ch) = line[..pos].char_indices().next_back().unwrap();
+        if !ch.is_whitespace() {
+            break;
+        }
+        pos = index;
+    }
+    if pos == 0 {
+        return 0;
+    }
+    let kind = is_word_char(line[..pos].chars().next_back().unwrap());
+    while pos > 0 {
+        let (index, ch) = line[..pos].char_indices().next_back().unwrap();
+        if ch.is_whitespace() || is_word_char(ch) != kind {
+            break;
+        }
+        pos = index;
+    }
+    pos
+}
+
+fn word_end(line: &str, col: usize) -> usize {
+    let mut pos = col.min(line.len());
+    while pos < line.len() {
+        let ch = line[pos..].chars().next().unwrap();
+        if !ch.is_whitespace() {
+            break;
+        }
+        pos += ch.len_utf8();
+    }
+    if pos == line.len() {
+        return pos;
+    }
+    let kind = is_word_char(line[pos..].chars().next().unwrap());
+    while pos < line.len() {
+        let ch = line[pos..].chars().next().unwrap();
+        if ch.is_whitespace() || is_word_char(ch) != kind {
+            break;
+        }
+        pos += ch.len_utf8();
+    }
+    pos
 }
 
 impl App {
@@ -863,7 +1373,11 @@ impl App {
         if let Some(view) = &mut self.editing.view {
             if !view.confirm_close {
                 view.follow_cursor = true;
-                view.insert(value);
+                if view.find.as_ref().is_some_and(|find| find.open) {
+                    view.find_paste(value);
+                } else {
+                    view.insert(value);
+                }
             }
         }
     }
@@ -900,6 +1414,14 @@ impl App {
         // Keyboard input resumes caret following after wheel scrolling.
         view.follow_cursor = true;
         let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+        if !matches!(key.code, KeyCode::Char(_))
+            || ctrl
+            || key
+                .modifiers
+                .intersects(KeyModifiers::ALT | KeyModifiers::SHIFT)
+        {
+            view.typing_run = None;
+        }
         if ctrl && key.code == KeyCode::Char('s') {
             let close = view.confirm_close;
             self.save_text_editor(close);
@@ -912,6 +1434,21 @@ impl App {
                 KeyCode::Enter | KeyCode::Esc => view.confirm_close = false,
                 _ => {}
             }
+            return;
+        }
+        if ctrl && key.code == KeyCode::Char('f') {
+            view.open_find(false);
+            return;
+        }
+        if ctrl && key.code == KeyCode::Char('r') {
+            view.open_find(true);
+            return;
+        }
+        if view.find_key(key) {
+            return;
+        }
+        if key.code == KeyCode::F(3) && view.find.is_some() {
+            view.refresh_find();
             return;
         }
         if view.conflict_mode && key.modifiers == KeyModifiers::ALT {
@@ -944,6 +1481,10 @@ impl App {
         }
         if ctrl {
             match key.code {
+                KeyCode::Char('w') => {
+                    view.select_word();
+                    return;
+                }
                 KeyCode::Char('a') => {
                     view.select_all();
                     return;
@@ -992,6 +1533,19 @@ impl App {
                 _ => {}
             }
         }
+        if key.modifiers == KeyModifiers::ALT {
+            match key.code {
+                KeyCode::Up => {
+                    view.move_lines(true);
+                    return;
+                }
+                KeyCode::Down => {
+                    view.move_lines(false);
+                    return;
+                }
+                _ => {}
+            }
+        }
         let movement = matches!(
             key.code,
             KeyCode::Left
@@ -1029,12 +1583,18 @@ impl App {
             KeyCode::Char(c) if !ctrl && !key.modifiers.contains(KeyModifiers::ALT) => {
                 view.insert(&c.to_string())
             }
-            KeyCode::Enter => view.insert("\n"),
-            KeyCode::Tab => view.insert("\t"),
-            KeyCode::Backspace => view.backspace(),
+            KeyCode::Enter => view.newline(),
+            KeyCode::Tab if key.modifiers.contains(KeyModifiers::SHIFT) => view.indent_lines(true),
+            KeyCode::BackTab => view.indent_lines(true),
+            KeyCode::Tab => view.indent_lines(false),
+            KeyCode::Backspace if ctrl => view.delete_word(true),
+            KeyCode::Delete if ctrl => view.delete_word(false),
+            KeyCode::Backspace => view.smart_backspace(),
             KeyCode::Delete => view.delete(),
             KeyCode::Left => {
-                if view.col > 0 {
+                if ctrl {
+                    view.col = word_start(&view.lines[view.row], view.col);
+                } else if view.col > 0 {
                     view.col = view.lines[view.row][..view.col]
                         .char_indices()
                         .last()
@@ -1046,7 +1606,9 @@ impl App {
                 }
             }
             KeyCode::Right => {
-                if view.col < view.lines[view.row].len() {
+                if ctrl {
+                    view.col = word_end(&view.lines[view.row], view.col);
+                } else if view.col < view.lines[view.row].len() {
                     view.col += view.lines[view.row][view.col..]
                         .chars()
                         .next()
@@ -1064,8 +1626,10 @@ impl App {
             KeyCode::Home => {
                 if ctrl {
                     view.row = 0;
+                    view.col = 0;
+                } else {
+                    view.smart_home();
                 }
-                view.col = 0;
             }
             KeyCode::End => {
                 if ctrl {
@@ -1127,11 +1691,40 @@ impl App {
                 );
                 view.anchor.get_or_insert((view.row, view.col));
                 view.dragging = true;
+                view.typing_run = None;
+                if let Some(find) = view.find.as_mut() {
+                    find.open = false;
+                }
+                let now = std::time::Instant::now();
+                let clicks = match view.last_click {
+                    Some((when, x, y, count))
+                        if now.duration_since(when) < Duration::from_millis(450)
+                            && x == mouse.column
+                            && y == mouse.row
+                            && !mouse.modifiers.contains(KeyModifiers::SHIFT) =>
+                    {
+                        (count % 3) + 1
+                    }
+                    _ => 1,
+                };
+                view.last_click = Some((now, mouse.column, mouse.row, clicks));
+                match clicks {
+                    2 => {
+                        view.select_word();
+                        view.dragging = false;
+                    }
+                    3 => {
+                        view.select_line();
+                        view.dragging = false;
+                    }
+                    _ => {}
+                }
             }
             MouseEventKind::Drag(MouseButton::Left)
                 if view.dragging && view.viewport.width > 0 && view.viewport.height > 0 =>
             {
                 view.follow_cursor = true;
+                view.last_click = None;
                 if mouse.row < view.viewport.y {
                     view.top = view.top.saturating_sub(1);
                 }
@@ -1355,11 +1948,16 @@ pub(super) fn draw_editor(frame: &mut Frame<'_>, area: Rect, app: &mut App, p: P
         inner.y += 2;
         inner.height -= 2;
     }
-    let rows = Layout::vertical([
-        Constraint::Min(0),
-        Constraint::Length(if inner.height > 2 { 2 } else { 1 }),
-    ])
-    .split(inner);
+    let find_open = view.find.as_ref().is_some_and(|find| find.open);
+    let footer_height = if find_open && inner.height > 4 {
+        3
+    } else if inner.height > 2 {
+        2
+    } else {
+        1
+    };
+    let rows =
+        Layout::vertical([Constraint::Min(0), Constraint::Length(footer_height)]).split(inner);
     let gutter = (view.lines.len().to_string().len() + 2)
         .min(rows[0].width.saturating_sub(1) as usize) as u16;
     let text_area = Rect::new(
@@ -1497,28 +2095,86 @@ pub(super) fn draw_editor(frame: &mut Frame<'_>, area: Rect, app: &mut App, p: P
     } else {
         &binding_help
     };
+    let tip = if view.message.is_empty() {
+        "Tab/Shift-Tab Indent · Ctrl-W Word · Alt-Up/Down Move lines"
+    } else {
+        &view.message
+    };
     let message = format!(
         "{}:{}  {}",
         view.row + 1,
         view.lines[view.row][..view.col].chars().count() + 1,
-        view.message
+        tip
     );
-    frame.render_widget(
-        Paragraph::new(vec![
-            Line::from(Span::styled(
-                help,
-                Style::default()
-                    .fg(if view.confirm_close {
-                        p.warning
+    let footer = rows[1];
+    let help_area = if find_open && footer.height > 1 {
+        Rect::new(footer.x, footer.y + 1, footer.width, footer.height - 1)
+    } else {
+        footer
+    };
+    if let Some(find) = view.find.as_ref().filter(|f| f.open) {
+        let count = find.matches.len();
+        let number = find.current.map_or(0, |i| i + 1);
+        let prompt = if find.replacing {
+            format!("{}Find: {}  {}Replace: {}  [{number}/{count}]  Tab Field · Enter Replace · Alt+A All · Esc",
+                if find.replace_field { " " } else { "> " },
+                find.query,
+                if find.replace_field { "> " } else { " " },
+                find.replacement)
+        } else {
+            format!(
+                "Find: {}  [{number}/{count}]  Enter Next · Shift+Enter Prev · Esc",
+                find.query
+            )
+        };
+        frame.render_widget(
+            Paragraph::new(prompt).style(Style::default().fg(p.accent)),
+            Rect::new(footer.x, footer.y, footer.width, 1),
+        );
+    }
+    if !find_open || footer.height > 1 {
+        frame.render_widget(
+            Paragraph::new(vec![
+                Line::from(Span::styled(
+                    help,
+                    Style::default()
+                        .fg(if view.confirm_close {
+                            p.warning
+                        } else {
+                            p.fg_dim
+                        })
+                        .add_modifier(Modifier::BOLD),
+                )),
+                Line::from(message),
+            ]),
+            help_area,
+        );
+    }
+    if find_open {
+        // The text caret must not stay visible while the find prompt owns
+        // input. Keep the active prompt's caret positioned over its field.
+        if let Some(find) = view.find.as_ref() {
+            if footer.width > 0 {
+                let col = if find.replacing {
+                    if find.replace_field {
+                        display_width(&format!(
+                            "  Find: {}  > Replace: {}",
+                            find.query, find.replacement
+                        ))
                     } else {
-                        p.fg_dim
-                    })
-                    .add_modifier(Modifier::BOLD),
-            )),
-            Line::from(message),
-        ]),
-        rows[1],
-    );
+                        display_width(&format!("> Find: {}", find.query))
+                    }
+                } else {
+                    display_width(&format!("Find: {}", find.query))
+                };
+                frame.set_cursor_position((
+                    footer.x + col.min(footer.width as usize - 1) as u16,
+                    footer.y,
+                ));
+            }
+        }
+        return;
+    }
     if !view.confirm_close
         && !saving
         && text_area.width > 0
@@ -1537,6 +2193,253 @@ pub(super) fn draw_editor(frame: &mut Frame<'_>, area: Rect, app: &mut App, p: P
 
 #[cfg(test)]
 mod tests {
+    #[tokio::test]
+    async fn editor_search_bar_undo_redo_after_replace_all() {
+        let (dir, _, path) = fixture("word word");
+        let mut v = TextEditor::new(text::load(dir.path(), &path).unwrap(), 1);
+        v.open_find(true);
+        v.find_paste("word");
+        v.find.as_mut().unwrap().replace_field = true;
+        v.find_paste("new");
+        v.find_key(KeyEvent::new(KeyCode::Char('a'), KeyModifiers::ALT));
+        assert_eq!(v.value(), "new new");
+        v.find_key(KeyEvent::new(KeyCode::Char('z'), KeyModifiers::CONTROL));
+        assert_eq!(v.value(), "word word");
+        v.find_key(KeyEvent::new(KeyCode::Char('y'), KeyModifiers::CONTROL));
+        assert_eq!(v.value(), "new new");
+    }
+
+    #[tokio::test]
+    async fn moving_multiline_selection_keeps_selected_lines() {
+        let (dir, _, path) = fixture("A\nB\nC\nD\nE");
+        let mut v = TextEditor::new(text::load(dir.path(), &path).unwrap(), 1);
+        v.anchor = Some((1, 0));
+        v.row = 3;
+        v.col = 0;
+        v.move_lines(false);
+        assert_eq!(v.value(), "A\nD\nB\nC\nE");
+        assert_eq!(v.selected_text().as_deref(), Some("B\nC\n"));
+        v.undo(false);
+        assert_eq!(v.value(), "A\nB\nC\nD\nE");
+        v.move_lines(true);
+        assert_eq!(v.value(), "B\nC\nA\nD\nE");
+        assert_eq!(v.selected_text().as_deref(), Some("B\nC\n"));
+
+        let mut edge = TextEditor::new(text::load(dir.path(), &path).unwrap(), 1);
+        edge.anchor = Some((2, 0));
+        edge.row = 3;
+        edge.col = 0;
+        edge.move_lines(false);
+        assert_eq!(edge.value(), "A\nB\nD\nC\nE");
+        assert_eq!(edge.selected_text().as_deref(), Some("C\n"));
+    }
+
+    #[tokio::test]
+    async fn editor_empty_replacement_and_replace_all_have_one_undo_step() {
+        let (dir, _, path) = fixture("foo foo\n");
+        let mut v = TextEditor::new(text::load(dir.path(), &path).unwrap(), 1);
+        v.open_find(true);
+        v.find_paste("foo");
+        v.find.as_mut().unwrap().replace_field = true;
+        v.replace_find_current();
+        assert_eq!(v.value(), " foo\n");
+        v.undo(false);
+        assert_eq!(v.value(), "foo foo\n");
+        v.refresh_find();
+        v.replace_find_all();
+        assert_eq!(v.value(), " \n");
+        v.undo(false);
+        assert_eq!(v.value(), "foo foo\n");
+    }
+
+    #[tokio::test]
+    async fn editor_double_click_word_triple_click_line() {
+        let (_dir, mut app, path) = fixture("hello world\nnext");
+        app.open_text_editor(path, 1);
+        finish(&mut app).await;
+        let mut term = ratatui::Terminal::new(ratatui::backend::TestBackend::new(90, 12)).unwrap();
+        term.draw(|f| draw_editor(f, f.area(), &mut app, Palette::default()))
+            .unwrap();
+        let rect = app.editing.view.as_ref().unwrap().viewport;
+        let click = MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Left),
+            column: rect.x + 2,
+            row: rect.y,
+            modifiers: KeyModifiers::NONE,
+        };
+        app.handle_editor_mouse(click);
+        app.handle_editor_mouse(click);
+        assert_eq!(
+            app.editing
+                .view
+                .as_ref()
+                .unwrap()
+                .selected_text()
+                .as_deref(),
+            Some("hello")
+        );
+        app.handle_editor_mouse(click);
+        assert_eq!(
+            app.editing
+                .view
+                .as_ref()
+                .unwrap()
+                .selected_text()
+                .as_deref(),
+            Some("hello world\n")
+        );
+    }
+
+    #[tokio::test]
+    async fn editor_find_and_replace_remain_in_buffer_and_undo_atomically() {
+        let (dir, _, path) = fixture("foo foo\nbar foo\n");
+        let mut v = TextEditor::new(text::load(dir.path(), &path).unwrap(), 1);
+        v.open_find(false);
+        v.find_paste("foo");
+        assert_eq!(v.find.as_ref().unwrap().matches.len(), 3);
+        assert_eq!(v.selection(), Some(((0, 0), (0, 3))));
+        v.find_next(false);
+        assert_eq!(v.selection(), Some(((0, 4), (0, 7))));
+        v.find.as_mut().unwrap().replacing = true;
+        v.find.as_mut().unwrap().replace_field = true;
+        v.find_paste("中文");
+        v.replace_find_current();
+        assert_eq!(v.value(), "foo 中文\nbar foo\n");
+        v.undo(false);
+        assert_eq!(v.value(), "foo foo\nbar foo\n");
+        v.refresh_find();
+        v.replace_find_all();
+        assert_eq!(v.value(), "中文 中文\nbar 中文\n");
+        v.undo(false);
+        assert_eq!(v.value(), "foo foo\nbar foo\n");
+    }
+
+    #[tokio::test]
+    async fn editor_find_shortcut_esc_does_not_close_or_change_document() {
+        let (_dir, mut app, path) = fixture("hello world\n");
+        app.open_text_editor(path, 1);
+        finish(&mut app).await;
+        key(&mut app, KeyCode::Char('f'), KeyModifiers::CONTROL);
+        assert!(
+            app.editing
+                .view
+                .as_ref()
+                .unwrap()
+                .find
+                .as_ref()
+                .unwrap()
+                .open
+        );
+        for ch in "world".chars() {
+            key(&mut app, KeyCode::Char(ch), KeyModifiers::NONE);
+        }
+        assert_eq!(
+            app.editing.view.as_ref().unwrap().selection(),
+            Some(((0, 6), (0, 11)))
+        );
+        key(&mut app, KeyCode::Esc, KeyModifiers::NONE);
+        assert!(
+            !app.editing
+                .view
+                .as_ref()
+                .unwrap()
+                .find
+                .as_ref()
+                .unwrap()
+                .open
+        );
+        assert_eq!(app.editing.view.as_ref().unwrap().value(), "hello world\n");
+    }
+
+    #[tokio::test]
+    async fn editing_smart_indent_tab_and_home() {
+        let (dir, _, path) = fixture("fn main() {\n    let x = 1;\n}\n");
+        let mut v = TextEditor::new(text::load(dir.path(), &path).unwrap(), 1);
+        v.col = v.lines[0].len();
+        v.newline();
+        assert_eq!(v.lines[1], "    ");
+        assert_eq!(v.col, 4);
+        v.smart_backspace();
+        assert_eq!(v.lines[1], "");
+        v.undo(false);
+        assert_eq!(v.lines[1], "    ");
+        v.smart_home();
+        assert_eq!(v.col, 0);
+        v.row = 2;
+        v.col = 0;
+        v.indent_lines(true);
+        assert_eq!(v.lines[2], "let x = 1;");
+        v.undo(false);
+        assert_eq!(v.lines[2], "    let x = 1;");
+        assert_eq!(v.byte_len, v.value().len());
+    }
+
+    #[tokio::test]
+    async fn editing_selection_indent_moves_and_atomic_typing() {
+        let (dir, _, path) = fixture("alpha\n中文 = 1\nlast\n");
+        let mut v = TextEditor::new(text::load(dir.path(), &path).unwrap(), 1);
+        v.insert("x");
+        v.insert("y");
+        v.insert("z");
+        assert_eq!(v.undo.len(), 1);
+        v.undo(false);
+        assert_eq!(v.value(), "alpha\n中文 = 1\nlast\n");
+        v.undo(true);
+        assert_eq!(v.lines[0], "xyzalpha");
+
+        v.anchor = Some((0, 0));
+        v.row = 2;
+        v.col = 0;
+        v.indent_lines(false);
+        assert_eq!(v.value(), "    xyzalpha\n    中文 = 1\nlast\n");
+        assert_eq!(v.anchor, Some((0, 4)));
+        assert_eq!(v.row, 2);
+        assert_eq!(v.col, 0);
+        v.undo(false);
+        assert_eq!(v.lines[0], "xyzalpha");
+        assert_eq!(v.byte_len, v.value().len());
+
+        v.anchor = None;
+        v.row = 1;
+        v.col = 0;
+        v.move_lines(true);
+        assert_eq!(v.lines[0], "中文 = 1");
+        assert_eq!(v.row, 0);
+        v.undo(false);
+        assert_eq!(v.lines[1], "中文 = 1");
+    }
+
+    #[tokio::test]
+    async fn editing_word_shortcuts_and_utf8_boundaries() {
+        let (_dir, mut app, path) = fixture("  foo_中文 bar\n");
+        app.open_text_editor(path, 1);
+        finish(&mut app).await;
+        app.editing.view.as_mut().unwrap().col = 2;
+        key(&mut app, KeyCode::Char('w'), KeyModifiers::CONTROL);
+        assert_eq!(
+            app.editing
+                .view
+                .as_ref()
+                .unwrap()
+                .selected_text()
+                .as_deref(),
+            Some("foo_中文")
+        );
+        key(&mut app, KeyCode::Char('x'), KeyModifiers::CONTROL);
+        assert_eq!(app.editing.view.as_ref().unwrap().lines[0], "   bar");
+        key(&mut app, KeyCode::Char('z'), KeyModifiers::CONTROL);
+        assert_eq!(
+            app.editing.view.as_ref().unwrap().lines[0],
+            "  foo_中文 bar"
+        );
+        key(&mut app, KeyCode::Left, KeyModifiers::CONTROL);
+        assert_eq!(app.editing.view.as_ref().unwrap().col, 2);
+        key(&mut app, KeyCode::Right, KeyModifiers::CONTROL);
+        assert_eq!(app.editing.view.as_ref().unwrap().col, 12);
+        key(&mut app, KeyCode::Backspace, KeyModifiers::CONTROL);
+        assert_eq!(app.editing.view.as_ref().unwrap().lines[0], "   bar");
+    }
+
     #[test]
     fn save_completion_owns_dirty_and_close_state_without_app() {
         let dir = tempfile::tempdir().unwrap();

@@ -112,7 +112,7 @@ fn draw_button(
         ActivityAction::Search => model.layout_state.geometry.search_tab = rect,
         ActivityAction::Terminal => model.layout_state.geometry.terminal_activity = rect,
         ActivityAction::Settings => model.layout_state.geometry.settings_tab = rect,
-        ActivityAction::Collapse => {}
+        ActivityAction::HistoryFileView | ActivityAction::Collapse => {}
     }
 }
 
@@ -140,6 +140,31 @@ pub(super) fn draw_sidebar_heading(
         ),
         heading,
     );
+    if model.in_git_sidebar() && area.width >= 10 {
+        let wide = area.width >= 25;
+        let width = if wide { 6 } else { 3 };
+        let rect = Rect::new(area.right() - 3 - width, area.y, width, 1);
+        let flat = model.config.history_flat_files;
+        let label = match (flat, wide) {
+            (true, true) => " Flat ",
+            (false, true) => " Tree ",
+            (true, false) => " ≡ ",
+            (false, false) => " ⊞ ",
+        };
+        model.activity_hits.draw_text(
+            frame,
+            rect,
+            ActivityAction::HistoryFileView,
+            label,
+            Style::default()
+                .fg(if flat { p.accent } else { p.fg_dim })
+                .bg(p.bg),
+            Style::default()
+                .fg(p.fg)
+                .bg(p.selection)
+                .add_modifier(Modifier::BOLD),
+        );
+    }
     if area.width >= 5 {
         let toggle = Rect::new(area.right() - 3, area.y, 3, 1);
         model.layout_state.geometry.sidebar_toggle = toggle;
@@ -183,10 +208,18 @@ pub(super) fn draw_workspace_tooltip(frame: &mut Frame<'_>, model: &App, p: Pale
             ActivityAction::Search => ("Search contents", "Ctrl+Shift+F".into()),
             ActivityAction::Terminal => ("Toggle terminal", "F8".into()),
             ActivityAction::Settings => ("Settings", model.keys.label("F9")),
+            ActivityAction::HistoryFileView => (
+                if model.config.history_flat_files {
+                    "Git files: Flat → Tree"
+                } else {
+                    "Git files: Tree → Flat"
+                },
+                String::new(),
+            ),
             ActivityAction::Collapse => ("Collapse sidebar", "Ctrl+B".into()),
         };
         forge_ui::Tooltip::new(text)
-            .shortcut(Some(&shortcut))
+            .shortcut((!shortcut.is_empty()).then_some(shortcut.as_str()))
             .placement(forge_ui::TooltipPlacement::Right)
             .draw(frame, anchor, bounds, style, border);
     } else if model.layout_state.geometry.open_file_tab.width > 0
@@ -242,6 +275,73 @@ mod tooltip_tests {
             })
             .unwrap();
         screen_text(&terminal)
+    }
+
+    #[tokio::test]
+    async fn history_view_button_is_next_to_collapse_and_has_hover_feedback() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut app = create_workspace_at(ColorMode::TrueColor, dir.path().to_owned());
+        app.session.activity = ActivityTab::Git;
+        app.config.history_flat_files = false;
+        let p = workspace_palette();
+        let mut terminal = Terminal::new(TestBackend::new(80, 26)).unwrap();
+        for width in [18, 30, 45] {
+            let area = Rect::new(5, 1, width, 20);
+            app.activity_hits.clear();
+            app.activity_hits.clear_hover();
+            terminal
+                .draw(|frame| {
+                    draw_sidebar_heading(frame, area, &mut app, p);
+                })
+                .unwrap();
+            let rect = app
+                .activity_hits
+                .iter()
+                .find(|(_, action)| *action == ActivityAction::HistoryFileView)
+                .unwrap()
+                .0;
+            let collapse = app.layout_state.geometry.sidebar_toggle;
+            assert_eq!(rect.right(), collapse.x);
+            assert_eq!(
+                app.activity_hits.action_at(rect.x + 1, rect.y),
+                Some(ActivityAction::HistoryFileView)
+            );
+            assert_eq!(
+                app.activity_hits.action_at(collapse.x + 1, collapse.y),
+                Some(ActivityAction::Collapse)
+            );
+            let before = terminal.backend().buffer()[(rect.x + 1, rect.y)].bg;
+            app.activity_hits.hover_at(rect.x + 1, rect.y);
+            app.activity_hits.clear();
+            terminal
+                .draw(|frame| {
+                    draw_sidebar_heading(frame, area, &mut app, p);
+                    draw_workspace_tooltip(frame, &app, p);
+                })
+                .unwrap();
+            assert_ne!(before, terminal.backend().buffer()[(rect.x + 1, rect.y)].bg);
+            assert!(screen_text(&terminal).contains("Git files: Tree → Flat"));
+        }
+        app.config.history_flat_files = true;
+        app.activity_hits.clear();
+        app.activity_hits.clear_hover();
+        terminal
+            .draw(|frame| {
+                draw_sidebar_heading(frame, Rect::new(5, 1, 40, 20), &mut app, p);
+            })
+            .unwrap();
+        assert!(screen_text(&terminal).contains("Flat"));
+        app.session.activity = ActivityTab::Files;
+        app.activity_hits.clear();
+        terminal
+            .draw(|frame| {
+                draw_sidebar_heading(frame, Rect::new(5, 1, 40, 20), &mut app, p);
+            })
+            .unwrap();
+        assert!(!app
+            .activity_hits
+            .iter()
+            .any(|(_, action)| *action == ActivityAction::HistoryFileView));
     }
 
     #[tokio::test]

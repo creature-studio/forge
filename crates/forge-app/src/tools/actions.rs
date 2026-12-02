@@ -169,6 +169,30 @@ impl App {
                 self.close_tools();
                 self.keys.open = true;
             }
+            HistoryFileView => {
+                let mut next = self.config.clone();
+                next.history_flat_files = !next.history_flat_files;
+                match next.save() {
+                    Ok(()) => {
+                        let flat = next.history_flat_files;
+                        self.config = next;
+                        self.set_history_file_view(flat);
+                        self.session.status = format!("Git file view: {} · saved", if flat { "Flat" } else { "Tree" });
+                        if self.tools.panel.as_ref().is_some_and(|p| matches!(p.kind, PanelKind::Settings)) {
+                            let selected = self.tools.panel.as_ref().map_or(0, |p| p.selected);
+                            self.reload_tools();
+                            if let Some(p) = &mut self.tools.panel {
+                                p.selected = selected.min(p.rows.len().saturating_sub(1));
+                                p.show_selected();
+                            }
+                        } else { self.close_tools(); }
+                    }
+                    Err(error) => {
+                        self.session.status = format!("Git file view not saved: {error}");
+                        if let Some(panel) = &mut self.tools.panel { panel.message = self.session.status.clone(); }
+                    }
+                }
+            }
             CompactFolders => {
                 let mut next = self.config.clone();
                 next.compact_folders = !next.compact_folders;
@@ -743,6 +767,12 @@ impl App {
             Operation::Files(FileOperation::Paste { copy: false, .. })
         );
         self.tools.after = after;
+        self.tools.pending_discard_path = match &operation {
+            Operation::DiscardHunk { diff, .. } | Operation::DiscardSelection { diff, .. } => {
+                Some(diff.repo_root.join(&diff.path))
+            }
+            _ => None,
+        };
         self.tools.pending_task = Some(self.services.jobs.spawn(
             JobPriority::High,
             Some("tools:write".into()),
@@ -781,6 +811,16 @@ impl App {
                     Operation::DiscardHunk { diff, hunk } => {
                         git.write.discard_hunk(&repo, &diff, &hunk).await?;
                         format!("Discarded hunk in {}", diff.path)
+                    }
+                    Operation::DiscardSelection {
+                        diff,
+                        hunk,
+                        indices,
+                    } => {
+                        git.write
+                            .apply_selection(&repo, &diff, &hunk, &indices, true)
+                            .await?;
+                        format!("Discarded {} diff rows in {}", indices.len(), diff.path)
                     }
                 };
                 Ok(if fetch {

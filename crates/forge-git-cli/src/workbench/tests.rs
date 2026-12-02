@@ -772,3 +772,106 @@ fn numstat_paths_are_exact_including_renames_tabs_and_binary() {
     assert_eq!(files[1].path, "assets/a\tb.png");
     assert!(files[1].binary);
 }
+
+#[tokio::test]
+async fn selected_rows_reverse_and_no_newline_keep_unselected_content() {
+    let dir = fixture();
+    let root = dir.path();
+    let cli = CliWriteBackend;
+    let base = "start\nend\n";
+    fs::write(root.join("a.txt"), base).unwrap();
+    git(root, &["commit", "-qam", "base"]);
+    let edited = "start\nA\nB\nC\nend\n";
+    fs::write(root.join("a.txt"), edited).unwrap();
+    git(root, &["add", "a.txt"]);
+    let diff = cli
+        .gutter_diff_side(root, "a.txt", DiffSide::Staged)
+        .await
+        .unwrap();
+    let rows = diff
+        .lines
+        .iter()
+        .enumerate()
+        .filter(|(_, l)| l.text == "+A" || l.text == "+C")
+        .map(|(i, _)| i)
+        .collect::<Vec<_>>();
+    cli.apply_selection(root, &diff, &diff.hunks()[0], &rows, false)
+        .await
+        .unwrap();
+    assert_eq!(git(root, &["show", ":a.txt"]), "start\nB\nend\n");
+    assert_eq!(fs::read_to_string(root.join("a.txt")).unwrap(), edited);
+
+    // Literal patch-prefix text must be classified as content, not metadata.
+    let edited = "start\n++literal\nB\n--literal\nend\n";
+    fs::write(root.join("a.txt"), edited).unwrap();
+    let diff = cli
+        .gutter_diff_side(root, "a.txt", DiffSide::Unstaged)
+        .await
+        .unwrap();
+    let indices = diff
+        .lines
+        .iter()
+        .enumerate()
+        .filter(|(_, l)| l.text == "+++literal" || l.text == "+--literal")
+        .map(|(i, _)| i)
+        .collect::<Vec<_>>();
+    assert_eq!(indices.len(), 2);
+    cli.apply_selection(root, &diff, &diff.hunks()[0], &indices, false)
+        .await
+        .unwrap();
+    assert_eq!(
+        git(root, &["show", ":a.txt"]),
+        "start\n++literal\nB\n--literal\nend\n"
+    );
+    assert_eq!(fs::read_to_string(root.join("a.txt")).unwrap(), edited);
+}
+
+#[tokio::test]
+async fn partial_eof_replacement_cannot_join_unselected_line() {
+    let dir = fixture();
+    let root = dir.path();
+    let cli = CliWriteBackend;
+    fs::write(root.join("a.txt"), "start\nend").unwrap();
+    git(root, &["commit", "-qam", "base"]);
+    let edited = "start\nend\nextra";
+    fs::write(root.join("a.txt"), edited).unwrap();
+    let diff = cli
+        .gutter_diff_side(root, "a.txt", DiffSide::Unstaged)
+        .await
+        .unwrap();
+    let hunk = &diff.hunks()[0];
+    let extra = diff.lines.iter().position(|l| l.text == "+extra").unwrap();
+    assert!(diff.range_patch(hunk, &[extra], false).is_none());
+    assert!(cli
+        .apply_selection(root, &diff, hunk, &[extra], false)
+        .await
+        .is_err());
+    assert_eq!(git(root, &["show", ":a.txt"]), "start\nend");
+    let rows = diff
+        .lines
+        .iter()
+        .enumerate()
+        .filter(|(_, l)| matches!(l.kind, DiffLineKind::Add | DiffLineKind::Delete))
+        .map(|(i, _)| i)
+        .collect::<Vec<_>>();
+    cli.apply_selection(root, &diff, hunk, &rows, false)
+        .await
+        .unwrap();
+    assert_eq!(git(root, &["show", ":a.txt"]), edited);
+    let staged = cli
+        .gutter_diff_side(root, "a.txt", DiffSide::Staged)
+        .await
+        .unwrap();
+    let rows = staged
+        .lines
+        .iter()
+        .enumerate()
+        .filter(|(_, l)| matches!(l.kind, DiffLineKind::Add | DiffLineKind::Delete))
+        .map(|(i, _)| i)
+        .collect::<Vec<_>>();
+    cli.apply_selection(root, &staged, &staged.hunks()[0], &rows, false)
+        .await
+        .unwrap();
+    assert_eq!(git(root, &["show", ":a.txt"]), "start\nend");
+    assert_eq!(fs::read_to_string(root.join("a.txt")).unwrap(), edited);
+}

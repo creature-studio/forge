@@ -106,6 +106,7 @@ pub(super) struct ToolsState {
     search_sessions: HashMap<PathBuf, SearchSession>,
     pub pending_read: Option<JobHandle<Result<ReadReply>>>,
     pub pending_task: Option<JobHandle<Result<String>>>,
+    pending_discard_path: Option<PathBuf>,
     pub pending_sync: Option<JobHandle<Result<String>>>,
     cancel: Option<Arc<AtomicBool>>,
     file_index: Option<Arc<FileIndex>>,
@@ -325,9 +326,23 @@ pub(super) enum PromptAction {
 pub(super) enum Operation {
     Files(FileOperation),
     Git(GitAction),
-    Stage { paths: Vec<PathBuf>, stage: bool },
-    Line { diff: FileDiff, index: usize },
-    DiscardHunk { diff: FileDiff, hunk: DiffHunk },
+    Stage {
+        paths: Vec<PathBuf>,
+        stage: bool,
+    },
+    Line {
+        diff: FileDiff,
+        index: usize,
+    },
+    DiscardHunk {
+        diff: FileDiff,
+        hunk: DiffHunk,
+    },
+    DiscardSelection {
+        diff: FileDiff,
+        hunk: DiffHunk,
+        indices: Vec<usize>,
+    },
 }
 
 #[derive(Clone)]
@@ -432,6 +447,7 @@ pub(super) enum Command {
     Exclusions,
     TreeStickyScroll,
     CompactFolders,
+    HistoryFileView,
     Settings,
     CycleTheme,
     ToggleStagedGutter,
@@ -517,6 +533,7 @@ const COMMANDS: &[(Command, &str)] = &[
     (Command::Exclusions, "Filter: excluded directory names…"),
     (Command::TreeStickyScroll, "View: toggle Tree Sticky Scroll"),
     (Command::CompactFolders, "View: toggle Compact Folders"),
+    (Command::HistoryFileView, "View: toggle Git Tree / Flat"),
     (
         Command::Settings,
         "Settings · Appearance / Navigation / Keyboard",
@@ -1306,6 +1323,17 @@ Git Worktrees are managed separately with W."
                     label: "Keyboard shortcuts [F4]".into(),
                     value: RowValue::Command(Command::ShortcutSettings),
                 },
+                ToolRow {
+                    label: format!(
+                        "Git file view [{}]",
+                        if self.config.history_flat_files {
+                            "Flat"
+                        } else {
+                            "Tree"
+                        }
+                    ),
+                    value: RowValue::Command(Command::HistoryFileView),
+                },
             ];
             panel.detail = "DISPLAY & NAVIGATION\nFocus Overview shows Git changes, search matches and viewport position; click to jump.\nTree Sticky Scroll pins parent folders while scrolling.\nCompact Folders joins loaded unbranched directory chains.\nShow hidden files displays dotfiles in Files.\n\nTERMINAL RESTORE\nAuto: restore a previously visible panel at startup, or saved shells when opening Terminal. Ask: choose saved tabs. Manual: new shell; restore via profile menu. Never replay commands.\n\nKEYBOARD\nF4 opens searchable keyboard shortcuts.\n\nSettings save to ~/.forge/config.toml (or FORGE_HOME). Enter or Space to toggle; Esc closes.".into();
             return;
@@ -1374,6 +1402,15 @@ Git Worktrees are managed separately with W."
                                 "On"
                             } else {
                                 "Off"
+                            }
+                        )
+                    } else if matches!(c, Command::HistoryFileView) {
+                        format!(
+                            "View: Git files [{}] · toggle Tree / Flat",
+                            if self.config.history_flat_files {
+                                "Flat"
+                            } else {
+                                "Tree"
                             }
                         )
                     } else {
@@ -1565,7 +1602,12 @@ Git Worktrees are managed separately with W."
         }
     }
 
-    fn confirm(&mut self, operation: Operation, detail: String, after: Option<PanelKind>) {
+    pub(super) fn confirm(
+        &mut self,
+        operation: Operation,
+        detail: String,
+        after: Option<PanelKind>,
+    ) {
         // Confirmation is always a child of the page (or prompt) that
         // requested it. On Esc, restore that exact page and its draft.
         let title = if matches!(&operation, Operation::Files(FileOperation::Trash(_))) {
@@ -1726,6 +1768,7 @@ Git Worktrees are managed separately with W."
         if let Some((_, result)) =
             pending_request::take_ready(&mut self.tools.pending_task, JobHandle::try_join)
         {
+            let discard_path = self.tools.pending_discard_path.take();
             let was_cut = std::mem::take(&mut self.tools.paste_in_progress);
             if was_cut {
                 if let Some(clipboard) = &mut self.tools.file_clipboard {
@@ -1753,6 +1796,17 @@ Git Worktrees are managed separately with W."
                     }
                     self.tools.marks.clear();
                     self.on_workspace_change(workspace_changes::WorkspaceChange::ToolWrite);
+                    if let Some(path) = discard_path {
+                        if self
+                            .preview_state
+                            .preview
+                            .as_ref()
+                            .is_some_and(|p| p.path == path)
+                        {
+                            self.reset_inline_diff();
+                            self.refresh_preview_if_affected(&[path]);
+                        }
+                    }
                     let after = self.tools.after.take();
                     if show_completion {
                         if let Some(kind) = after {

@@ -117,6 +117,8 @@ pub struct Config {
     /// Merge expanded, single-child folder paths in Files and Git trees.
     #[serde(default = "default_compact")]
     pub compact_folders: bool,
+    /// Flat file lists for all Source Control sections (legacy config key).
+    pub history_flat_files: bool,
     /// Include dotfiles in the Files tree (Git tracked changes remain visible).
     pub show_hidden_files: bool,
     /// Soft-wrap code previews; enabled for existing installations by default.
@@ -138,6 +140,7 @@ impl Default for Config {
             theme: None,
             tree_sticky_scroll: true,
             compact_folders: true,
+            history_flat_files: false,
             show_hidden_files: false,
             wrap_code: true,
             show_overview_ruler: true,
@@ -271,6 +274,10 @@ impl Config {
         table.insert(
             "compact_folders".into(),
             toml::Value::Boolean(self.compact_folders),
+        );
+        table.insert(
+            "history_flat_files".into(),
+            toml::Value::Boolean(self.history_flat_files),
         );
         table.insert(
             "show_hidden_files".into(),
@@ -448,6 +455,20 @@ FORGE_TEST = "yes"
         assert!(!verbose.compact_folders);
         let shown: Config = toml::from_str("show_hidden_files = true").unwrap();
         assert!(shown.show_hidden_files);
+    }
+
+    #[test]
+    fn history_file_view_defaults_to_tree_and_roundtrips_flat() {
+        let old: Config = toml::from_str("theme = 'classic'").unwrap();
+        assert!(!old.history_flat_files);
+        let flat: Config = toml::from_str("history_flat_files = true").unwrap();
+        assert!(flat.history_flat_files);
+        let encoded = toml::to_string(&flat).unwrap();
+        assert!(
+            toml::from_str::<Config>(&encoded)
+                .unwrap()
+                .history_flat_files
+        );
     }
 
     #[test]

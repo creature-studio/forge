@@ -114,6 +114,17 @@ inputs. A full quantitative FR-DP independence assessment is still open.
   notifications are coalesced while writes are
   pending, bounded to 512 distinct paths, and flushed after job completion.
   Workspace changes discard deferred notifications from the previous root.
+- Inline Diff Peek owns source-line projection, the selected reviewed hunk
+  and toolbar geometry. Independent contiguous changes are projected from
+  the immutable original Git hunk; adjacent context does not set the write
+  scope. Row selection maps to original patch indices and the model transforms
+  those rows into one atomic patch. Projected source coordinates are never
+  used as write authority.
+  Toolbar hit testing emits typed actions; App uses existing serialized Git
+  writes and confirmation; the CLI validates the original patch before
+  applying it. Discard completion explicitly refreshes the affected preview.
+  Navigation reuses the paginated overview jump, independent of Git writes.
+  The UI does not start Git subprocesses during rendering or mouse movement.
 
 ### Compile-time state ownership (third review)
 

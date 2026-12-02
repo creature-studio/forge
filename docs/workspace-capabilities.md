@@ -14,7 +14,9 @@ Compact Folders 默认开启，Files、Git CHANGES / STAGED 和 HISTORY 将已�
 
 Files 右键文件或文件夹提供 New file / New folder / Rename / Copy / Move / Delete；文件夹内新建子项、文件同级新建、空白区域在工作区根目录新建。删除先确认，目录删除包含所有子项。右键操作使用点击项，批量操作使用命令面板。
 
-`Ctrl+E` 或右键 Edit text 打开内置多行文本编辑器：支持中文、粘贴、鼠标和键盘定位，`Ctrl+S` 保存，`Ctrl+Z` / `Ctrl+Y` 撤销/重做。退出有未保存内容时，`Ctrl+S` 保存并关闭、`D` 不保存退出、Enter/Esc 继续编辑。支持不超过 2 MiB 的 UTF-8 文本，保留换行格式、末尾换行和权限；外部修改冲突会保留草稿。`Alt+E` 打开外部编辑器。
+`Ctrl+E` 或右键 Edit text 打开内置多行文本编辑器：支持中文、粘贴、鼠标和键盘定位，`Ctrl+S` 保存，`Ctrl+Z` / `Ctrl+Y` 撤销/重做。退出有未保存内容时，`Ctrl+S` 保存并关闭、`D` 不保存退出、Enter/Esc 继续编辑。支持不超过 2 MiB 的 UTF-8 文本，保留换行格式、末尾换行和权限；外部修改冲突会保留草稿。
+
+内置编辑器操作增强（参考 Fresh 的基础交互）：Enter 继承缩进，Home 在首个非空白字符与行首间切换，Tab / Shift+Tab 缩进或取消缩进选中行，Alt+上/下移动行，Ctrl+W 选词，Ctrl+左/右按词移动，Ctrl+Backspace/Delete 按词删除，连续输入按一次撤销，双击选词、三击选行。编辑器内 Ctrl+F 查找、Ctrl+R 查找替换；查找栏 Enter 下一个、Shift+Enter 上一个，替换栏 Tab 切换输入、Enter 替换当前项、Alt+A 替换全部，Esc 返回编辑。查找目前只支持区分大小写的纯文本，不支持正则，匹配索引最多保留一万项。`Alt+E` 打开外部编辑器。
 
 ## P0
 

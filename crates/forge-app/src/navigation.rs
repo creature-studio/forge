@@ -384,6 +384,7 @@ impl App {
         self.scm.restore_workspace(restore.as_ref().map(|n| &n.scm));
         // Graph/commit details from the previous repository are invalid.
         self.history = history::HistoryState::default();
+        self.history.set_flat_files(self.config.history_flat_files);
         self.session.activity = restore
             .as_ref()
             .map(|n| n.activity)

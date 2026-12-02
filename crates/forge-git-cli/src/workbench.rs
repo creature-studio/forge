@@ -210,16 +210,37 @@ impl CliWriteBackend {
         diff: &FileDiff,
         index: usize,
     ) -> Result<(), GitWriteError> {
-        let current = self.file_diff(repo, &diff.path, diff.side).await?;
-        if current.lines != diff.lines {
-            return Err(GitWriteError::Command {
-                op: "line",
-                code: -1,
-                stderr: "Diff changed; refresh and select the line again".into(),
-            });
+        let hunk = diff
+            .hunks()
+            .into_iter()
+            .find(|h| index > h.start && index < h.end)
+            .ok_or(GitWriteError::NoHunk)?;
+        self.apply_selection(repo, diff, &hunk, &[index], false)
+            .await
+    }
+
+    /// Apply a selection in one transaction. Discard targets the worktree;
+    /// stage/unstage targets only the index.
+    pub async fn apply_selection(
+        &self,
+        repo: &Path,
+        diff: &FileDiff,
+        hunk: &DiffHunk,
+        indices: &[usize],
+        discard: bool,
+    ) -> Result<(), GitWriteError> {
+        if discard && diff.side != DiffSide::Unstaged {
+            return Err(GitWriteError::NoHunk);
         }
-        let patch = diff.line_patch(index).ok_or(GitWriteError::EmptyPatch)?;
-        self.apply_cached_patch(repo, &patch, false).await
+        self.validate_reviewed_hunk(repo, diff, hunk).await?;
+        let patch = diff
+            .range_patch(hunk, indices, discard || diff.side == DiffSide::Staged)
+            .ok_or(GitWriteError::EmptyPatch)?;
+        if discard {
+            self.apply_worktree_patch(repo, &patch, false).await
+        } else {
+            self.apply_cached_patch(repo, &patch, false).await
+        }
     }
     async fn text(&self, repo: &Path, args: Vec<String>) -> Result<String, GitWriteError> {
         // Queries only read Git state; prevent optional index refresh locks
@@ -811,9 +832,24 @@ impl CliWriteBackend {
         if diff.side != DiffSide::Unstaged {
             return Err(GitWriteError::NoHunk);
         }
+        self.validate_reviewed_hunk(repo, diff, hunk).await?;
         let patch = diff.hunk_patch(hunk);
+        self.apply_worktree_patch(repo, &patch, true).await
+    }
+
+    async fn apply_worktree_patch(
+        &self,
+        repo: &Path,
+        patch: &str,
+        reverse: bool,
+    ) -> Result<(), GitWriteError> {
+        let mut args = vec!["apply", "--whitespace=nowarn"];
+        if reverse {
+            args.push("--reverse");
+        }
+        args.push("-");
         let mut child = git_command(repo)
-            .args(["apply", "--reverse", "--whitespace=nowarn", "-"])
+            .args(args)
             .kill_on_drop(true)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())

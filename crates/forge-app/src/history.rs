@@ -33,6 +33,7 @@ type CommitDetail = (String, Vec<forge_git::CommitFileStat>);
 
 pub(super) struct HistoryState {
     rows_revision: u64,
+    flat_files: bool,
     /// The HISTORY accordion itself (independent of per-commit expansion).
     expanded: bool,
     /// Commits in display order (children before parents).
@@ -71,6 +72,7 @@ impl Default for HistoryState {
         Self {
             // History is the point of the section, so it starts open.
             rows_revision: 0,
+            flat_files: false,
             expanded: true,
             commits: Vec::new(),
             layout: GraphLayout::default(),
@@ -105,6 +107,13 @@ impl HistoryState {
     fn invalidate_rows(&mut self) {
         self.rows_revision = self.rows_revision.wrapping_add(1);
     }
+    pub(super) fn set_flat_files(&mut self, flat: bool) {
+        if self.flat_files != flat {
+            self.flat_files = flat;
+            self.invalidate_rows();
+        }
+    }
+
     pub(super) fn expanded(&self) -> bool {
         self.expanded
     }
@@ -170,6 +179,7 @@ impl HistoryState {
     pub(super) fn view(&self) -> HistoryView<'_> {
         HistoryView {
             expanded: self.expanded,
+            flat_files: self.flat_files,
             loading: self.pending_graph.is_some(),
             commits: &self.commits,
             layout: &self.layout,
@@ -190,6 +200,129 @@ impl HistoryState {
 impl App {
     pub(super) fn history_view(&self) -> HistoryView<'_> {
         self.history.view()
+    }
+
+    /// Change the presentation only. Preserve the selected historical file
+    /// and expand its ancestors on return to Tree. A disappearing folder
+    /// selection falls back to its owning commit, never an unrelated row.
+    pub(super) fn set_history_file_view(&mut self, flat: bool) {
+        let old = self.selected_scm_row();
+        let was_folder = matches!(old, Some(ScmRow::CommitFolder { .. }));
+        let was_change_folder = matches!(old, Some(ScmRow::Folder { .. }));
+        if !flat {
+            if let Some(ScmRow::Change { column, .. }) = &old {
+                if let Some(path) = self.selected_scm_entry().map(|entry| entry.path.clone()) {
+                    let ancestors = self.scm.expanded_mut(*column);
+                    let mut prefix = String::new();
+                    for segment in path
+                        .split('/')
+                        .take(path.split('/').count().saturating_sub(1))
+                    {
+                        if !prefix.is_empty() {
+                            prefix.push('/');
+                        }
+                        prefix.push_str(segment);
+                        ancestors.insert(prefix.clone());
+                    }
+                }
+            }
+            if let Some(ScmRow::CommitFile { commit, index, .. }) = &old {
+                if let Some((oid, path)) = self.history.commits.get(*commit).and_then(|c| {
+                    self.history.files.get(&c.id).and_then(|files| {
+                        files
+                            .get(*index)
+                            .map(|file| (c.id.clone(), file.path.clone()))
+                    })
+                }) {
+                    let mut prefix = String::new();
+                    for segment in path
+                        .split('/')
+                        .take(path.split('/').count().saturating_sub(1))
+                    {
+                        if !prefix.is_empty() {
+                            prefix.push('/');
+                        }
+                        prefix.push_str(segment);
+                        self.history
+                            .expanded_dirs_mut()
+                            .insert(dir_key(&oid, &prefix));
+                    }
+                }
+            }
+        }
+        self.history.set_flat_files(flat);
+        let rows = self.scm_rows();
+        if let Some(old) = old {
+            let selected = rows
+                .iter()
+                .position(|row| match (&old, row) {
+                    (
+                        ScmRow::CommitFile {
+                            commit: a,
+                            index: ai,
+                            ..
+                        },
+                        ScmRow::CommitFile {
+                            commit: b,
+                            index: bi,
+                            ..
+                        },
+                    ) => a == b && ai == bi,
+                    (
+                        ScmRow::Change {
+                            column: a,
+                            index: ai,
+                            ..
+                        },
+                        ScmRow::Change {
+                            column: b,
+                            index: bi,
+                            ..
+                        },
+                    ) => a == b && ai == bi,
+                    _ => &old == row,
+                })
+                .or_else(|| match old {
+                    ScmRow::CommitFolder { commit, .. } => rows
+                        .iter()
+                        .position(|r| matches!(r, ScmRow::Commit { index } if *index == commit)),
+                    ScmRow::Folder { column, .. } => rows.iter().position(
+                        |r| matches!(r, ScmRow::Section { column: c, .. } if *c == column),
+                    ),
+                    _ => None,
+                });
+            if let Some(selected) = selected {
+                self.scm.scm_selected = selected;
+            } else {
+                self.scm.scm_selected = self.scm.scm_selected.min(rows.len().saturating_sub(1));
+            }
+        }
+        self.scm.sticky_headers.clear();
+        self.scm.follow_selection = true;
+        self.scm.last_scm_click = None;
+        // A disappearing folder is now its owning commit. Keep a valid file
+        // diff intact (including scroll); if it was invalidated during the
+        // projection change, reload only the exact selected historical file.
+        if self.in_git_sidebar() {
+            match self.selected_scm_row() {
+                Some(ScmRow::CommitFile { .. } | ScmRow::Change { .. }) => {
+                    let valid = matches!(self.preview_state.preview_mode, PreviewMode::Diff)
+                        && self
+                            .preview_state
+                            .file_diff
+                            .as_ref()
+                            .is_some_and(|diff| self.diff_matches_selection(diff));
+                    if !valid && self.preview_state.pending_diff.is_none() {
+                        self.request_diff_for_scm_selection();
+                    }
+                }
+                Some(ScmRow::Commit { .. }) if was_folder => self.request_diff_for_scm_selection(),
+                Some(ScmRow::Section { .. }) if was_change_folder => {
+                    self.request_diff_for_scm_selection()
+                }
+                _ => {}
+            }
+        }
     }
 
     /// `G`: show the Git tab with HISTORY open and the newest commit selected.
@@ -503,6 +636,7 @@ impl App {
         result: Result<Result<GraphSnapshot, GitReadError>, JobError>,
     ) {
         let anchor = self.history_selected_oid();
+        let selected = self.selected_scm_row();
         match result {
             Ok(Ok(snapshot)) => {
                 self.history.branch = snapshot.branch;
@@ -518,7 +652,7 @@ impl App {
                 self.history.exhausted = self.history.commits.len() < self.history.limit;
                 self.history.loaded = true;
                 self.history.message.clear();
-                self.reselect_history(anchor);
+                self.reselect_history(anchor, selected);
                 if self.history.focus_pending {
                     self.history.focus_pending = false;
                     self.select_first_commit();
@@ -541,8 +675,9 @@ impl App {
             .map(|commit| commit.id.clone())
     }
 
-    /// Keep the same commit selected after the list changed underneath.
-    fn reselect_history(&mut self, anchor: Option<String>) {
+    /// Keep the same historical file or directory selected across a graph
+    /// refresh. A commit's file list is immutable and keyed by its OID.
+    fn reselect_history(&mut self, anchor: Option<String>, selected: Option<ScmRow>) {
         let Some(oid) = anchor else {
             self.clamp_scm_selection();
             return;
@@ -552,7 +687,30 @@ impl App {
             return;
         };
         let rows = self.scm_rows();
-        match rows.iter().position(|row| row.commit() == Some(commit)) {
+        let exact = rows.iter().position(|row| match (&selected, row) {
+            (
+                Some(ScmRow::CommitFile { index: a, .. }),
+                ScmRow::CommitFile {
+                    commit: b,
+                    index: bi,
+                    ..
+                },
+            ) => *b == commit && a == bi,
+            (
+                Some(ScmRow::CommitFolder { path: a, .. }),
+                ScmRow::CommitFolder {
+                    commit: b,
+                    path: bp,
+                    ..
+                },
+            ) => *b == commit && a == bp,
+            _ => false,
+        });
+        let index = exact.or_else(|| {
+            rows.iter()
+                .position(|row| matches!(row, ScmRow::Commit { index } if *index == commit))
+        });
+        match index {
             Some(index) => self.scm.scm_selected = index,
             None => self.clamp_scm_selection(),
         }
@@ -889,6 +1047,100 @@ mod tests {
             app.scm_rows().iter().filter(|row| row.is_commit()).count(),
             2
         );
+    }
+
+    #[tokio::test]
+    async fn flat_history_keeps_file_identity_and_tree_expansion() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut app = app(dir.path());
+        let oid = "a".repeat(40);
+        app.history
+            .seed(vec![commit(&oid, "one"), commit("b", "two")]);
+        app.history.set_flat_files(false);
+        app.history.files_mut().insert(
+            oid.clone(),
+            vec![
+                change("z/deep/a.rs"),
+                change("README.md"),
+                change("src/deep/a.rs"),
+            ],
+        );
+        app.history.expanded_commits_mut().insert(oid.clone());
+        app.history.expanded_dirs_mut().insert(dir_key(&oid, "z"));
+        app.history
+            .expanded_dirs_mut()
+            .insert(dir_key(&oid, "z/deep"));
+        let selected = row(&app, |r| {
+            matches!(
+                r,
+                ScmRow::CommitFile {
+                    commit: 0,
+                    index: 0,
+                    ..
+                }
+            )
+        })
+        .unwrap();
+        app.scm.scm_selected = selected;
+        let folders = app.history.expanded_dirs.clone();
+        let old_rows = app.scm_rows();
+        app.set_history_file_view(true);
+        let flat = app.scm_rows();
+        assert!(!std::sync::Arc::ptr_eq(&old_rows, &flat));
+        assert!(!flat
+            .iter()
+            .any(|r| matches!(r, ScmRow::CommitFolder { .. })));
+        assert_eq!(
+            flat.iter()
+                .filter_map(|r| match r {
+                    ScmRow::CommitFile {
+                        commit: 0,
+                        index,
+                        depth: 1,
+                    } => Some(*index),
+                    _ => None,
+                })
+                .collect::<Vec<_>>(),
+            vec![1, 2, 0]
+        );
+        assert!(matches!(
+            app.selected_scm_row(),
+            Some(ScmRow::CommitFile {
+                commit: 0,
+                index: 0,
+                depth: 1
+            })
+        ));
+        assert_eq!(app.history.expanded_dirs, folders);
+        assert!(app.history.expanded_commits.contains(&oid));
+        let selected_before_refresh = app.selected_scm_row();
+        app.history.invalidate_rows();
+        app.reselect_history(Some(oid.clone()), selected_before_refresh.clone());
+        assert_eq!(app.selected_scm_row(), selected_before_refresh);
+        // A newly visible file must stay selected when returning to Tree.
+        app.scm.scm_selected =
+            row(&app, |r| matches!(r, ScmRow::CommitFile { index: 2, .. })).unwrap();
+        app.set_history_file_view(false);
+        assert!(matches!(
+            app.selected_scm_row(),
+            Some(ScmRow::CommitFile {
+                commit: 0,
+                index: 2,
+                ..
+            })
+        ));
+        assert!(app
+            .history
+            .expanded_dirs
+            .contains(&dir_key(&oid, "src/deep")));
+        assert!(folders.is_subset(&app.history.expanded_dirs));
+        // If a folder is selected when switching to Flat, keep its commit.
+        app.scm.scm_selected = row(&app, |r| {
+            matches!(r, ScmRow::CommitFolder { commit: 0, .. })
+        })
+        .unwrap();
+        app.set_history_file_view(true);
+        assert_eq!(app.selected_scm_row(), Some(ScmRow::Commit { index: 0 }));
     }
 
     #[tokio::test]

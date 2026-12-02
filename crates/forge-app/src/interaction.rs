@@ -44,7 +44,9 @@ Preview formats Markdown; Code shows the source with line numbers.
 F6: current source line's commit details. Click a source line to select it;
 otherwise the first visible source line is current. Wrapped CJK rows share attribution.
 F7: source change peek while Preview is focused. Click a colored line number
-to toggle its hunk. Green added, yellow replacement, red deletion anchor.
+to toggle its change. Green added, yellow replacement, red deletion anchor.
+Peek toolbar: + stage, − unstage, ↶ discard (confirm), arrows navigate, × close.
+With Peek open: click/drag changed rows, Ctrl-click toggles, Shift-click extends.\n+ / - stage or unstage selected rows (or entire change), x discard, n/p navigate, Esc close.
 In commit details: d diff, h file history, c copy SHA, F6 details, Esc close.
 Markdown line blame uses Code (F3); formatted Preview has no source offsets.
 Right-click a folder to create inside it; right-click blank space to create at root.

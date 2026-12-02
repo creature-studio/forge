@@ -23,6 +23,8 @@ pub enum ContextAction {
     ShellDefaultMenu,
     ShellConfigure,
     ShellLoading,
+    HistoryTree,
+    HistoryFlat,
     Open,
     OpenFile,
     OpenTerminalHere,
@@ -71,6 +73,8 @@ impl ContextAction {
             Self::ShellDefaultMenu => "Select Default Profile…",
             Self::ShellConfigure => "Configure Profiles…",
             Self::ShellLoading => "Discovering shells…",
+            Self::HistoryTree => "View as Tree",
+            Self::HistoryFlat => "View as Flat List",
             ContextAction::Open => "Open",
             ContextAction::OpenFile => "Open file in Files",
             ContextAction::OpenTerminalHere => "Open Terminal Here",
@@ -142,6 +146,7 @@ pub enum ContextTarget {
         column: StagingColumn,
     },
     Diff,
+    HistoryView,
 }
 
 /// One row in the floating menu.

@@ -358,9 +358,21 @@ impl CliWriteBackend {
         diff: &FileDiff,
         hunk: &DiffHunk,
     ) -> Result<(), GitWriteError> {
-        let current = self.file_diff(repo, &diff.path, diff.side).await?;
-        if repo != diff.repo_root || current.lines != diff.lines || !current.hunks().contains(hunk)
+        let same =
+            |current: &FileDiff| current.lines == diff.lines && current.hunks().contains(hunk);
+        let valid = if repo != diff.repo_root || !diff.hunks().contains(hunk) {
+            false
+        } else if diff.full_new_lines.is_none()
+            && self
+                .gutter_diff_side(repo, &diff.path, diff.side)
+                .await
+                .is_ok_and(|current| same(&current))
         {
+            true
+        } else {
+            same(&self.file_diff(repo, &diff.path, diff.side).await?)
+        };
+        if !valid {
             return Err(GitWriteError::Command {
                 op: "review-hunk",
                 code: -1,
@@ -559,38 +571,28 @@ async fn run_git_raw(
 }
 
 fn parse_unified_diff(text: &str) -> Vec<DiffLine> {
-    let mut out = Vec::new();
-    for line in text.lines() {
-        let kind = if line.starts_with("+++")
-            || line.starts_with("---")
-            || line.starts_with("diff ")
-            || line.starts_with("index ")
-            || line.starts_with("new file")
-            || line.starts_with("deleted file")
-            || line.starts_with("similarity")
-            || line.starts_with("rename ")
-            || line.starts_with("@@")
-        {
-            if line.starts_with("@@") {
+    let mut in_hunk = false;
+    text.lines()
+        .map(|line| {
+            let kind = if line.starts_with("@@ ") {
+                in_hunk = true;
                 DiffLineKind::Header
+            } else if in_hunk {
+                match line.as_bytes().first() {
+                    Some(b'+') => DiffLineKind::Add,
+                    Some(b'-') => DiffLineKind::Delete,
+                    Some(b' ') => DiffLineKind::Context,
+                    _ => DiffLineKind::Meta,
+                }
             } else {
                 DiffLineKind::Meta
+            };
+            DiffLine {
+                kind,
+                text: line.to_owned(),
             }
-        } else if let Some(rest) = line.strip_prefix('+') {
-            let _ = rest;
-            DiffLineKind::Add
-        } else if let Some(rest) = line.strip_prefix('-') {
-            let _ = rest;
-            DiffLineKind::Delete
-        } else {
-            DiffLineKind::Context
-        };
-        out.push(DiffLine {
-            kind,
-            text: line.to_string(),
-        });
-    }
-    out
+        })
+        .collect()
 }
 
 /// Normalize a no-index comparison against an empty temporary file into a

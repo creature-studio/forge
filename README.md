@@ -71,7 +71,7 @@ Every image below was captured from a **running Forge TUI**, using an isolated d
 
 - **Files and Git in one workspace:** folder navigation, fuzzy file finding, Markdown/source previews, full-file diffs and staged/unstaged views.
 - **Integrated development controls:** lightweight text editor, real Shell tabs with persistent sessions when hidden, in-file and global search.
-- **Git review and management:** commit composer, history, blame, source change peek, branches, stashes and worktrees.
+- **Git review and management:** commit composer, history (right-click HISTORY to switch Tree / Flat file view), blame, source change peek, branches, stashes and worktrees.
 - **TUI-first UI:** configurable themes, Focus Overview, scrollbars, collapsible Activity Bar, contextual footer and hover tooltips.
 
 ## Keyboard-first quick start
@@ -86,6 +86,7 @@ Every image below was captured from a **running Forge TUI**, using an isolated d
 | `Alt+R` (content search panel) | Toggle regular expressions |
 | `F3` | Toggle Markdown preview and source |
 | `F6` / `F7` | Blame details / Git Change Peek (source mode) |
+| `+` / `-`, `x`, `n` / `p` (Peek open) | Stage / unstage change or selected diff rows, confirm discard, next / previous change |
 | `Ctrl+E` | Edit selected file |
 | `F4` / `F5` | Shortcut manager / Help |
 | `F9` | Settings |

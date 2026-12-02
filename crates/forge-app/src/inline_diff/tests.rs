@@ -552,7 +552,7 @@ async fn long_hunk_peek_aligns_with_selected_blame_line_and_clicked_gutter() {
         "Peek omitted selected source line"
     );
     assert!(
-        text.contains("Hunk 1/1"),
+        text.contains("Change 1/1"),
         "header must distinguish hunk from row offset"
     );
 
@@ -576,4 +576,361 @@ async fn long_hunk_peek_aligns_with_selected_blame_line_and_clicked_gutter() {
         .any(|line| *line == Some(66)));
     terminal.draw(|f| app.draw_inline_diff(f, region)).unwrap();
     assert!(app.inline_diff.popup.y > region.y + 6);
+}
+
+async fn finish_inline_write(app: &mut App) {
+    for _ in 0..500 {
+        if app.poll_pending_write() {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    panic!("inline write did not finish");
+}
+
+#[tokio::test]
+async fn peek_actions_stage_and_unstage_exact_hunk_and_reject_stale_discard() {
+    let base = (1..=60).map(|i| format!("line {i}\n")).collect::<String>();
+    let (dir, path) = fixture(&base);
+    let root = dir.path();
+    git(
+        root,
+        &[
+            "-c",
+            "user.name=Forge Test",
+            "-c",
+            "user.email=forge@example.invalid",
+            "commit",
+            "-qm",
+            "base",
+        ],
+    );
+    let edited = base
+        .replace("line 4\n", "first edit\n")
+        .replace("line 40\n", "second edit\n");
+    std::fs::write(&path, &edited).unwrap();
+    let mut a = app(root, &path).await;
+    assert_eq!(a.inline_active().unwrap().hunks.len(), 2);
+    a.toggle_inline_hunk(0, Some(4));
+    a.perform_inline_action(peek_ui::Action::Next);
+    assert_eq!(a.inline_diff.open, Some(1));
+    assert_eq!(a.inline_diff.anchor_line, Some(40));
+    a.perform_inline_action(peek_ui::Action::Previous);
+    assert_eq!(a.inline_diff.open, Some(0));
+    assert!(a.inline_action_key(KeyEvent::new(KeyCode::Char('+'), KeyModifiers::SHIFT)));
+    finish_inline_write(&mut a).await;
+    let staged = String::from_utf8(git(root, &["diff", "--cached"])).unwrap();
+    assert!(
+        staged.contains("first edit") && !staged.contains("second edit"),
+        "{staged}"
+    );
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), edited);
+
+    let mut a = app(root, &path).await;
+    let staged_index = a.inline_active().unwrap().hunks.len();
+    a.toggle_inline_hunk(staged_index, Some(4));
+    a.perform_inline_action(peek_ui::Action::StageToggle);
+    finish_inline_write(&mut a).await;
+    assert!(git(root, &["diff", "--cached"]).is_empty());
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), edited);
+
+    let mut a = app(root, &path).await;
+    a.toggle_inline_hunk(0, Some(4));
+    a.perform_inline_action(peek_ui::Action::Discard);
+    let operation = match &a.tools.panel.as_ref().unwrap().kind {
+        tools::PanelKind::Confirm(op) => op.clone(),
+        _ => panic!("missing confirmation"),
+    };
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), edited);
+    let changed = edited.replace("first edit", "external edit");
+    std::fs::write(&path, &changed).unwrap();
+    a.start_tool_operation(operation, None);
+    for _ in 0..500 {
+        a.poll_tools();
+        if a.tools.pending_task.is_none() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert!(a.tools.pending_task.is_none());
+    assert!(a
+        .session
+        .write_status
+        .as_deref()
+        .unwrap_or_default()
+        .contains("Diff changed"));
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), changed);
+    assert!(git(root, &["diff", "--cached"]).is_empty());
+
+    let mut a = app(root, &path).await;
+    a.toggle_inline_hunk(0, Some(4));
+    a.perform_inline_action(peek_ui::Action::Discard);
+    let operation = match &a.tools.panel.as_ref().unwrap().kind {
+        tools::PanelKind::Confirm(op) => op.clone(),
+        _ => panic!("missing confirmation"),
+    };
+    a.start_tool_operation(operation, None);
+    for _ in 0..500 {
+        a.poll_tools();
+        if a.tools.pending_task.is_none() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert!(a.tools.pending_task.is_none());
+    assert_eq!(
+        std::fs::read_to_string(&path).unwrap(),
+        base.replace("line 40\n", "second edit\n")
+    );
+    assert!(git(root, &["diff", "--cached"]).is_empty());
+}
+
+#[tokio::test]
+async fn peek_hover_uses_current_button_geometry_without_focus_or_git_writes() {
+    let (dir, path) = fixture("old source\nsecond\nthird\n");
+    std::fs::write(&path, "new source\nsecond\nthird\n").unwrap();
+    let mut app = app(dir.path(), &path).await;
+    let area = Rect::new(10, 2, 100, 30);
+    app.layout_state.geometry.preview_inner = area;
+    app.toggle_inline_hunk(0, Some(1));
+    let before = git(dir.path(), &["diff", "--cached"]);
+    let mut term = ratatui::Terminal::new(ratatui::backend::TestBackend::new(120, 35)).unwrap();
+    term.draw(|f| app.draw_inline_diff(f, area)).unwrap();
+    let popup = app.inline_diff.popup;
+    let stage = (popup.x..popup.right())
+        .find(|&x| term.backend().buffer()[(x, popup.y)].symbol() == "+")
+        .unwrap();
+    let discard = (popup.x..popup.right())
+        .find(|&x| term.backend().buffer()[(x, popup.y)].symbol() == "↶")
+        .unwrap();
+    let normal = term.backend().buffer()[(stage, popup.y)].bg;
+    let move_to = |column, row| MouseEvent {
+        kind: MouseEventKind::Moved,
+        column,
+        row,
+        modifiers: KeyModifiers::NONE,
+    };
+    let snapshot = |term: &ratatui::Terminal<ratatui::backend::TestBackend>| {
+        term.backend()
+            .buffer()
+            .content()
+            .iter()
+            .map(|c| c.symbol())
+            .collect::<String>()
+    };
+    app.handle_mouse(move_to(stage, popup.y));
+    term.draw(|f| app.draw_inline_diff(f, area)).unwrap();
+    let hot = term.backend().buffer()[(stage, popup.y)].bg;
+    assert_ne!(hot, normal);
+    assert_eq!(term.backend().buffer()[(stage - 1, popup.y)].bg, hot);
+    assert_eq!(term.backend().buffer()[(stage + 1, popup.y)].bg, hot);
+    assert!(snapshot(&term).contains("Stage Change"));
+    assert_eq!(app.session.focus, PaneFocus::Preview);
+    assert_eq!(app.inline_diff.open, Some(0));
+    assert!(app.scm.pending_write.is_none());
+    assert!(app.tools.pending_task.is_none());
+
+    app.handle_mouse(move_to(discard, popup.y));
+    term.draw(|f| app.draw_inline_diff(f, area)).unwrap();
+    assert_eq!(term.backend().buffer()[(stage, popup.y)].bg, normal);
+    assert_ne!(term.backend().buffer()[(discard, popup.y)].bg, hot);
+    assert!(snapshot(&term).contains("Discard Change"));
+    assert!(app.tools.panel.is_none());
+
+    app.handle_mouse(move_to(0, 0));
+    term.draw(|f| app.draw_inline_diff(f, area)).unwrap();
+    assert_eq!(term.backend().buffer()[(stage, popup.y)].bg, normal);
+    assert!(!snapshot(&term).contains("Discard Change"));
+    assert_eq!(git(dir.path(), &["diff", "--cached"]), before);
+    assert_eq!(
+        std::fs::read_to_string(&path).unwrap(),
+        "new source\nsecond\nthird\n"
+    );
+}
+
+#[tokio::test]
+async fn nearby_changes_share_git_hunk_but_stage_unstage_independently() {
+    let base = (1..=100).map(|i| format!("line {i}\n")).collect::<String>();
+    let (dir, path) = fixture(&base);
+    let root = dir.path();
+    git(
+        root,
+        &[
+            "-c",
+            "user.name=Forge Test",
+            "-c",
+            "user.email=forge@example.invalid",
+            "commit",
+            "-qm",
+            "base",
+        ],
+    );
+    let first = base.replace("line 77\n", "line 77\nadded A\n");
+    let edited = first.replace("line 83\n", "line 83\nadded B\n");
+    std::fs::write(&path, &edited).unwrap();
+
+    let mut a = app(root, &path).await;
+    let read = a.inline_active().unwrap();
+    assert_eq!(read.hunks.len(), 2);
+    assert_eq!(read.hunks[0].diff.hunks().len(), 1);
+    assert_eq!(read.hunks[0].review, read.hunks[1].review);
+    assert!(!read.hunks[0]
+        .lines
+        .iter()
+        .any(|(_, text)| text.contains("added B")));
+    a.toggle_inline_hunk(0, Some(78));
+    a.perform_inline_action(peek_ui::Action::StageToggle);
+    finish_inline_write(&mut a).await;
+    assert_eq!(
+        String::from_utf8(git(root, &["show", ":sample.md"])).unwrap(),
+        first
+    );
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), edited);
+
+    git(root, &["add", "sample.md"]);
+    let mut a = app(root, &path).await;
+    assert_eq!(a.inline_active().unwrap().staged_hunks.len(), 2);
+    a.toggle_inline_hunk(0, Some(78));
+    a.perform_inline_action(peek_ui::Action::StageToggle);
+    finish_inline_write(&mut a).await;
+    assert_eq!(
+        String::from_utf8(git(root, &["show", ":sample.md"])).unwrap(),
+        base.replace("line 83\n", "line 83\nadded B\n")
+    );
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), edited);
+}
+
+#[tokio::test]
+async fn peek_mouse_rows_drag_and_control_select_only_original_patch_rows() {
+    let base = "start\nend\n";
+    let (dir, path) = fixture(base);
+    let root = dir.path();
+    git(
+        root,
+        &[
+            "-c",
+            "user.name=Forge Test",
+            "-c",
+            "user.email=forge@example.invalid",
+            "commit",
+            "-qm",
+            "base",
+        ],
+    );
+    let edited = "start\nA\nB\nC\nD\nend\n";
+    std::fs::write(&path, edited).unwrap();
+    let mut a = app(root, &path).await;
+    let area = Rect::new(10, 2, 95, 25);
+    a.layout_state.geometry.preview_inner = area;
+    a.toggle_inline_hunk(0, Some(2));
+    let mut term = ratatui::Terminal::new(ratatui::backend::TestBackend::new(110, 30)).unwrap();
+    term.draw(|f| a.draw_inline_diff(f, area)).unwrap();
+    let popup = a.inline_diff.popup;
+    let row = |text: &str| {
+        a.inline_active().unwrap().hunks[0]
+            .lines
+            .iter()
+            .position(|(_, t)| t == text)
+            .unwrap()
+    };
+    let (ra, rb, rc, rd) = (row("+A"), row("+B"), row("+C"), row("+D"));
+    let event = |kind, r: usize, modifiers| MouseEvent {
+        kind,
+        column: popup.x + 10,
+        row: popup.y + 3 + r as u16,
+        modifiers,
+    };
+    assert!(a.inline_mouse(event(
+        MouseEventKind::Down(MouseButton::Left),
+        ra,
+        KeyModifiers::NONE
+    )));
+    assert!(a.inline_selection_continuation(event(
+        MouseEventKind::Drag(MouseButton::Left),
+        rb,
+        KeyModifiers::NONE
+    )));
+    assert!(a.inline_selection_continuation(event(
+        MouseEventKind::Up(MouseButton::Left),
+        rb,
+        KeyModifiers::NONE
+    )));
+    assert_eq!(a.inline_diff.selected_rows, HashSet::from([ra, rb]));
+    assert!(a.inline_mouse(event(
+        MouseEventKind::Down(MouseButton::Left),
+        rd,
+        KeyModifiers::CONTROL
+    )));
+    assert_eq!(a.inline_diff.selected_rows, HashSet::from([ra, rb, rd]));
+    assert!(!a.inline_diff.selected_rows.contains(&rc));
+    term.draw(|f| a.draw_inline_diff(f, area)).unwrap();
+    let screen = term
+        .backend()
+        .buffer()
+        .content()
+        .iter()
+        .map(|c| c.symbol())
+        .collect::<String>();
+    assert!(screen.contains("3 selected"));
+    a.perform_inline_action(peek_ui::Action::StageToggle);
+    finish_inline_write(&mut a).await;
+    assert_eq!(
+        String::from_utf8(git(root, &["show", ":sample.md"])).unwrap(),
+        "start\nA\nB\nD\nend\n"
+    );
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), edited);
+}
+
+#[tokio::test]
+async fn adjacent_replacements_default_include_both_sides_and_discard_preserves_other_change() {
+    let base = (1..=20).map(|i| format!("line {i}\n")).collect::<String>();
+    let (dir, path) = fixture(&base);
+    let root = dir.path();
+    git(
+        root,
+        &[
+            "-c",
+            "user.name=Forge Test",
+            "-c",
+            "user.email=forge@example.invalid",
+            "commit",
+            "-qm",
+            "base",
+        ],
+    );
+    let first = base.replace("line 5\n", "first replacement\n");
+    let edited = first.replace("line 9\n", "second replacement\n");
+    std::fs::write(&path, &edited).unwrap();
+    let mut a = app(root, &path).await;
+    assert_eq!(a.inline_active().unwrap().hunks.len(), 2);
+    assert_eq!(a.inline_active().unwrap().hunks[0].diff.hunks().len(), 1);
+    a.toggle_inline_hunk(0, Some(5));
+    a.perform_inline_action(peek_ui::Action::StageToggle);
+    finish_inline_write(&mut a).await;
+    assert_eq!(
+        String::from_utf8(git(root, &["show", ":sample.md"])).unwrap(),
+        first
+    );
+    git(root, &["reset", "-q", "HEAD", "--", "sample.md"]);
+    let mut a = app(root, &path).await;
+    a.toggle_inline_hunk(0, Some(5));
+    a.perform_inline_action(peek_ui::Action::Discard);
+    let operation = match &a.tools.panel.as_ref().unwrap().kind {
+        tools::PanelKind::Confirm(op) => op.clone(),
+        _ => panic!("missing confirmation"),
+    };
+    a.start_tool_operation(operation, None);
+    for _ in 0..500 {
+        a.poll_tools();
+        if a.tools.pending_task.is_none() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert!(a.tools.pending_task.is_none());
+    assert_eq!(
+        std::fs::read_to_string(&path).unwrap(),
+        base.replace("line 9\n", "second replacement\n")
+    );
+    assert!(git(root, &["diff", "--cached"]).is_empty());
 }

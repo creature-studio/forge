@@ -191,6 +191,7 @@ enum ActivityAction {
     Search,
     Terminal,
     Settings,
+    HistoryFileView,
     Collapse,
 }
 
@@ -536,6 +537,7 @@ fn create_workspace_at(color_mode: ColorMode, cwd: PathBuf) -> App {
         terminal_frame_epoch: 0,
         scrollbar_drag: None,
     };
+    app.history.set_flat_files(app.config.history_flat_files);
     app.workspace_filter.show_hidden = app.config.show_hidden_files;
     app.initialize_workspace_listing();
     app.request_status();
@@ -1854,6 +1856,7 @@ impl App {
                         self.request_sync_status();
                     }
                     if refresh {
+                        self.reset_inline_diff();
                         self.session.status = if detail.is_empty() {
                             format!("{op} - refreshing...")
                         } else {
@@ -1984,7 +1987,8 @@ impl App {
                     // the Diff reader, its focus, or its selection.
                     return;
                 }
-                let prior_row = periodic.then(|| self.selected_scm_row()).flatten();
+                let prior_row = self.selected_scm_row();
+                let keep_history = prior_row.as_ref().is_some_and(|row| row.commit().is_some());
                 let prior_selection = self.selected_scm_entry().cloned();
                 self.scm.branch = branch;
                 self.scm.set_status(Some(snap));
@@ -1992,7 +1996,7 @@ impl App {
                 self.request_sync_status();
                 let history = self.history.view();
                 let compact = self.config.compact_folders;
-                let retained = periodic
+                let retained = (periodic || keep_history)
                     && self.scm.retain_selected_row(
                         prior_row.as_ref(),
                         prior_selection.as_ref(),
@@ -2306,6 +2310,26 @@ impl App {
         );
     }
 
+    fn open_history_view_menu(&mut self, col: u16, row: u16) {
+        use forge_ui::ContextMenuItem;
+        let flat = self.config.history_flat_files;
+        self.session.context_menu = ContextMenu::new(
+            vec![
+                ContextMenuItem {
+                    action: ContextAction::HistoryTree,
+                    enabled: flat,
+                },
+                ContextMenuItem {
+                    action: ContextAction::HistoryFlat,
+                    enabled: !flat,
+                },
+            ],
+            col,
+            row,
+            ContextTarget::HistoryView,
+        );
+    }
+
     fn open_staging_section_menu(&mut self, flat: usize, col: u16, row: u16) {
         let Some(ScmRow::Section { column, .. }) = self.scm_rows().get(flat).cloned() else {
             return;
@@ -2441,6 +2465,13 @@ impl App {
         };
         self.dismiss_menu();
         match menu.target {
+            ContextTarget::HistoryView => {
+                if (action == ContextAction::HistoryFlat && !self.config.history_flat_files)
+                    || (action == ContextAction::HistoryTree && self.config.history_flat_files)
+                {
+                    self.run_command(tools::Command::HistoryFileView);
+                }
+            }
             ContextTarget::TerminalProfiles { set_default } => match action {
                 ContextAction::ShellProfile(index) => self.choose_shell_profile(index, set_default),
                 ContextAction::ShellDefaultMenu => self.open_shell_profiles(true),
@@ -2725,6 +2756,22 @@ impl App {
             self.session.status = "switch to staged diff to unstage hunk".into();
             return;
         }
+        self.request_reviewed_hunk_write(repo, diff, hunk, idx, hunks.len(), stage);
+    }
+
+    fn request_reviewed_hunk_write(
+        &mut self,
+        repo: PathBuf,
+        diff: FileDiff,
+        hunk: DiffHunk,
+        idx: usize,
+        total: usize,
+        stage: bool,
+    ) {
+        if self.write_busy() {
+            return;
+        }
+        let path = diff.path.clone();
         let git = self.services.git;
         let handle =
             self.services
@@ -2738,9 +2785,9 @@ impl App {
                     r.map(|_| None)
                 });
         self.session.status = if stage {
-            format!("staging hunk {}/{}...", idx + 1, hunks.len())
+            format!("staging hunk {}/{}...", idx + 1, total)
         } else {
-            format!("unstaging hunk {}/{}...", idx + 1, hunks.len())
+            format!("unstaging hunk {}/{}...", idx + 1, total)
         };
         self.session.write_status = Some(self.session.status.clone());
         self.scm.pending_write = Some(PendingWrite {
@@ -2750,12 +2797,46 @@ impl App {
             } else {
                 WriteOp::UnstageHunk
             },
-            target: format!(
-                "{} · hunk {}/{}",
-                target.path.display(),
-                idx + 1,
-                hunks.len()
-            ),
+            target: format!("{} · hunk {}/{}", path, idx + 1, total),
+            handle,
+        });
+    }
+
+    fn request_reviewed_selection_write(
+        &mut self,
+        repo: PathBuf,
+        diff: FileDiff,
+        hunk: DiffHunk,
+        indices: Vec<usize>,
+    ) {
+        if self.write_busy() {
+            return;
+        }
+        let stage = diff.side == DiffSide::Unstaged;
+        let target = format!("{} · {} diff rows", diff.path, indices.len());
+        let git = self.services.git;
+        let handle =
+            self.services
+                .jobs
+                .spawn(JobPriority::High, Some("git:write".into()), async move {
+                    git.write
+                        .apply_selection(&repo, &diff, &hunk, &indices, false)
+                        .await
+                        .map(|_| None)
+                });
+        self.session.status = format!(
+            "{} {target}...",
+            if stage { "staging" } else { "unstaging" }
+        );
+        self.session.write_status = Some(self.session.status.clone());
+        self.scm.pending_write = Some(PendingWrite {
+            id: handle.id,
+            op: if stage {
+                WriteOp::StageHunk
+            } else {
+                WriteOp::UnstageHunk
+            },
+            target,
             handle,
         });
     }
