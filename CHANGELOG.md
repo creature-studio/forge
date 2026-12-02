@@ -1,5 +1,26 @@
 # Changelog
 
+## [0.6.0] - 2026-12-02
+
+### Added
+- Separate project-scoped Files and Agent desktops with shared command menus and fast keyboard switching.
+- Discover and explicitly launch supported agent CLIs, manage multiple shell and agent sessions, and retain live PTYs across desktop and project switches.
+- Scrollable session lists with stable identifiers, background activity indicators, and configurable global live-session limits.
+- Configurable exit and live-session close confirmations; use Ctrl+Q to exit Forge without stealing Ctrl+C from the terminal.
+- Pinned file and working-diff tabs, improved editor and inline Git review workflows, flat or tree Git file lists, and optional inline blame.
+- Terminal word, line, rectangular and extended selection, with stable text while selecting changing output.
+
+### Fixed
+- Keep confirmation dialogs isolated from nested PTY input, including fragmented outer mouse reports.
+- Guard forwarded mouse input against stale foreground process ownership.
+- Avoid duplicate restored-history markers and preserve retained terminal output.
+- Unify explicit Agent entry and shell recovery behavior; never automatically replay previous agent commands.
+- Improve project-scoped terminal refresh and session lifecycle handling.
+
+### Notes
+- Files and Agent share the same project context but have separate interaction surfaces.
+- Saved terminal restoration starts new processes; it does not resume a previously running agent process.
+
 ## [0.5.0] - 2026-11-29
 
 ### Added
