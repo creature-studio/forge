@@ -347,6 +347,7 @@ pub struct EmbeddedTerminal {
     workspace_origin: Option<PathBuf>,
     launch_directory: PathBuf,
     launch_profile: Option<String>,
+    agent_name: Option<&'static str>,
 }
 
 impl EmbeddedTerminal {
@@ -580,11 +581,16 @@ impl EmbeddedTerminal {
                 .and_then(|p| p.cwd.clone())
                 .unwrap_or_else(|| cwd.to_path_buf()),
             launch_profile: profile.map(|p| p.id.clone()),
+            agent_name: profile.and_then(|p| shell::agent_name(&p.command)),
         })
     }
 
     pub(super) fn assign_workspace(&mut self, root: PathBuf) {
         self.workspace_origin = Some(root);
+    }
+
+    pub(super) fn agent_name(&self) -> Option<&'static str> {
+        self.agent_name
     }
 
     pub(super) fn workspace_origin(&self) -> Option<&Path> {

@@ -576,6 +576,7 @@ pub fn Workspace(props: &mut WorkspaceProps, mut hooks: Hooks) -> impl Into<AnyE
         model.commit_file_links.clear();
         model.workspace_tab_hits.clear();
         model.desktop_hits.clear();
+        model.agent_hits.clear();
         model.layout_header_hits.clear();
         model.terminal_tab_hits.clear();
         model.terminal_tab_bar = Rect::default();
@@ -588,8 +589,15 @@ pub fn Workspace(props: &mut WorkspaceProps, mut hooks: Hooks) -> impl Into<AnyE
                     View(height: Constraint::Length(1)) {
                         NativePane(kind: PaneKind::Header)
                     }
-                    View(height: Constraint::Min(0)) {
-                        NativePane(kind: PaneKind::Terminal)
+                    View(height: Constraint::Min(0), flex_direction: Direction::Horizontal) {
+                        if width >= 80 {
+                            View(width: Constraint::Length(25)) {
+                                NativePane(kind: PaneKind::AgentSidebar)
+                            }
+                        }
+                        View(width: Constraint::Min(0)) {
+                            NativePane(kind: PaneKind::Terminal)
+                        }
                     }
                     View(height: Constraint::Length(1)) {
                         NativePane(kind: PaneKind::Footer)
@@ -805,6 +813,7 @@ enum PaneKind {
     Terminal,
     MainTerminal,
     DetachedTerminal,
+    AgentSidebar,
     Divider,
     TerminalDivider,
     Footer,
@@ -824,6 +833,116 @@ struct NativePaneProps {
 /// area; drawing only updates viewport caches without scheduling another frame.
 /// A compact 2-column file overview: markers next to the existing position thumb.
 /// Only project known rows; no I/O or scanning occurs during drawing.
+fn draw_agent_sidebar(frame: &mut Frame<'_>, area: Rect, model: &mut App, p: Palette) {
+    use desktop::AgentAction;
+    if area.width < 2 || area.height == 0 {
+        return;
+    }
+    let body = Rect::new(area.x, area.y, area.width - 1, area.height);
+    for y in area.y..area.bottom() {
+        frame.render_widget(
+            Paragraph::new("│").style(Style::default().fg(p.border)),
+            Rect::new(body.right(), y, 1, 1),
+        );
+    }
+    let normal = Style::default().fg(p.fg_dim).bg(p.bg);
+    let hover = Style::default().fg(p.on_accent).bg(p.accent);
+    let row = |y: u16| Rect::new(body.x, body.y + y, body.width, 1);
+    let mut y = 0u16;
+    frame.render_widget(
+        Paragraph::new(" AGENT SESSIONS")
+            .style(Style::default().fg(p.fg).add_modifier(Modifier::BOLD)),
+        row(y),
+    );
+    y += 1;
+    for (action, label) in [
+        (AgentAction::NewAgent, " + New agent / profile"),
+        (AgentAction::NewShell, " + New shell"),
+    ] {
+        if y >= body.height {
+            return;
+        }
+        model
+            .agent_hits
+            .draw_text(frame, row(y), action, label, normal.fg(p.accent), hover);
+        y += 1;
+    }
+    let active = model.terminals.active.as_ref().map(|t| t.id);
+    let sessions: Vec<_> = model
+        .agent_session_ids()
+        .into_iter()
+        .filter_map(|id| {
+            let term = model.terminals.get(id)?;
+            Some((
+                id,
+                term.agent_name(),
+                term.draw_tab_title(),
+                term.ended.load(std::sync::atomic::Ordering::Acquire),
+            ))
+        })
+        .collect();
+    // Reserve room for the review link, with at most eight live sessions.
+    let limit = body.height.saturating_sub(3);
+    for agent in [true, false] {
+        if y >= limit {
+            break;
+        }
+        let title = if agent { " AGENTS" } else { " SHELLS" };
+        frame.render_widget(Paragraph::new(title).style(normal), row(y));
+        y += 1;
+        for (id, name, title, ended) in sessions
+            .iter()
+            .filter(|(_, name, _, _)| name.is_some() == agent)
+        {
+            if y >= limit {
+                break;
+            }
+            let label = format!(
+                " {} {} {}",
+                if *ended { "×" } else { "•" },
+                name.unwrap_or(title),
+                if *ended { "[Exited]" } else { "" }
+            );
+            let style = if active == Some(*id) {
+                Style::default()
+                    .fg(p.accent)
+                    .bg(p.selection)
+                    .add_modifier(Modifier::BOLD)
+            } else {
+                normal
+            };
+            model.agent_hits.draw_text(
+                frame,
+                row(y),
+                AgentAction::Select(*id),
+                &fit_label(&label, body.width as usize, true),
+                style,
+                hover,
+            );
+            y += 1;
+        }
+    }
+    if body.height >= 4 {
+        let status = model
+            .scm
+            .status()
+            .as_ref()
+            .map(|s| (s.unstaged.len(), s.staged.len()));
+        let label = status.map_or_else(
+            || " Review changes >".into(),
+            |(u, s)| format!(" Review changes ({u}/{s}) >"),
+        );
+        model.agent_hits.draw_text(
+            frame,
+            row(body.height - 2),
+            AgentAction::Review,
+            &fit_label(&label, body.width as usize, true),
+            normal.fg(p.accent),
+            hover,
+        );
+    }
+}
+
 fn overview_marker_y(row: usize, total: usize, height: usize) -> usize {
     if height <= 1 || total <= 1 {
         return 0;
@@ -944,6 +1063,7 @@ impl Component for NativePane {
                     | PaneKind::Terminal
                     | PaneKind::MainTerminal
                     | PaneKind::DetachedTerminal
+                    | PaneKind::AgentSidebar
                     | PaneKind::Divider
                     | PaneKind::TerminalDivider
                     | PaneKind::Footer
@@ -969,6 +1089,9 @@ impl Component for NativePane {
             PaneKind::Header => {
                 draw_workspace_header(drawer.frame, area, &mut model, self.palette);
                 model.layout_state.geometry.header = area;
+            }
+            PaneKind::AgentSidebar => {
+                draw_agent_sidebar(drawer.frame, area, &mut model, self.palette);
             }
             PaneKind::ActivityBar => {
                 activity_bar::draw_activity_bar(drawer.frame, area, &mut model, self.palette);

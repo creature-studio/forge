@@ -204,7 +204,11 @@ impl App {
                     action,
                     format!(
                         "{}{}",
-                        profile.name,
+                        if embedded_terminal::shell::agent_name(&profile.command).is_some() {
+                            format!("Agent · {}", profile.name)
+                        } else {
+                            profile.name.clone()
+                        },
                         if default.as_ref() == Some(&profile.id) {
                             " ✓"
                         } else {
@@ -321,7 +325,7 @@ impl App {
             let Some(tab) = self.terminals.take_saved(&root, index) else {
                 break;
             };
-            match self.restore_terminal_descriptor(&tab) {
+            match self.restore_terminal_descriptor(&tab, false) {
                 Ok(()) => restored += 1,
                 Err(_) => {
                     self.terminals.put_saved_back(&root, index, tab);
@@ -383,7 +387,7 @@ impl App {
                 let Some(tab) = self.terminals.take_saved(&root, index) else {
                     return;
                 };
-                let result = self.restore_terminal_descriptor(&tab);
+                let result = self.restore_terminal_descriptor(&tab, true);
                 if let Err(error) = result {
                     self.terminals.put_saved_back(&root, index, tab);
                     self.session.status = format!("Cannot restore terminal: {error}");
@@ -396,6 +400,7 @@ impl App {
     fn restore_terminal_descriptor(
         &mut self,
         tab: &embedded_terminal::RestorableTab,
+        explicit: bool,
     ) -> anyhow::Result<()> {
         let directory = tab.directory();
         anyhow::ensure!(
@@ -419,6 +424,13 @@ impl App {
         } else {
             None
         };
+        anyhow::ensure!(
+            explicit
+                || profile
+                    .as_ref()
+                    .is_none_or(|p| embedded_terminal::shell::agent_name(&p.command).is_none()),
+            "Agent profiles require explicit launch"
+        );
         anyhow::ensure!(
             self.open_terminal_with_history(
                 profile.as_ref(),
@@ -1650,6 +1662,7 @@ impl App {
             // reach the generic click/drag/selection router: after repeated
             // Esc the cursor moving must not silently switch pane or Activity.
             self.desktop_hits.hover_at(mouse.column, mouse.row);
+            self.agent_hits.hover_at(mouse.column, mouse.row);
             self.workspace_tab_hits.hover_at(mouse.column, mouse.row);
             self.layout_header_hits.hover_at(mouse.column, mouse.row);
             self.terminal_tab_hits.hover_at(mouse.column, mouse.row);
@@ -1682,6 +1695,14 @@ impl App {
         }
         let modal = self.modal_open();
         if !modal {
+            if self.agent_desktop() {
+                if let Some(action) = self.agent_hits.action_at(mouse.column, mouse.row) {
+                    if matches!(mouse.kind, MouseEventKind::Down(MouseButton::Left)) {
+                        self.handle_agent_action(action);
+                    }
+                    return;
+                }
+            }
             if let Some(target) = self.desktop_hits.action_at(mouse.column, mouse.row) {
                 if matches!(mouse.kind, MouseEventKind::Down(MouseButton::Left)) {
                     self.switch_desktop(target);

@@ -225,6 +225,7 @@ struct App {
     tab_interaction: tab_group::TabInteraction,
     desktop: desktop::DesktopState,
     desktop_hits: HoverTargets<desktop::Desktop>,
+    agent_hits: HoverTargets<desktop::AgentAction>,
     layout_header_hits: HoverTargets<layout_state::LayoutHeaderAction>,
     // Preserve the previous Files preview while the Git tab owns the viewer.
     // A directory selection must not initiate a new preview.
@@ -505,6 +506,7 @@ fn create_workspace_at(color_mode: ColorMode, cwd: PathBuf) -> App {
         tab_interaction: tab_group::TabInteraction::default(),
         desktop: desktop::DesktopState::default(),
         desktop_hits: HoverTargets::default(),
+        agent_hits: HoverTargets::default(),
         layout_header_hits: HoverTargets::default(),
         files_preview: None,
         session: SessionState {

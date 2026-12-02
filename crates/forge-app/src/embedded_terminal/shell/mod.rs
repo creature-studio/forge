@@ -55,6 +55,51 @@ impl ShellProfile {
         cmd
     }
 }
+/// Identify the explicitly launched executable, never its mutable OSC title.
+pub(crate) fn agent_name(command: &Path) -> Option<&'static str> {
+    let name = command.file_name()?.to_str()?.to_ascii_lowercase();
+    let name = name
+        .trim_end_matches(".exe")
+        .trim_end_matches(".cmd")
+        .trim_end_matches(".bat");
+    match name {
+        "codex" => Some("Codex"),
+        "claude" => Some("Claude Code"),
+        "opencode" => Some("OpenCode"),
+        _ => None,
+    }
+}
+
+/// Opt-in launches only. Discovery does not execute the CLI or change the
+/// default shell. Windows script shims are left to configured profiles.
+pub(crate) fn agent_profiles() -> Vec<ShellProfile> {
+    [
+        ("codex", "Codex"),
+        ("claude", "Claude Code"),
+        ("opencode", "OpenCode"),
+    ]
+    .into_iter()
+    .filter_map(|(command, name)| {
+        let path = find_exe(command).or_else(|| {
+            #[cfg(windows)]
+            {
+                find_exe(&format!("{command}.exe"))
+            }
+            #[cfg(not(windows))]
+            {
+                None
+            }
+        })?;
+        Some(ShellProfile::new(
+            format!("agent:{command}"),
+            name,
+            path,
+            &[],
+        ))
+    })
+    .collect()
+}
+
 fn find_exe(name: &str) -> Option<PathBuf> {
     let path = Path::new(name);
     if path.is_absolute() {
@@ -111,6 +156,11 @@ pub(crate) fn local_profiles(config: &TerminalConfig) -> Vec<ShellProfile> {
             profiles.push(profile);
         }
     }
+    for profile in agent_profiles() {
+        if !profiles.iter().any(|p| p.id == profile.id) {
+            profiles.push(profile);
+        }
+    }
     profiles
 }
 pub(crate) fn discover(config: &TerminalConfig) -> Vec<ShellProfile> {
@@ -146,12 +196,45 @@ pub(crate) fn resolve_default(
         }
         anyhow::bail!("Default shell profile '{id}' is unavailable; select another profile");
     }
-    Ok(profiles.first().cloned())
+    Ok(profiles
+        .iter()
+        .find(|p| agent_name(&p.command).is_none())
+        .cloned())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn agent_identity_depends_on_launch_executable_and_does_not_change_default_shell() {
+        assert_eq!(agent_name(Path::new("/usr/bin/codex")), Some("Codex"));
+        assert_eq!(agent_name(Path::new("claude.exe")), Some("Claude Code"));
+        assert_eq!(agent_name(Path::new("opencode")), Some("OpenCode"));
+        assert_eq!(agent_name(Path::new("bash")), None);
+        let agent = ShellProfile::new("agent:codex", "Codex", PathBuf::from("codex"), &[]);
+        let shell = ShellProfile::new("shell", "Shell", PathBuf::from("bash"), &[]);
+        assert_eq!(
+            resolve_default(&TerminalConfig::default(), &[agent.clone(), shell])
+                .unwrap()
+                .unwrap()
+                .id,
+            "shell"
+        );
+        assert!(
+            resolve_default(&TerminalConfig::default(), &[agent.clone()])
+                .unwrap()
+                .is_none()
+        );
+        let config = TerminalConfig {
+            default_profile: Some(agent.id.clone()),
+            ..TerminalConfig::default()
+        };
+        assert_eq!(
+            resolve_default(&config, &[agent]).unwrap().unwrap().id,
+            "agent:codex"
+        );
+    }
+
     #[test]
     fn profile_arguments_and_custom_defaults() {
         let config = TerminalConfig::default();

@@ -8,6 +8,14 @@ pub(super) enum Desktop {
     Agent,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum AgentAction {
+    Select(u64),
+    NewAgent,
+    NewShell,
+    Review,
+}
+
 #[derive(Clone, Copy)]
 pub(super) struct FilesPresentation {
     pub(super) terminal: Option<u64>,
@@ -83,6 +91,26 @@ impl App {
         }
     }
 
+    pub(super) fn handle_agent_action(&mut self, action: AgentAction) {
+        if !self.agent_desktop() || self.modal_open() {
+            return;
+        }
+        match action {
+            AgentAction::Select(id) => self.activate_terminal_tab(id),
+            AgentAction::NewAgent => self.open_shell_profiles(false),
+            AgentAction::NewShell => self.open_terminal_tab(),
+            AgentAction::Review => {
+                if self.write_busy() {
+                    return;
+                }
+                self.switch_desktop(Desktop::Files);
+                self.focus_workspace_input();
+                self.set_sidebar_visible(true);
+                self.enter_git_sidebar();
+            }
+        }
+    }
+
     pub(super) fn switch_desktop(&mut self, desktop: Desktop) {
         if self.active_desktop() == desktop {
             return;
@@ -106,6 +134,7 @@ impl App {
         self.workspace_tab_hits.clear();
         self.layout_header_hits.clear();
         self.desktop_hits.clear();
+        self.agent_hits.clear();
         self.activity_hits.clear();
         self.tab_interaction.clear_rendered();
         if desktop == Desktop::Agent {
