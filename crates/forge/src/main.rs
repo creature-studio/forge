@@ -1,5 +1,6 @@
 use clap::{Parser, Subcommand};
 
+mod runtime;
 mod update;
 
 /// High-performance terminal git + file manager.
@@ -28,6 +29,14 @@ struct Cli {
 
 #[derive(Debug, Subcommand)]
 enum Command {
+    /// Manage persistent terminal sessions (experimental).
+    Runtime {
+        #[command(subcommand)]
+        command: runtime::RuntimeCommand,
+    },
+    #[cfg(unix)]
+    #[command(name = "__runtime-host", hide = true)]
+    RuntimeHost { directory: std::path::PathBuf },
     /// Update Forge in place from the latest GitHub release.
     Update {
         /// Report whether a newer release exists without installing it.
@@ -45,6 +54,9 @@ fn main() -> anyhow::Result<()> {
     if let Some(command) = cli.command {
         return match command {
             Command::Update { check, force } => update::run(check, force),
+            Command::Runtime { command } => runtime::run(command),
+            #[cfg(unix)]
+            Command::RuntimeHost { directory } => forge_runtime::launcher::run_host(directory),
         };
     }
     forge_app::run_with_options(forge_app::RunOptions {

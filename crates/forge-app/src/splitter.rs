@@ -14,6 +14,7 @@ pub(super) enum Axis {
     Vertical,
     Horizontal,
     TerminalVertical,
+    GitHistory,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -34,6 +35,8 @@ impl SplitterState {
     fn hit(layout: &PaneLayout, sidebar_visible: bool, point: Position) -> Option<Axis> {
         if sidebar_visible && layout.sidebar_divider.contains(point) {
             Some(Axis::Vertical)
+        } else if sidebar_visible && layout.git_history_divider.contains(point) {
+            Some(Axis::GitHistory)
         } else if layout.terminal_divider.contains(point) {
             Some(
                 if layout.terminal_divider.width == 1 && layout.terminal_divider.height > 1 {
@@ -75,7 +78,7 @@ impl SplitterState {
         if let Some(axis) = self.active {
             let coordinate = match axis {
                 Axis::Vertical | Axis::TerminalVertical => event.column,
-                Axis::Horizontal => event.row,
+                Axis::Horizontal | Axis::GitHistory => event.row,
             };
             return match event.kind {
                 MouseEventKind::Drag(MouseButton::Left) => Gesture::Moved(axis, coordinate),
@@ -148,7 +151,7 @@ impl Splitter {
                     buffer.set_string(area.x, area.y + offset, symbol, style);
                 }
             }
-            Axis::Horizontal => {
+            Axis::Horizontal | Axis::GitHistory => {
                 for offset in 0..area.width {
                     buffer.set_string(area.x + offset, area.y, "─", style);
                 }

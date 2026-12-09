@@ -8,6 +8,7 @@ description = "Application state machine and event loop for forge"
 
 [dependencies]
 forge-model = { workspace = true }
+forge-runtime = { path = "../forge-runtime" }
 forge-ui = { workspace = true }
 forge-fs = { workspace = true }
 forge-git = { workspace = true }
@@ -19,13 +20,16 @@ tokio = { workspace = true }
 crossterm = { workspace = true, features = ["osc52"] }
 ratatui = { workspace = true }
 ratatui-kit = { workspace = true }
-arboard = { workspace = true }
+arboard = { workspace = true, features = ["image-data"] }
+image = { version = "=0.25.6", default-features = false, features = ["png"] }
+base64 = "0.22.1"
 notify = { workspace = true }
 unicode-width = { workspace = true }
 shell-words = { workspace = true }
 regex = { workspace = true }
+tracing = { workspace = true }
 portable-pty = "0.9.0"
-vt100 = "0.18.1"
+vt100 = { version = "0.18.1", features = ["snapshot"] }
 gethostname = "1.1.0"
 serde = { workspace = true }
 serde_json = { workspace = true }

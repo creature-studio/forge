@@ -65,6 +65,17 @@ inputs. A full quantitative FR-DP independence assessment is still open.
   active PTY receives input; hidden tabs remain alive. EmbeddedTerminal owns
   its visibility and focus setters. Workspace pane focus is the saved return
   target, not a competing PTY focus flag.
+- Terminal render snapshots are row-granular. vt100 (the parser model) owns a
+  per-row content stamp: any row mutation resets it, and it is assigned lazily
+  and uniquely, never serialized, and preserved when rows move (scroll, IL/DL,
+  scrollback viewing, clones). EmbeddedTerminal's `snapshot` module owns only
+  the committed copy the renderer reads: unchanged rows keep their cells, moved
+  rows are moved, only new content is cloned under the parser lock. Stamps are
+  read-only identities, so the renderer cannot write parser state, and the
+  PTY wire protocol, DECSET 2026 gating, frozen selection and checkpoint
+  format are unchanged. Stamping is conservative (a rewrite with an identical
+  value still counts as a change); a missed stamp reset would show as stale
+  rows, which the randomized full-snapshot equivalence test guards.
 - LayoutState owns size preferences and computes an immutable PanePlan. Its
   resize methods do not have access to App, Git, file I/O or PTY sessions.
 - InputContext resolves key ownership from a snapshot, while App adapts actual
@@ -98,6 +109,11 @@ inputs. A full quantitative FR-DP independence assessment is still open.
 - ScmState owns Git sidebar row selection, ancestor expansion and asynchronous
   stage/unstage transfer reconciliation. It accepts a borrowed history view
   and compact-folder preference, not App or file/terminal state.
+- PathPicker owns directory navigation, selection mode and visibility/filter policy.
+  The tools panel schedules one directory read at a time and drops cancelled
+  results when the picker changes location or closes. Filtering operates on
+  the loaded snapshot. Browsing does not switch the workspace or change its
+  Git/terminal state; App commits the chosen path through workspace navigation.
 - NavigationState owns an atomic path/line/focus request and per-worktree
   navigation snapshots. Unrelated completions cannot consume that request;
   workspace switches clear pending navigation. An explicit file selection
@@ -354,3 +370,27 @@ debug build and all six isolated real-terminal smoke scripts passed. The
 five-row control submatrix above has representative regression evidence, not
 exhaustive FR-DP certification. The original full-matrix, large-repository
 performance, legacy PTY, and cross-platform limitations remain.
+
+### Agent awareness and session navigation
+
+- FR: expose advisory Agent activity and unread completion without changing input ownership. DP: cached, per-session screen observations plus independently configured detection rules. No lifecycle inference modifies PTY, Git or file state. A committed parser revision is the only screen sampling trigger; visibility acknowledges Done.
+- FR: select an existing session across workspaces. DP: the existing tool panel projects stable session IDs and workspace identity; activation uses the existing workspace switch and terminal focus paths. Search never launches, reorders or migrates sessions. Status is advisory and does not authorize actions.
+
+### Agent lifecycle and grouping boundaries
+
+- TerminalSessions owns PTY identities, attachment references, workspace-scoped group records and selected rank. A group has a persisted monotonically allocated ID, rank, name and collapsed flag; its position is independent of member availability. The sidebar projects group, live-session and saved-record blocks. Empty and populated groups use the same drag and menu targets. Explicit placement changes reflow ranks without changing process ownership. Old name-based group snapshots migrate on load; member metadata still carries the group name for compatibility, so renames update attached and saved members together.
+- Restart/duplicate resolve a saved profile against current configuration. Restart first creates a replacement, then separately confirms termination of the original. If the replacement is observed exited/disconnected, keep the original. Cancel keeps both. Process creation is not Agent readiness. No saved command, input or conversation is replayed.
+- Profile discovery retains its scoped group destination and anchor. A workspace change or removed group invalidates that launch target.
+- Agent awareness distinguishes native OSC reports from screen inference and records monotonic observation timestamps on samples, without a timer. Unknown is not Idle. Details are a snapshot, not an asserted task runtime.
+
+- Runtime launch capacity distinguishes a fully exited PTY (both EOF and known exit status) from a live session. It retains up to 80 total sessions, at most 16 live; no archive is silently evicted. Explicit archive close releases its registry entry. Older running daemons retain their own capacity until intentionally restarted.
+
+### Dynamic terminal colors
+- FR: apply child-requested colors without affecting another session or Forge chrome. DP: one session-local TerminalColors state in the VT callbacks, shared protocol implementation in forge-runtime; the frontend snapshot projects the committed state, preserving SGR indices and explicit RGB in the grid.
+- FR: answer color queries exactly once and preserve overrides on reconnect. DP: PTY owner replies via the existing ordered input queue; checkpoint includes palette, and the attached frontend never replies to replayed queries. Unmodified host colors are approximated only for queries when host palette is unavailable, not forced on rendering.
+
+- Connection health is independent of child exit and Agent activity. A disconnected attachment preserves the title, rejects input and presents an explicit reconnect operation. Reconnect releases the old attachment and uses the original runtime ID; failure preserves a saved descriptor and never launches a substitute.
+- Launch admission counts this frontend's native live PTYs plus live sessions in the shared Runtime registry. Reattaching an existing process does not consume an additional process slot. The Runtime independently enforces its hard resource ceiling. The frontend count is not an atomic global reservation across multiple clients.
+- Workspace save failures persist independently of transient action feedback until a subsequent successful save. Under the workspace writer lease, identical serialized snapshots skip disk replacement. Snapshot generation and changed-file writes remain synchronous.
+
+- FR: relay a user-initiated external paste into exactly the selected Agent. DP: outer paste state owns its password, deadline, MIME, and correlated request id; the existing inner clipboard bridge owns the one-use Agent grant. Outer OSC response is a typed event, not ordinary keys. Remotode remains a transparent PTY transport; no file upload, shared clipboard store or new runtime service.

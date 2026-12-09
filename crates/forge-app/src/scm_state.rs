@@ -16,6 +16,9 @@ pub(super) struct ScmState {
     pub(super) branch: String,
     pub(super) scm_selected: usize,
     pub(super) scroll_scm: usize,
+    pub(super) history_scroll: usize,
+    pub(super) history_sticky: Vec<usize>,
+    pub(super) changes_percent: u16,
     pub(super) follow_selection: bool,
     /// When a whole file moves between Changes and Staged, follow its path
     /// after the asynchronous Git snapshot, not the old numeric row index.
@@ -39,6 +42,8 @@ pub(super) struct ScmNavigation {
     unstaged: HashSet<String>,
     selected: usize,
     scroll: usize,
+    history_scroll: usize,
+    changes_percent: u16,
 }
 
 impl ScmState {
@@ -49,6 +54,9 @@ impl ScmState {
             branch: String::new(),
             scm_selected: 0,
             scroll_scm: 0,
+            history_scroll: 0,
+            history_sticky: Vec::new(),
+            changes_percent: 60,
             follow_selection: true,
             pending_transfer: None,
             last_scm_click: None,
@@ -120,6 +128,8 @@ impl ScmState {
             unstaged: self.scm_expanded_unstaged.clone(),
             selected: self.scm_selected,
             scroll: self.scroll_scm,
+            history_scroll: self.history_scroll,
+            changes_percent: self.changes_percent,
         }
     }
 
@@ -128,6 +138,9 @@ impl ScmState {
         self.scm_expanded_unstaged = restore.map(|n| n.unstaged.clone()).unwrap_or_default();
         self.scm_selected = restore.map_or(0, |n| n.selected);
         self.scroll_scm = restore.map_or(0, |n| n.scroll);
+        self.history_scroll = restore.map_or(0, |n| n.history_scroll);
+        self.changes_percent = restore.map_or(60, |n| n.changes_percent);
+        self.history_sticky.clear();
         self.follow_selection = true;
         self.sticky_headers.clear();
         self.last_scm_click = None;

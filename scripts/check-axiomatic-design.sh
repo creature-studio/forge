@@ -15,7 +15,7 @@ cargo test --workspace --quiet >"$scratch/unit.log" 2>&1 || { cat "$scratch/unit
 awk '/^test result:/{passed+=$4; failed+=$6; ignored+=$8} END {printf "Unit: %d passed, %d failed, %d ignored\n",passed,failed,ignored}' "$scratch/unit.log"
 cargo build -p forge --quiet
 echo 'Build: PASS'
-for script in smoke-embedded-terminal smoke-axiomatic-design smoke-git-stage-selection smoke-open-file-reveal smoke-compact-folders smoke-preview-selection smoke-workspace-restore smoke-user-directory smoke-terminal-panel-restore smoke-recovery-edges smoke-settings-panel smoke-keybindings; do
+for script in smoke-embedded-terminal smoke-axiomatic-design smoke-git-stage-selection smoke-open-file-reveal smoke-compact-folders smoke-preview-selection smoke-workspace-restore smoke-user-directory smoke-terminal-panel-restore smoke-recovery-edges smoke-settings-panel smoke-keybindings smoke-path-picker smoke-agent-desktop smoke-agent-lifecycle; do
     echo "Running $script"
     if timeout 90s python3 "scripts/$script.py" >"$scratch/$script.log" 2>&1; then
         grep '^PASS' "$scratch/$script.log"

@@ -223,7 +223,7 @@ fn markdown_fixture(root: &Path) -> App {
 }
 
 #[tokio::test]
-async fn footer_git_chip_shows_upstream_counts_and_opens_sync_panel() {
+async fn footer_git_chip_shows_upstream_counts_and_opens_independent_panels() {
     let dir = tempfile::tempdir().unwrap();
     let mut app = fixture(dir.path());
     app.scm
@@ -234,7 +234,7 @@ async fn footer_git_chip_shows_upstream_counts_and_opens_sync_panel() {
     for width in [100u16, 55, 35] {
         let mut terminal =
             ratatui::Terminal::new(ratatui::backend::TestBackend::new(width, 12)).unwrap();
-        let mut hitbox = Rect::default();
+        let mut hitbox = (Rect::default(), Rect::default());
         terminal
             .draw(|frame| {
                 hitbox = draw_workspace_footer(
@@ -245,9 +245,14 @@ async fn footer_git_chip_shows_upstream_counts_and_opens_sync_panel() {
                 );
             })
             .unwrap();
-        assert!(hitbox.width > 0);
-        assert!(hitbox.right() <= width);
-        assert_eq!(hitbox.y, 11);
+        let (branch, sync) = hitbox;
+        assert!(branch.width > 0 && sync.width > 0);
+        assert_eq!(branch.right(), sync.x);
+        assert!(sync.right() <= width);
+        assert_eq!(branch.y, 11);
+        assert_eq!(sync.y, 11);
+        app.layout_state.geometry.git_branch_status = branch;
+        app.layout_state.geometry.git_sync_status = sync;
         let line = (0..width)
             .map(|x| terminal.backend().buffer()[(x, 11)].symbol())
             .collect::<String>();
@@ -267,11 +272,24 @@ async fn footer_git_chip_shows_upstream_counts_and_opens_sync_panel() {
             .collect::<String>(),
         " ⎇ dev ↓0 ↑1 ↻ "
     );
-    app.layout_state.geometry.git_sync_status = Rect::new(0, 11, chip.1 as u16, 1);
+    let branch = app.layout_state.geometry.git_branch_status;
+    let sync = app.layout_state.geometry.git_sync_status;
     app.handle_mouse_content(MouseEvent {
         kind: MouseEventKind::Down(MouseButton::Left),
-        column: 5,
-        row: 11,
+        column: branch.right() - 1,
+        row: branch.y,
+        modifiers: KeyModifiers::NONE,
+    });
+    assert!(matches!(
+        app.tools.panel.as_ref().map(|p| &p.kind),
+        Some(tools::PanelKind::Git(forge_git::GitQuery::Branches))
+    ));
+    assert!(app.scm.pending_write.is_none());
+    app.close_tools();
+    app.handle_mouse_content(MouseEvent {
+        kind: MouseEventKind::Down(MouseButton::Left),
+        column: sync.x,
+        row: sync.y,
         modifiers: KeyModifiers::NONE,
     });
     assert!(matches!(
@@ -1111,7 +1129,7 @@ async fn files_and_git_keep_separate_previews_without_rendering_directory_detail
 }
 
 #[tokio::test]
-async fn agent_sidebar_scrolls_to_all_sessions_and_keeps_stable_numbers() {
+async fn agent_sidebar_scrolls_to_all_sessions_without_visible_numbers() {
     let dir = tempfile::tempdir().unwrap();
     let mut app = fixture(dir.path());
     for _ in 0..5 {
@@ -1133,20 +1151,227 @@ async fn agent_sidebar_scrolls_to_all_sessions_and_keeps_stable_numbers() {
         .iter()
         .any(|(_, action)| *action == desktop::AgentAction::Select(last)));
     assert!(app.desktop.agent_list_offset > 0);
-    assert!(text(terminal.backend().buffer()).contains(&format!("#{last}")));
+    assert!(!text(terminal.backend().buffer()).contains(&format!("#{last}")));
     let area = app.desktop.agent_list_area;
-    app.handle_mouse(MouseEvent {
-        kind: MouseEventKind::ScrollUp,
-        column: area.x,
-        row: area.y,
-        modifiers: KeyModifiers::NONE,
-    });
+    for _ in 0..4 {
+        app.handle_mouse(MouseEvent {
+            kind: MouseEventKind::ScrollUp,
+            column: area.x,
+            row: area.y,
+            modifiers: KeyModifiers::NONE,
+        });
+    }
     paint(&mut terminal, &mut app);
     assert!(app
         .agent_hits
         .iter()
         .any(|(_, action)| *action == desktop::AgentAction::Select(first)));
     assert_eq!(app.terminals.active.as_ref().unwrap().id, last);
+}
+
+#[tokio::test]
+async fn agent_hover_highlights_both_session_rows_and_only_that_session() {
+    use desktop::AgentAction;
+
+    let dir = tempfile::tempdir().unwrap();
+    let mut app = fixture(dir.path());
+    app.open_terminal_tab();
+    app.open_terminal_tab();
+    let ids = app.agent_session_ids();
+    let [first, second] = ids[..] else {
+        panic!("expected two sessions");
+    };
+    assert!(app.rename_agent_session(first, "First task"));
+    assert!(app.rename_agent_session(second, "Second task"));
+    let palette = workspace_palette();
+    let mut terminal = ratatui::Terminal::new(ratatui::backend::TestBackend::new(32, 16)).unwrap();
+    let paint = |terminal: &mut ratatui::Terminal<ratatui::backend::TestBackend>, app: &mut App| {
+        app.agent_hits.clear();
+        terminal
+            .draw(|f| draw_agent_sidebar(f, Rect::new(0, 0, 25, 16), app, workspace_palette()))
+            .unwrap();
+    };
+    paint(&mut terminal, &mut app);
+    let regions = |app: &App, id| {
+        app.agent_hits
+            .iter()
+            .filter_map(|(rect, action)| (*action == AgentAction::Select(id)).then_some(*rect))
+            .collect::<Vec<_>>()
+    };
+    let first_rows = regions(&app, first);
+    let second_rows = regions(&app, second);
+    assert_eq!(first_rows.len(), 2);
+    assert_eq!(second_rows.len(), 2);
+    for hovered in &first_rows {
+        app.agent_hits.hover_at(hovered.x + 3, hovered.y);
+        paint(&mut terminal, &mut app);
+        let buf = terminal.backend().buffer();
+        for rect in &first_rows {
+            assert_eq!(buf[(rect.x + 3, rect.y)].bg, agent_hover_surface(palette));
+            assert!(!buf[(rect.x + 3, rect.y)]
+                .modifier
+                .contains(Modifier::UNDERLINED));
+            assert_eq!(
+                app.agent_hits.action_at(rect.x + 3, rect.y),
+                Some(AgentAction::Select(first))
+            );
+        }
+        for rect in &second_rows {
+            assert_eq!(buf[(rect.x + 3, rect.y)].bg, palette.selection);
+        }
+    }
+    app.agent_hits.clear_hover();
+    paint(&mut terminal, &mut app);
+    for rect in &first_rows {
+        assert_eq!(
+            terminal.backend().buffer()[(rect.x + 3, rect.y)].bg,
+            palette.bg
+        );
+    }
+    assert_eq!(app.terminals.active.as_ref().unwrap().id, second);
+}
+
+#[tokio::test]
+async fn agent_manual_order_and_groups_survive_explicit_restore() {
+    use desktop::AgentAction;
+    let dir = tempfile::tempdir().unwrap();
+    let root = terminal_sessions::TerminalSessions::root_key(dir.path());
+    let mut app = fixture(&root);
+    app.workspace_storage = None;
+    for name in ["First session", "Second session", "Third session"] {
+        app.open_terminal_tab();
+        app.terminals.active.as_mut().unwrap().name = name.into();
+    }
+    let ids = app.agent_session_ids();
+    let (a, b, c) = (ids[0], ids[1], ids[2]);
+    app.activate_terminal_tab(a);
+    assert_eq!(app.agent_session_ids(), [a, b, c]);
+    let mut terminal = ratatui::Terminal::new(ratatui::backend::TestBackend::new(100, 25)).unwrap();
+    let paint = |terminal: &mut ratatui::Terminal<ratatui::backend::TestBackend>, app: &mut App| {
+        app.agent_hits.clear();
+        terminal
+            .draw(|f| draw_agent_sidebar(f, Rect::new(0, 0, 25, 25), app, workspace_palette()))
+            .unwrap();
+    };
+    paint(&mut terminal, &mut app);
+    let at = |app: &App, action: AgentAction| {
+        app.agent_hits.iter().find(|(_, a)| *a == action).unwrap().0
+    };
+    let src = at(&app, AgentAction::Select(c));
+    let dst = at(&app, AgentAction::Select(a));
+    for (kind, r) in [
+        (MouseEventKind::Down(MouseButton::Left), src),
+        (MouseEventKind::Drag(MouseButton::Left), dst),
+        (MouseEventKind::Up(MouseButton::Left), dst),
+    ] {
+        app.handle_mouse(MouseEvent {
+            kind,
+            column: r.x + 3,
+            row: r.y,
+            modifiers: KeyModifiers::NONE,
+        });
+    }
+    assert_eq!(app.agent_session_ids(), [c, a, b]);
+    paint(&mut terminal, &mut app);
+    let r = at(&app, AgentAction::Select(a));
+    app.handle_mouse(MouseEvent {
+        kind: MouseEventKind::Down(MouseButton::Right),
+        column: r.x + 3,
+        row: r.y,
+        modifiers: KeyModifiers::NONE,
+    });
+    assert!(
+        matches!(app.session.context_menu.as_ref().unwrap().target, forge_ui::ContextTarget::AgentSession {id,group:false} if id == a)
+    );
+    app.apply_context_action(ContextAction::SessionGroup);
+    app.submit_prompt(tools::PromptAction::SessionGroup(a), "Review".into());
+    let review = app.terminals.group_id(&root, "Review").unwrap();
+    paint(&mut terminal, &mut app);
+    let src = at(&app, AgentAction::Select(b));
+    let dst = at(&app, AgentAction::Group(review));
+    for (kind, r) in [
+        (MouseEventKind::Down(MouseButton::Left), src),
+        (MouseEventKind::Drag(MouseButton::Left), dst),
+        (MouseEventKind::Up(MouseButton::Left), dst),
+    ] {
+        app.handle_mouse(MouseEvent {
+            kind,
+            column: r.x + 3,
+            row: r.y,
+            modifiers: KeyModifiers::NONE,
+        });
+    }
+    assert_eq!(
+        app.terminals.get(b).unwrap().sidebar_group.as_deref(),
+        Some("Review")
+    );
+    assert_eq!(app.agent_session_ids(), [c, a, b]);
+    paint(&mut terminal, &mut app);
+    let r = at(&app, AgentAction::Group(review));
+    app.handle_mouse(MouseEvent {
+        kind: MouseEventKind::Down(MouseButton::Right),
+        column: r.x + 3,
+        row: r.y,
+        modifiers: KeyModifiers::NONE,
+    });
+    app.apply_context_action(ContextAction::RenameSessionGroup);
+    app.submit_prompt(
+        tools::PromptAction::RenameSessionGroup {
+            root: root.clone(),
+            id: review,
+        },
+        "Work".into(),
+    );
+    app.handle_agent_action(AgentAction::Group(review));
+    paint(&mut terminal, &mut app);
+    assert!(app.terminals.collapsed(&root, "Work"));
+    assert!(!app
+        .agent_hits
+        .iter()
+        .any(|(_, action)| matches!(action, AgentAction::Select(id) if *id==a || *id==b)));
+    let snapshot = app.terminals.snapshot_groups(false).remove(&root).unwrap();
+    assert_eq!(
+        snapshot
+            .tabs
+            .iter()
+            .map(|t| t.label.as_str())
+            .collect::<Vec<_>>(),
+        ["Third session", "First session", "Second session"]
+    );
+    let snapshot: terminal_sessions::RestorableGroup =
+        serde_json::from_str(&serde_json::to_string(&snapshot).unwrap()).unwrap();
+    assert!(snapshot.collapsed_groups.contains("Work"));
+    let mut restored = fixture(&root);
+    restored.workspace_storage = None;
+    restored.terminals.restore_descriptors(&root, snapshot);
+    restored.switch_desktop(desktop::Desktop::Agent);
+    // Restore in reverse order. Stable placement comes from the saved
+    // descriptor, not from the new runtime id or activation order.
+    for i in [2, 1, 0] {
+        restored.apply_saved_terminal_action(root.clone(), ContextAction::RestoreTerminal(i));
+    }
+    let ids = restored.agent_session_ids();
+    assert_eq!(ids.len(), 3);
+    assert_eq!(
+        ids.iter()
+            .map(|id| restored
+                .terminals
+                .get(*id)
+                .unwrap()
+                .sidebar_group
+                .as_deref())
+            .collect::<Vec<_>>(),
+        [None, Some("Work"), Some("Work")]
+    );
+    assert!(restored.terminals.collapsed(&root, "Work"));
+    assert_eq!(
+        ids.iter()
+            .map(|id| restored.terminals.get(*id).unwrap().sidebar_rank.unwrap())
+            .collect::<Vec<_>>(),
+        [0, 1, 2]
+    );
+    restored.open_terminal_tab();
+    assert_eq!(&restored.agent_session_ids()[..3], &ids);
 }
 
 #[tokio::test]
@@ -2020,4 +2245,1052 @@ async fn scrollbar_thumb_highlights_only_hovered_or_captured_lane() {
     assert_eq!(thumb(&app), palette.fg);
     app.scrollbar_drag = None;
     assert_eq!(thumb(&app), palette.fg_dim);
+}
+
+#[test]
+fn git_sidebar_regions_are_disjoint_and_history_title_stays_visible() {
+    for height in 1..40 {
+        let area = Rect::new(4, 2, 30, height);
+        let (top, divider, title, body) = git_sidebar_regions(area, true, true, 60);
+        assert_eq!(
+            top.height + divider.height + title.height + body.height,
+            height
+        );
+        assert_eq!(title.height, 1);
+        assert_eq!(top.bottom() + divider.height, title.y);
+        assert_eq!(title.bottom(), body.y);
+        assert_eq!(body.bottom(), area.bottom());
+        let (collapsed, divider, title, body) = git_sidebar_regions(area, true, false, 60);
+        assert_eq!(collapsed.height, height - 1);
+        assert_eq!(title.bottom(), area.bottom());
+        assert_eq!(divider.height, 0);
+        assert_eq!(body.height, 0);
+    }
+    let area = Rect::new(4, 2, 30, 30);
+    assert!(
+        git_sidebar_regions(area, true, true, 70).0.height
+            > git_sidebar_regions(area, true, true, 30).0.height
+    );
+}
+
+#[tokio::test]
+async fn git_history_is_visible_below_long_changes_and_scrolls_independently() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut app = fixture(dir.path());
+    let mut snapshot = StatusSnapshot::new(dir.path().to_owned());
+    for i in 0..80 {
+        snapshot.push_change(
+            format!("change-{i:03}.rs"),
+            forge_model::GitStatus::Modified,
+            DiffSide::Unstaged,
+        );
+    }
+    snapshot.finish();
+    app.scm.set_status(Some(snapshot));
+    app.session.activity = ActivityTab::Git;
+    app.history.set_expanded(true);
+    app.history.seed(
+        (0..40)
+            .map(|i| forge_git::GraphCommit {
+                id: format!("{i:040x}"),
+                short: format!("{i:07x}"),
+                parents: Vec::new(),
+                refs: Vec::new(),
+                author: "test".into(),
+                time: 1_700_000_000,
+                subject: format!("commit-{i:03}"),
+            })
+            .collect(),
+    );
+    app.scm.follow_selection = false;
+    app.scm.scroll_scm = 20;
+    app.scm.history_scroll = 15;
+    let screen = text(&render_frames(
+        element!(Workspace(initial: Some(app))),
+        140,
+        32,
+        3,
+    ));
+    assert!(screen.contains("HISTORY (40)"), "{screen}");
+    assert!(screen.contains("commit-015"), "{screen}");
+    assert!(!screen.contains("commit-000"), "{screen}");
+    assert!(
+        screen.contains("change-019.rs") || screen.contains("change-020.rs"),
+        "{screen}"
+    );
+}
+
+#[tokio::test]
+async fn path_picker_mouse_selects_and_opens_without_shortcuts() {
+    let dir = tempfile::tempdir().unwrap();
+    let child = dir.path().join("project");
+    std::fs::create_dir(&child).unwrap();
+    let mut app = fixture(dir.path());
+    app.open_tools(tools::PanelKind::Workspaces);
+    app.handle_tools_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+    for _ in 0..100 {
+        app.poll_tools();
+        if app.tools.panel.as_ref().is_some_and(|p| {
+            p.rows
+                .iter()
+                .any(|r| matches!(&r.value, tools::RowValue::BrowsePath(path) if path == &child))
+        }) {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    let mut term = ratatui::Terminal::new(ratatui::backend::TestBackend::new(90, 25)).unwrap();
+    let paint = |term: &mut ratatui::Terminal<ratatui::backend::TestBackend>, app: &mut App| {
+        term.draw(|f| draw_tools(f, Rect::new(4, 3, 82, 19), app, workspace_palette()))
+            .unwrap();
+    };
+    let click = |app: &mut App, rect: Rect| {
+        app.handle_tools_mouse(MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Left),
+            column: rect.x,
+            row: rect.y,
+            modifiers: KeyModifiers::NONE,
+        });
+    };
+    paint(&mut term, &mut app);
+    let p = app.tools.panel.as_ref().unwrap();
+    let index = p
+        .rows
+        .iter()
+        .position(|r| matches!(&r.value, tools::RowValue::BrowsePath(path) if path == &child))
+        .unwrap();
+    let row = Rect::new(p.list_area.x, p.list_area.y + index as u16, 1, 1);
+    click(&mut app, row);
+    assert_eq!(app.files.root(), dir.path());
+    assert_eq!(
+        App::picker_target(app.tools.panel.as_ref().unwrap()),
+        Some(child.clone())
+    );
+    paint(&mut term, &mut app);
+    let open = app
+        .tools
+        .panel
+        .as_ref()
+        .unwrap()
+        .picker_hits
+        .iter()
+        .find(|(_, a)| matches!(a, tools::PickerAction::Open))
+        .unwrap()
+        .0;
+    click(&mut app, open);
+    assert!(app.tools.panel.is_none());
+    assert_eq!(app.files.root(), child.canonicalize().unwrap());
+}
+
+#[tokio::test]
+async fn path_picker_never_paints_outside_its_modal() {
+    let dir = tempfile::tempdir().unwrap();
+    for index in 0..28 {
+        std::fs::create_dir(dir.path().join(format!("项目-{index:02}"))).unwrap();
+    }
+    let mut app = fixture(dir.path());
+    app.open_tools(tools::PanelKind::Workspaces);
+    app.handle_tools_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+    for _ in 0..100 {
+        app.poll_tools();
+        if app.tools.panel.as_ref().is_some_and(|p| p.rows.len() == 28) {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    assert_eq!(app.tools.panel.as_ref().unwrap().rows.len(), 28);
+    let bounds = Rect::new(0, 0, 158, 47);
+    let mut term = ratatui::Terminal::new(ratatui::backend::TestBackend::new(
+        bounds.width,
+        bounds.height,
+    ))
+    .unwrap();
+    let backdrop = Style::default().fg(Color::Green).bg(Color::Blue);
+    let sentinel = "x".repeat(bounds.width as usize);
+    let mut expected = ratatui::buffer::Buffer::empty(bounds);
+    for y in 0..bounds.height {
+        expected.set_stringn(0, y, &sentinel, bounds.width as usize, backdrop);
+    }
+    for area in [
+        Rect::new(38, 12, 82, 24),
+        Rect::new(38, 15, 82, 19),
+        Rect::new(50, 16, 45, 16),
+        Rect::new(60, 17, 24, 10),
+    ] {
+        for step in 0..5 {
+            app.handle_tools_key(KeyEvent::new(KeyCode::Down, KeyModifiers::NONE));
+            app.scrollbar_pointer = Some(ratatui::layout::Position::new(
+                if step % 2 == 0 { area.x + 2 } else { 2 },
+                area.y + 2,
+            ));
+            term.draw(|frame| {
+                for y in 0..bounds.height {
+                    frame.buffer_mut().set_stringn(
+                        0,
+                        y,
+                        &sentinel,
+                        bounds.width as usize,
+                        backdrop,
+                    );
+                }
+                draw_tools(frame, area, &mut app, workspace_palette());
+            })
+            .unwrap();
+            let actual = term.backend().buffer();
+            for y in 0..bounds.height {
+                for x in 0..bounds.width {
+                    if !area.contains(ratatui::layout::Position::new(x, y)) {
+                        assert_eq!(
+                            actual[(x, y)],
+                            expected[(x, y)],
+                            "modal {area:?} changed cell {x},{y}, step {step}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn workspaces_dialog_renders_compact_structured_rows_without_duplicate_hints() {
+    let dir = tempfile::tempdir().unwrap();
+    let project = dir.path().join("forge-demo");
+    std::fs::create_dir(&project).unwrap();
+    let mut app = fixture(&project);
+    app.open_tools(tools::PanelKind::Workspaces);
+    let size = dialog::DialogSize::tools(app.tools.panel.as_ref().unwrap(), (120, 32));
+    assert_eq!(size.width, 76);
+    assert_eq!(size.height, 7);
+
+    let area = Rect::new(10, 4, size.width, size.height);
+    let mut term = ratatui::Terminal::new(ratatui::backend::TestBackend::new(120, 32)).unwrap();
+    term.draw(|f| draw_tools(f, area, &mut app, workspace_palette()))
+        .unwrap();
+    let buf = term.backend().buffer();
+    assert_eq!(buf[(area.x, area.y)].symbol(), "╭");
+    assert_eq!(buf[(area.right() - 1, area.y)].symbol(), "╮");
+    assert_eq!(buf[(area.x, area.bottom() - 1)].symbol(), "╰");
+    assert_eq!(buf[(area.right() - 1, area.bottom() - 1)].symbol(), "╯");
+    // Hairline divider immediately beneath the filter bar (no empty gap rows).
+    assert_eq!(buf[(area.x + 1, area.y + 2)].symbol(), "─");
+
+    let screen: String = buf.content().iter().map(|cell| cell.symbol()).collect();
+    assert!(screen.contains("Workspaces"), "{screen}");
+    assert!(screen.contains("Filter workspaces…"), "{screen}");
+    assert!(screen.contains("1 recent"), "{screen}");
+    assert!(screen.contains("+ Open Folder…"), "{screen}");
+    assert!(screen.contains("forge-demo"), "{screen}");
+    assert!(screen.contains("current"), "{screen}");
+    assert!(screen.contains("Browse"), "{screen}");
+    assert!(
+        !screen.contains("Enter open/switch"),
+        "must not duplicate inner detail hint: {screen}"
+    );
+
+    // Clicking the workspace row selects it via panel.list_area.
+    let list_area = app.tools.panel.as_ref().unwrap().list_area;
+    assert_eq!(list_area.y, area.y + 3);
+    assert_eq!(list_area.height, 2);
+    app.handle_tools_mouse(MouseEvent {
+        kind: MouseEventKind::Down(MouseButton::Left),
+        column: list_area.x + 2,
+        row: list_area.y + 1,
+        modifiers: KeyModifiers::NONE,
+    });
+    assert_eq!(app.tools.panel.as_ref().unwrap().selected, 1);
+
+    // Non-matching filter shows empty-state notice below Open Folder….
+    for ch in "zzzz-no-match".chars() {
+        app.handle_tools_key(KeyEvent::new(KeyCode::Char(ch), KeyModifiers::NONE));
+    }
+    term.draw(|f| draw_tools(f, area, &mut app, workspace_palette()))
+        .unwrap();
+    let filtered: String = term
+        .backend()
+        .buffer()
+        .content()
+        .iter()
+        .map(|cell| cell.symbol())
+        .collect();
+    assert!(
+        filtered.contains("No matching recent workspaces"),
+        "{filtered}"
+    );
+}
+
+#[tokio::test]
+async fn workspaces_dialog_never_paints_outside_its_modal_across_sizes() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut app = fixture(dir.path());
+    app.config.recent_workspaces = (0..18)
+        .map(|i| {
+            dir.path()
+                .join(format!("很长的工作区目录-{i:02}/nested/subproject-{i:02}"))
+        })
+        .collect();
+    app.open_tools(tools::PanelKind::Workspaces);
+
+    let bounds = Rect::new(0, 0, 110, 30);
+    let mut term = ratatui::Terminal::new(ratatui::backend::TestBackend::new(
+        bounds.width,
+        bounds.height,
+    ))
+    .unwrap();
+    let backdrop = Style::default().fg(Color::Green).bg(Color::Blue);
+    let sentinel = "x".repeat(bounds.width as usize);
+    let mut expected = ratatui::buffer::Buffer::empty(bounds);
+    for y in 0..bounds.height {
+        expected.set_stringn(0, y, &sentinel, bounds.width as usize, backdrop);
+    }
+
+    for area in [
+        Rect::new(17, 6, 76, 18),
+        Rect::new(20, 8, 42, 10),
+        Rect::new(25, 10, 22, 6),
+        Rect::new(30, 12, 10, 4),
+    ] {
+        for step in 0..4 {
+            app.handle_tools_key(KeyEvent::new(KeyCode::Down, KeyModifiers::NONE));
+            term.draw(|frame| {
+                for y in 0..bounds.height {
+                    frame.buffer_mut().set_stringn(
+                        0,
+                        y,
+                        &sentinel,
+                        bounds.width as usize,
+                        backdrop,
+                    );
+                }
+                draw_tools(frame, area, &mut app, workspace_palette());
+            })
+            .unwrap();
+            let actual = term.backend().buffer();
+            for y in 0..bounds.height {
+                for x in 0..bounds.width {
+                    if !area.contains(ratatui::layout::Position::new(x, y)) {
+                        assert_eq!(
+                            actual[(x, y)],
+                            expected[(x, y)],
+                            "modal {area:?} changed cell {x},{y}, step {step}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn agent_group_menu_has_complete_safe_actions() {
+    use desktop::AgentAction;
+    let dir = tempfile::tempdir().unwrap();
+    let root = terminal_sessions::TerminalSessions::root_key(dir.path());
+    let mut app = fixture(&root);
+    app.workspace_storage = None;
+    for _ in 0..4 {
+        app.open_terminal_tab();
+    }
+    let ids = app.agent_session_ids();
+    let (a, b, c, d) = (ids[0], ids[1], ids[2], ids[3]);
+    assert!(app.set_session_group(a, "Review"));
+    assert!(app.set_session_group(b, "Review"));
+    assert!(app.set_session_group(d, "Build"));
+    let review = app.terminals.group_id(&root, "Review").unwrap();
+    let build = app.terminals.group_id(&root, "Build").unwrap();
+    // Choose an existing group without typing its name.
+    app.open_agent_context(AgentAction::Select(c), 3, 5);
+    app.apply_context_action(ContextAction::SessionGroup);
+    let menu = app.session.context_menu.as_ref().unwrap();
+    assert!(
+        matches!(&menu.target, forge_ui::ContextTarget::AgentGroupPicker {id,groups}
+        if *id==c && groups==&[review,build])
+    );
+    app.apply_context_action(ContextAction::GroupDestination(1));
+    assert_eq!(
+        app.terminals.get(c).unwrap().sidebar_group.as_deref(),
+        Some("Build")
+    );
+    // Group reorder moves the entire block, not only its first session.
+    app.open_agent_context(AgentAction::Group(review), 3, 5);
+    let menu = app.session.context_menu.as_ref().unwrap();
+    assert!(
+        !menu
+            .items
+            .iter()
+            .find(|i| i.action == ContextAction::MoveGroupUp)
+            .unwrap()
+            .enabled
+    );
+    assert!(
+        menu.items
+            .iter()
+            .find(|i| i.action == ContextAction::MoveGroupDown)
+            .unwrap()
+            .enabled
+    );
+    app.apply_context_action(ContextAction::MoveGroupDown);
+    assert_eq!(app.agent_session_ids(), [c, d, a, b]);
+    assert_eq!(app.terminals.active.as_ref().unwrap().id, d);
+    app.open_agent_context(AgentAction::Group(review), 3, 5);
+    app.apply_context_action(ContextAction::ToggleSessionGroup);
+    assert!(app.terminals.collapsed(&root, "Review"));
+    app.open_agent_context(AgentAction::Group(review), 3, 5);
+    app.apply_context_action(ContextAction::NewShellInGroup);
+    let new = app.terminals.active.as_ref().unwrap().id;
+    assert!(!ids.contains(&new));
+    assert_eq!(
+        app.terminals.get(new).unwrap().sidebar_group.as_deref(),
+        Some("Review")
+    );
+    assert!(!app.terminals.collapsed(&root, "Review"));
+    assert!(app.rename_session_group("Review", "Review"));
+    assert!(!app.rename_session_group("Review", "Build"));
+    // Dissolve the group without terminating or reassigning sessions.
+    app.open_agent_context(AgentAction::Group(review), 3, 5);
+    app.apply_context_action(ContextAction::DissolveSessionGroup);
+    for id in [a, b, new] {
+        assert!(app.terminals.get(id).unwrap().sidebar_group.is_none());
+        assert!(!app
+            .terminals
+            .get(id)
+            .unwrap()
+            .ended
+            .load(std::sync::atomic::Ordering::Acquire));
+    }
+    assert_eq!(app.agent_session_ids(), [c, d, a, b, new]);
+    assert_eq!(app.terminals.active.as_ref().unwrap().id, new);
+    let snap = app.terminals.snapshot_groups(false).remove(&root).unwrap();
+    assert_eq!(snap.tabs.len(), 5);
+    assert!(!snap.collapsed_groups.contains("Review"));
+    assert_eq!(
+        snap.tabs
+            .iter()
+            .map(|t| t.sidebar_group.as_deref())
+            .collect::<Vec<_>>(),
+        [Some("Build"), Some("Build"), None, None, None]
+    );
+}
+
+#[tokio::test]
+async fn agent_compact_shell_and_visible_menu_are_clickable() {
+    use desktop::AgentAction;
+    let dir = tempfile::tempdir().unwrap();
+    let mut app = fixture(dir.path());
+    app.open_terminal_tab();
+    app.open_terminal_tab();
+    let ids = app.agent_session_ids();
+    let active = ids[1];
+    let mut term = ratatui::Terminal::new(ratatui::backend::TestBackend::new(32, 18)).unwrap();
+    app.agent_hits.clear();
+    term.draw(|f| draw_agent_sidebar(f, Rect::new(0, 0, 25, 18), &mut app, workspace_palette()))
+        .unwrap();
+    for id in ids {
+        assert_eq!(
+            app.agent_hits
+                .iter()
+                .filter(|(_, action)| *action == AgentAction::Select(id))
+                .count(),
+            1
+        );
+    }
+    let menu = app
+        .agent_hits
+        .iter()
+        .find(|(_, action)| *action == AgentAction::Menu(active, false))
+        .unwrap()
+        .0;
+    app.handle_mouse(MouseEvent {
+        kind: MouseEventKind::Down(MouseButton::Left),
+        column: menu.x + 1,
+        row: menu.y,
+        modifiers: KeyModifiers::NONE,
+    });
+    assert!(
+        matches!(app.session.context_menu.as_ref().map(|m|&m.target),Some(forge_ui::ContextTarget::AgentSession{id,group:false}) if *id==active)
+    );
+    assert_eq!(app.terminals.active.as_ref().unwrap().id, active);
+}
+
+#[tokio::test]
+async fn agent_launch_toolbar_has_separate_stable_hit_targets() {
+    use desktop::AgentAction;
+    let dir = tempfile::tempdir().unwrap();
+    let mut app = fixture(dir.path());
+    app.switch_desktop(desktop::Desktop::Agent);
+    let mut term = ratatui::Terminal::new(ratatui::backend::TestBackend::new(50, 20)).unwrap();
+    for width in [21, 25, 40] {
+        app.agent_hits.clear();
+        term.draw(|f| {
+            draw_agent_sidebar(f, Rect::new(0, 0, width, 20), &mut app, workspace_palette())
+        })
+        .unwrap();
+        let at = |action| app.agent_hits.iter().find(|(_, a)| *a == action).unwrap().0;
+        let agent = at(AgentAction::NewAgent);
+        let shell = at(AgentAction::NewShell);
+        let find = at(AgentAction::Goto);
+        assert_eq!(agent.y, shell.y);
+        assert!(agent.right() < shell.x);
+        assert!(find.y < agent.y);
+        assert_eq!(
+            app.agent_hits.action_at(agent.x + agent.width / 2, agent.y),
+            Some(AgentAction::NewAgent)
+        );
+        assert_eq!(
+            app.agent_hits.action_at(shell.x + shell.width / 2, shell.y),
+            Some(AgentAction::NewShell)
+        );
+    }
+}
+
+#[tokio::test]
+async fn agent_profile_menu_stays_under_sidebar_button_after_discovery() {
+    use desktop::AgentAction;
+    use forge_ui::{ContextAction, ContextTarget};
+    use std::sync::{Arc, Mutex};
+    let dir = tempfile::tempdir().unwrap();
+    let mut app = fixture(dir.path());
+    app.switch_desktop(desktop::Desktop::Agent);
+    let mut term = ratatui::Terminal::new(ratatui::backend::TestBackend::new(100, 25)).unwrap();
+    app.agent_hits.clear();
+    term.draw(|f| draw_agent_sidebar(f, Rect::new(5, 3, 25, 20), &mut app, workspace_palette()))
+        .unwrap();
+    let anchor = app
+        .agent_hits
+        .iter()
+        .find(|(_, a)| *a == AgentAction::NewAgent)
+        .unwrap()
+        .0;
+    // Simulate discovery without starting an external worker.
+    app.shell_profiles = None;
+    let pending = Arc::new(Mutex::new(None));
+    app.shell_discovery = Some(pending.clone());
+    app.handle_mouse(MouseEvent {
+        kind: MouseEventKind::Down(MouseButton::Left),
+        column: anchor.x + 1,
+        row: anchor.y,
+        modifiers: KeyModifiers::NONE,
+    });
+    let menu = app.session.context_menu.as_ref().unwrap();
+    assert!(matches!(menu.target, ContextTarget::AgentProfiles));
+    assert_eq!((menu.anchor_x, menu.anchor_y), (anchor.x, anchor.bottom()));
+    let profile = |id: &str, is_agent| embedded_terminal::shell::ShellProfile {
+        id: id.into(),
+        name: id.into(),
+        is_agent,
+        command: PathBuf::from("bash"),
+        args: Vec::new(),
+        env: Default::default(),
+        cwd: None,
+        #[cfg(windows)]
+        wsl: false,
+    };
+    *pending.lock().unwrap() = Some(vec![
+        profile("shell", false),
+        profile("Codex", true),
+        profile("another-shell", false),
+        profile("Grok", true),
+    ]);
+    app.poll_shell_discovery();
+    let menu = app.session.context_menu.as_ref().unwrap();
+    assert_eq!((menu.anchor_x, menu.anchor_y), (anchor.x, anchor.bottom()));
+    assert_eq!(
+        menu.items
+            .iter()
+            .map(|item| item.action)
+            .collect::<Vec<_>>(),
+        [
+            ContextAction::ShellProfile(1),
+            ContextAction::ShellProfile(3),
+            ContextAction::ShellConfigure
+        ]
+    );
+    assert!(matches!(menu.target, ContextTarget::AgentProfiles));
+    app.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+    assert!(app.session.context_menu.is_none());
+}
+
+#[tokio::test]
+async fn agent_launch_ignores_saved_descriptor_count_and_preserves_history() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut app = fixture(dir.path());
+    app.workspace_storage = None;
+    app.config.terminal = forge_config::TerminalConfig::default();
+    app.config.max_live_sessions = 16;
+    app.switch_desktop(desktop::Desktop::Agent);
+    app.open_terminal_tab();
+    let original = app.terminals.active.as_ref().unwrap().id;
+    let mut group = terminal_sessions::RestorableGroup::default();
+    let descriptor = app
+        .terminals
+        .active
+        .as_ref()
+        .unwrap()
+        .recovery_descriptor(false);
+    for _ in 0..10 {
+        group.tabs.push(descriptor.clone());
+    }
+    // A separate store round-trips descriptors independently of live capacity.
+    let mut store = terminal_sessions::TerminalSessions::default();
+    store.restore_descriptors(dir.path(), group.clone());
+    assert_eq!(store.saved_tabs(dir.path()).len(), 10);
+    // Populate the actual project with saved entries, without restarting them.
+    for tab in group.tabs {
+        app.terminals.put_saved_back(dir.path(), 0, tab);
+    }
+    let profile = embedded_terminal::shell::ShellProfile {
+        id: "test-agent".into(),
+        name: "Test Agent".into(),
+        is_agent: true,
+        command: PathBuf::from("/bin/bash"),
+        args: Vec::new(),
+        env: Default::default(),
+        cwd: None,
+        #[cfg(windows)]
+        wsl: false,
+    };
+    app.shell_profiles = Some(vec![profile]);
+    app.choose_shell_profile(0, false);
+    assert_ne!(
+        app.terminals.active.as_ref().unwrap().id,
+        original,
+        "{}",
+        app.session.status
+    );
+    assert!(app.terminals.active.as_ref().unwrap().is_agent());
+    assert_eq!(app.terminals.saved_tabs(dir.path()).len(), 10);
+    assert_eq!(
+        app.terminals
+            .snapshot_groups(false)
+            .get(dir.path())
+            .unwrap()
+            .tabs
+            .len(),
+        12
+    );
+    app.config.max_live_sessions = 2;
+    app.choose_shell_profile(0, false);
+    assert!(app
+        .session
+        .status
+        .starts_with("Cannot launch Test Agent: Global live session limit"));
+    assert_eq!(app.terminals.live_count(), 2);
+}
+
+#[tokio::test]
+async fn agent_saved_sidebar_exposes_relaunch_and_reattach_without_starting_on_render() {
+    use desktop::AgentAction;
+    let dir = tempfile::tempdir().unwrap();
+    let mut app = fixture(dir.path());
+    app.workspace_storage = None;
+    app.config.terminal = forge_config::TerminalConfig::default();
+    app.config.terminal_persistence = forge_config::TerminalPersistence::Off;
+    app.switch_desktop(desktop::Desktop::Agent);
+    let tab = |label: &str, runtime_id: Option<String>| embedded_terminal::RestorableTab {
+        runtime_id,
+        profile_id: None,
+        sidebar_rank: None,
+        sidebar_group: None,
+        session_alias: None,
+        label: label.into(),
+        initial_cwd: dir.path().to_path_buf(),
+        reported_cwd: None,
+        process_cwd: None,
+        history: None,
+    };
+    app.terminals
+        .put_saved_back(dir.path(), 0, tab("old shell", None));
+    app.terminals.put_saved_back(
+        dir.path(),
+        1,
+        tab("retained task", Some("missing-fixture-id".into())),
+    );
+    let mut term = ratatui::Terminal::new(ratatui::backend::TestBackend::new(40, 25)).unwrap();
+    let paint = |t: &mut ratatui::Terminal<ratatui::backend::TestBackend>, app: &mut App| {
+        app.agent_hits.clear();
+        t.draw(|f| draw_agent_sidebar(f, Rect::new(0, 0, 30, 25), app, workspace_palette()))
+            .unwrap();
+    };
+    paint(&mut term, &mut app);
+    let screen: String = term
+        .backend()
+        .buffer()
+        .content()
+        .iter()
+        .map(|c| c.symbol())
+        .collect();
+    assert!(
+        screen.contains("SAVED (2)") && screen.contains("Relaunch") && screen.contains("Reattach")
+    );
+    assert_eq!(app.terminals.live_count(), 0);
+    app.handle_agent_action(AgentAction::SavedHeader);
+    paint(&mut term, &mut app);
+    assert!(!app
+        .agent_hits
+        .iter()
+        .any(|(_, a)| matches!(a, AgentAction::Saved(_))));
+    app.handle_agent_action(AgentAction::SavedHeader);
+    paint(&mut term, &mut app);
+    app.handle_agent_action(AgentAction::Saved(0));
+    assert_eq!(app.terminals.live_count(), 1);
+    assert_eq!(app.terminals.saved_tabs(dir.path()).len(), 1);
+    let active = app.terminals.active.as_ref().unwrap().id;
+    app.apply_agent_context(active, false, forge_ui::ContextAction::DetachSession);
+    assert_eq!(
+        app.terminals.live_count(),
+        1,
+        "local shells must not be killed by detach"
+    );
+}
+
+#[tokio::test]
+async fn agent_duplicate_and_confirmed_restart_preserve_placement_and_original_on_failure() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut app = fixture(dir.path());
+    app.workspace_storage = None;
+    app.config.terminal = forge_config::TerminalConfig::default();
+    app.config.terminal_persistence = forge_config::TerminalPersistence::Off;
+    app.config.max_live_sessions = 16;
+    app.open_terminal_tab();
+    let first = app.terminals.active.as_ref().unwrap().id;
+    assert!(app.set_session_group(first, "Build"));
+    assert!(app.rename_agent_session(first, "Original"));
+    app.apply_agent_context(first, false, ContextAction::DuplicateSession);
+    let duplicate = app.terminals.active.as_ref().unwrap().id;
+    assert_ne!(first, duplicate);
+    assert_eq!(
+        app.terminals
+            .get(duplicate)
+            .unwrap()
+            .sidebar_group
+            .as_deref(),
+        Some("Build")
+    );
+    assert!(app
+        .terminals
+        .get(duplicate)
+        .unwrap()
+        .session_alias
+        .is_none());
+    let rank = app.terminals.get(first).unwrap().sidebar_rank;
+    app.config.max_live_sessions = 2;
+    app.apply_agent_context(first, false, ContextAction::RestartSession);
+    assert!(
+        matches!(app.tools.panel.as_ref().unwrap().kind,tools::PanelKind::Confirm(tools::Operation::RestartSession(id)) if id==first)
+    );
+    app.start_tool_operation(tools::Operation::RestartSession(first), None);
+    assert!(app.terminals.get(first).is_some());
+    assert_eq!(app.terminals.live_count(), 2);
+    assert!(app.session.status.starts_with("Cannot launch replacement"));
+    app.config.max_live_sessions = 16;
+    app.apply_agent_context(first, false, ContextAction::RestartSession);
+    app.start_tool_operation(tools::Operation::RestartSession(first), None);
+    let replacement = app.terminals.active.as_ref().unwrap().id;
+    assert!(app.terminals.get(first).is_some());
+    assert_eq!(app.terminals.live_count(), 3);
+    assert!(
+        matches!(app.tools.panel.as_ref().unwrap().kind,tools::PanelKind::Confirm(tools::Operation::FinishRestart{original,replacement:r}) if original==first && r==replacement)
+    );
+    // Simulate exit notification before final confirmation; no old PTY is closed.
+    app.terminals
+        .get(replacement)
+        .unwrap()
+        .ended
+        .store(true, std::sync::atomic::Ordering::Release);
+    app.start_tool_operation(
+        tools::Operation::FinishRestart {
+            original: first,
+            replacement,
+        },
+        None,
+    );
+    assert!(app.terminals.get(first).is_some());
+    assert!(app.session.status.contains("original retained"));
+    app.close_terminal_tab_now(replacement);
+    app.apply_agent_context(first, false, ContextAction::RestartSession);
+    app.start_tool_operation(tools::Operation::RestartSession(first), None);
+    let replacement = app.terminals.active.as_ref().unwrap().id;
+    app.start_tool_operation(
+        tools::Operation::FinishRestart {
+            original: first,
+            replacement,
+        },
+        None,
+    );
+    assert!(app.terminals.get(first).is_none());
+    let restarted = app.terminals.active.as_ref().unwrap();
+    assert_eq!(restarted.sidebar_rank, rank);
+    assert_eq!(restarted.sidebar_group.as_deref(), Some("Build"));
+    assert_eq!(restarted.session_alias.as_deref(), Some("Original"));
+    assert_eq!(app.terminals.live_count(), 2);
+}
+
+#[tokio::test]
+async fn agent_empty_group_profile_launch_drag_and_persistence() {
+    use desktop::AgentAction;
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().to_path_buf();
+    let mut app = fixture(&root);
+    app.workspace_storage = None;
+    app.config.terminal = forge_config::TerminalConfig::default();
+    app.config.terminal_persistence = forge_config::TerminalPersistence::Off;
+    app.config.max_live_sessions = 16;
+    app.switch_desktop(desktop::Desktop::Agent);
+    assert!(app.create_agent_group("Empty"));
+    let empty = app.terminals.group_id(&root, "Empty").unwrap();
+    assert!(!app.create_agent_group("Empty"));
+    assert_eq!(app.terminals.live_count(), 0);
+    let snapshot = app.terminals.snapshot_groups(false).remove(&root).unwrap();
+    let mut restored = terminal_sessions::TerminalSessions::default();
+    restored.restore_descriptors(
+        &root,
+        serde_json::from_str(&serde_json::to_string(&snapshot).unwrap()).unwrap(),
+    );
+    assert_eq!(restored.empty_group_names(&root), ["Empty"]);
+    let mut term = ratatui::Terminal::new(ratatui::backend::TestBackend::new(100, 30)).unwrap();
+    let paint = |t: &mut ratatui::Terminal<ratatui::backend::TestBackend>, app: &mut App| {
+        app.agent_hits.clear();
+        t.draw(|f| draw_agent_sidebar(f, Rect::new(0, 0, 30, 30), app, workspace_palette()))
+            .unwrap();
+    };
+    paint(&mut term, &mut app);
+    let anchor = app
+        .agent_hits
+        .iter()
+        .find(|(_, a)| *a == AgentAction::Group(empty))
+        .unwrap()
+        .0;
+    app.handle_mouse(MouseEvent {
+        kind: MouseEventKind::Down(MouseButton::Left),
+        column: anchor.x + 3,
+        row: anchor.y,
+        modifiers: KeyModifiers::NONE,
+    });
+    app.handle_mouse(MouseEvent {
+        kind: MouseEventKind::Up(MouseButton::Left),
+        column: anchor.x + 3,
+        row: anchor.y,
+        modifiers: KeyModifiers::NONE,
+    });
+    assert!(
+        matches!(app.session.context_menu.as_ref().unwrap().target,forge_ui::ContextTarget::NamedAgentGroup{id,..} if id==empty)
+    );
+    let profile = embedded_terminal::shell::ShellProfile {
+        id: "fixture-agent".into(),
+        name: "Fixture".into(),
+        is_agent: true,
+        command: PathBuf::from("/bin/bash"),
+        args: Vec::new(),
+        env: Default::default(),
+        cwd: None,
+        #[cfg(windows)]
+        wsl: false,
+    };
+    app.shell_profiles = Some(vec![profile]);
+    app.apply_context_action(ContextAction::NewAgentInGroup);
+    assert!(
+        matches!(&app.session.context_menu.as_ref().unwrap().target,forge_ui::ContextTarget::GroupAgentProfiles{root:r,id} if r==&root&&*id==empty)
+    );
+    app.apply_context_action(ContextAction::ShellProfile(0));
+    let first = app.terminals.active.as_ref().unwrap().id;
+    assert!(app.terminals.get(first).unwrap().is_agent());
+    assert_eq!(
+        app.terminals.get(first).unwrap().sidebar_group.as_deref(),
+        Some("Empty")
+    );
+    app.open_terminal_tab();
+    let second = app.terminals.active.as_ref().unwrap().id;
+    app.set_session_group(second, "Empty");
+    app.open_terminal_tab();
+    let third = app.terminals.active.as_ref().unwrap().id;
+    app.set_session_group(third, "Other");
+    let other = app.terminals.group_id(&root, "Other").unwrap();
+    paint(&mut term, &mut app);
+    let at = |app: &App, action| app.agent_hits.iter().find(|(_, a)| *a == action).unwrap().0;
+    let from = at(&app, AgentAction::Group(empty));
+    let to = at(&app, AgentAction::Group(other));
+    for (kind, r) in [
+        (MouseEventKind::Down(MouseButton::Left), from),
+        (MouseEventKind::Drag(MouseButton::Left), to),
+        (MouseEventKind::Up(MouseButton::Left), to),
+    ] {
+        app.handle_mouse(MouseEvent {
+            kind,
+            column: r.x + 3,
+            row: r.y,
+            modifiers: KeyModifiers::NONE,
+        });
+    }
+    assert_eq!(app.agent_session_ids(), [third, first, second]);
+    assert!(!app.terminals.collapsed(&root, "Empty"));
+    paint(&mut term, &mut app);
+    let r = at(&app, AgentAction::Group(empty));
+    for kind in [
+        MouseEventKind::Down(MouseButton::Left),
+        MouseEventKind::Up(MouseButton::Left),
+    ] {
+        app.handle_mouse(MouseEvent {
+            kind,
+            column: r.x + 3,
+            row: r.y,
+            modifiers: KeyModifiers::NONE,
+        });
+    }
+    assert!(app.terminals.collapsed(&root, "Empty"));
+    app.open_agent_context(AgentAction::Select(first), 3, 3);
+    app.apply_context_action(ContextAction::SessionDetails);
+    let info = app.session.context_menu.as_ref().unwrap();
+    assert!(matches!(info.target, forge_ui::ContextTarget::SessionInfo));
+    assert!(info.labels.values().any(|s| s == "Group: Empty"));
+    assert!(info.labels.values().any(|s| s.starts_with("Source: ")));
+}
+
+#[tokio::test]
+async fn agent_saved_record_search_and_forget_are_explicit() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().to_path_buf();
+    let mut app = fixture(&root);
+    app.workspace_storage = None;
+    app.config.terminal_persistence = forge_config::TerminalPersistence::Off;
+    let tab = embedded_terminal::RestorableTab {
+        runtime_id: None,
+        profile_id: None,
+        sidebar_rank: Some(0),
+        sidebar_group: None,
+        session_alias: None,
+        label: "Unattached fixture".into(),
+        initial_cwd: root.clone(),
+        reported_cwd: None,
+        process_cwd: None,
+        history: None,
+    };
+    app.terminals.put_saved_back(&root, 0, tab.clone());
+    app.open_tools(tools::PanelKind::Sessions);
+    assert!(app
+        .tools
+        .panel
+        .as_ref()
+        .unwrap()
+        .rows
+        .iter()
+        .any(|row| row.label.contains("Unattached fixture")));
+    app.close_tools();
+    app.open_agent_context(desktop::AgentAction::Saved(0), 3, 3);
+    app.apply_context_action(ContextAction::ForgetSavedTerminal(0));
+    assert!(matches!(
+        app.tools.panel.as_ref().unwrap().kind,
+        tools::PanelKind::Confirm(tools::Operation::ForgetSavedSession { .. })
+    ));
+    assert_eq!(app.terminals.saved_tabs(&root).len(), 1);
+    app.start_tool_operation(
+        tools::Operation::ForgetSavedSession {
+            root: root.clone(),
+            index: 0,
+            expected: Box::new(tab),
+        },
+        None,
+    );
+    assert!(app.terminals.saved_tabs(&root).is_empty());
+    assert_eq!(app.terminals.live_count(), 0);
+}
+
+#[tokio::test]
+async fn agent_group_identity_and_placement_survive_member_removal_and_legacy_migration() {
+    use desktop::AgentAction;
+    use terminal_sessions::SidebarBlock;
+    let dir = tempfile::tempdir().unwrap();
+    let root = terminal_sessions::TerminalSessions::root_key(dir.path());
+    let mut app = fixture(&root);
+    app.workspace_storage = None;
+    app.config.terminal = forge_config::TerminalConfig::default();
+    app.config.terminal_persistence = forge_config::TerminalPersistence::Off;
+    for _ in 0..3 {
+        app.open_terminal_tab();
+    }
+    let ids = app.agent_session_ids();
+    let (a, b, c) = (ids[0], ids[1], ids[2]);
+    assert!(app.set_session_group(a, "Build"));
+    assert!(app.set_session_group(c, "Build"));
+    let gid = app.terminals.group_id(&root, "Build").unwrap();
+    assert_eq!(
+        app.terminals.sidebar_blocks(&root),
+        [SidebarBlock::Group(gid), SidebarBlock::Session(b)]
+    );
+    // Closing the first member must not shift the group past the standalone session.
+    app.close_terminal_tab_now(a);
+    assert_eq!(app.agent_session_ids(), [c, b]);
+    assert_eq!(
+        app.terminals.sidebar_blocks(&root),
+        [SidebarBlock::Group(gid), SidebarBlock::Session(b)]
+    );
+    app.close_terminal_tab_now(c);
+    assert!(app.terminals.group_members(&root, gid).is_empty());
+    assert_eq!(
+        app.terminals.sidebar_blocks(&root),
+        [SidebarBlock::Group(gid), SidebarBlock::Session(b)]
+    );
+    assert!(app.create_agent_group("Review"));
+    let other = app.terminals.group_id(&root, "Review").unwrap();
+    assert!(app.rename_session_group("Build", "Renamed"));
+    assert_eq!(app.terminals.group_id(&root, "Renamed"), Some(gid));
+    let mut terminal = ratatui::Terminal::new(ratatui::backend::TestBackend::new(100, 30)).unwrap();
+    app.agent_hits.clear();
+    terminal
+        .draw(|f| draw_agent_sidebar(f, Rect::new(0, 0, 30, 30), &mut app, workspace_palette()))
+        .unwrap();
+    let at = |action| app.agent_hits.iter().find(|(_, a)| *a == action).unwrap().0;
+    let from = at(AgentAction::Group(gid));
+    let to = at(AgentAction::Group(other));
+    for (kind, r) in [
+        (MouseEventKind::Down(MouseButton::Left), from),
+        (MouseEventKind::Drag(MouseButton::Left), to),
+        (MouseEventKind::Up(MouseButton::Left), to),
+    ] {
+        app.handle_mouse(MouseEvent {
+            kind,
+            column: r.x + 3,
+            row: r.y,
+            modifiers: KeyModifiers::NONE,
+        });
+    }
+    assert_eq!(
+        app.terminals.sidebar_blocks(&root),
+        [
+            SidebarBlock::Session(b),
+            SidebarBlock::Group(other),
+            SidebarBlock::Group(gid)
+        ]
+    );
+    let snap = app.terminals.snapshot_groups(false).remove(&root).unwrap();
+    let mut restored = terminal_sessions::TerminalSessions::default();
+    restored.restore_descriptors(
+        &root,
+        serde_json::from_str(&serde_json::to_string(&snap).unwrap()).unwrap(),
+    );
+    assert_eq!(restored.group_id(&root, "Renamed"), Some(gid));
+    assert_eq!(
+        restored.sidebar_blocks(&root),
+        [
+            SidebarBlock::Saved(0),
+            SidebarBlock::Group(other),
+            SidebarBlock::Group(gid)
+        ]
+    );
+    // A deleted/recreated group never reuses a stale ID, including across serialization.
+    assert!(restored.dissolve_group(&root, "Renamed"));
+    assert!(restored.create_group(&root, "Renamed"));
+    assert_ne!(restored.group_id(&root, "Renamed"), Some(gid));
+    assert!(restored.group(&root, gid).is_none());
+    // Simulate the old on-disk format: only name, member rank and collapsed set.
+    let mut legacy = terminal_sessions::RestorableGroup::default();
+    let mut tab = snap.tabs[0].clone();
+    tab.sidebar_group = Some("Legacy".into());
+    legacy.tabs.push(tab);
+    legacy.named_groups = vec!["Legacy".into(), "Old empty".into()];
+    legacy.collapsed_groups.insert("Legacy".into());
+    let mut migrated = terminal_sessions::TerminalSessions::default();
+    migrated.restore_descriptors(&root, legacy);
+    let id = migrated.group_id(&root, "Legacy").unwrap();
+    assert!(migrated.group(&root, id).unwrap().collapsed);
+    assert_eq!(migrated.group_names(&root), ["Legacy", "Old empty"]);
 }

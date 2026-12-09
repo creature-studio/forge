@@ -14,6 +14,7 @@ mod windows;
 pub(crate) struct ShellProfile {
     pub id: String,
     pub name: String,
+    pub is_agent: bool,
     pub command: PathBuf,
     pub args: Vec<String>,
     pub env: BTreeMap<String, String>,
@@ -31,6 +32,7 @@ impl ShellProfile {
         Self {
             id: id.into(),
             name: name.into(),
+            is_agent: agent_name(&command).is_some(),
             command,
             args: args.iter().map(|s| (*s).to_owned()).collect(),
             env: BTreeMap::new(),
@@ -55,6 +57,18 @@ impl ShellProfile {
         cmd
     }
 }
+// One registry drives both discovery and launch identity. The executable
+// must exist on PATH before a built-in profile is offered.
+const AGENT_COMMANDS: &[(&str, &str)] = &[
+    ("codex", "Codex"),
+    ("claude", "Claude Code"),
+    ("opencode", "OpenCode"),
+    ("agy", "Antigravity"),
+    ("gemini", "Gemini CLI"),
+    ("grok", "Grok"),
+    ("grok-build", "Grok Build"),
+];
+
 /// Identify the explicitly launched executable, never its mutable OSC title.
 pub(crate) fn agent_name(command: &Path) -> Option<&'static str> {
     let name = command.file_name()?.to_str()?.to_ascii_lowercase();
@@ -62,36 +76,30 @@ pub(crate) fn agent_name(command: &Path) -> Option<&'static str> {
         .trim_end_matches(".exe")
         .trim_end_matches(".cmd")
         .trim_end_matches(".bat");
-    match name {
-        "codex" => Some("Codex"),
-        "claude" => Some("Claude Code"),
-        "opencode" => Some("OpenCode"),
-        _ => None,
-    }
+    AGENT_COMMANDS
+        .iter()
+        .find_map(|&(command, label)| (command == name).then_some(label))
 }
 
 /// Opt-in launches only. Discovery does not execute the CLI or change the
 /// default shell. Windows script shims are left to configured profiles.
 pub(crate) fn agent_profiles() -> Vec<ShellProfile> {
-    [
-        ("codex", "Codex"),
-        ("claude", "Claude Code"),
-        ("opencode", "OpenCode"),
-    ]
-    .into_iter()
-    .filter_map(|(command, name)| {
-        let path = find_exe(command);
-        #[cfg(windows)]
-        let path = path.or_else(|| find_exe(&format!("{command}.exe")));
-        let path = path?;
-        Some(ShellProfile::new(
-            format!("agent:{command}"),
-            name,
-            path,
-            &[],
-        ))
-    })
-    .collect()
+    AGENT_COMMANDS
+        .iter()
+        .copied()
+        .filter_map(|(command, name)| {
+            let path = find_exe(command);
+            #[cfg(windows)]
+            let path = path.or_else(|| find_exe(&format!("{command}.exe")));
+            let path = path?;
+            Some(ShellProfile::new(
+                format!("agent:{command}"),
+                name,
+                path,
+                &[],
+            ))
+        })
+        .collect()
 }
 
 fn find_exe(name: &str) -> Option<PathBuf> {
@@ -137,6 +145,7 @@ pub(crate) fn local_profiles(config: &TerminalConfig) -> Vec<ShellProfile> {
         let profile = ShellProfile {
             id: id.clone(),
             name: p.name.clone().unwrap_or_else(|| id.clone()),
+            is_agent: p.agent.unwrap_or_else(|| agent_name(&command).is_some()),
             command,
             args: p.args.clone(),
             env: p.env.clone(),
@@ -174,6 +183,48 @@ pub(crate) fn discover(config: &TerminalConfig) -> Vec<ShellProfile> {
         profiles
     }
 }
+/// Prompt arguments are explicit and passed as argv, never shell commands.
+pub(crate) fn prompt_template(
+    config: &TerminalConfig,
+    profile: &ShellProfile,
+) -> Option<Vec<String>> {
+    if !profile.is_agent {
+        return None;
+    }
+    let template = if let Some(args) = config
+        .profiles
+        .get(&profile.id)
+        .and_then(|p| p.prompt_args.as_ref())
+    {
+        args.clone()
+    } else {
+        match agent_name(&profile.command)? {
+            "Codex" | "Claude Code" | "Grok" => vec!["{prompt}".into()],
+            "Gemini CLI" => vec!["--prompt-interactive".into(), "{prompt}".into()],
+            "OpenCode" => vec!["--prompt".into(), "{prompt}".into()],
+            _ => return None,
+        }
+    };
+    (template.iter().filter(|a| a.as_str() == "{prompt}").count() == 1).then_some(template)
+}
+
+pub(crate) fn with_initial_prompt(
+    config: &TerminalConfig,
+    profile: &ShellProfile,
+    prompt: &str,
+) -> Option<ShellProfile> {
+    let template = prompt_template(config, profile)?;
+    let mut launch = profile.clone();
+    launch.args.extend(template.into_iter().map(|arg| {
+        if arg == "{prompt}" {
+            prompt.to_owned()
+        } else {
+            arg
+        }
+    }));
+    Some(launch)
+}
+
 pub(crate) fn resolve_default(
     config: &TerminalConfig,
     profiles: &[ShellProfile],
@@ -190,10 +241,7 @@ pub(crate) fn resolve_default(
         }
         anyhow::bail!("Default shell profile '{id}' is unavailable; select another profile");
     }
-    Ok(profiles
-        .iter()
-        .find(|p| agent_name(&p.command).is_none())
-        .cloned())
+    Ok(profiles.iter().find(|p| !p.is_agent).cloned())
 }
 
 #[cfg(test)]
@@ -204,6 +252,10 @@ mod tests {
         assert_eq!(agent_name(Path::new("/usr/bin/codex")), Some("Codex"));
         assert_eq!(agent_name(Path::new("claude.exe")), Some("Claude Code"));
         assert_eq!(agent_name(Path::new("opencode")), Some("OpenCode"));
+        assert_eq!(agent_name(Path::new("agy")), Some("Antigravity"));
+        assert_eq!(agent_name(Path::new("gemini.cmd")), Some("Gemini CLI"));
+        assert_eq!(agent_name(Path::new("grok")), Some("Grok"));
+        assert_eq!(agent_name(Path::new("grok-build.exe")), Some("Grok Build"));
         assert_eq!(agent_name(Path::new("bash")), None);
         let agent = ShellProfile::new("agent:codex", "Codex", PathBuf::from("codex"), &[]);
         let shell = ShellProfile::new("shell", "Shell", PathBuf::from("bash"), &[]);
@@ -227,6 +279,62 @@ mod tests {
             resolve_default(&config, &[agent]).unwrap().unwrap().id,
             "agent:codex"
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn configured_agent_identity_is_independent_of_command_name() {
+        let mut config = TerminalConfig::default();
+        config.profiles.insert(
+            "custom".into(),
+            forge_config::ShellProfileConfig {
+                name: Some("Custom Agent".into()),
+                agent: Some(true),
+                command: "/bin/sh".into(),
+                args: vec!["-i".into()],
+                ..Default::default()
+            },
+        );
+        let profiles = local_profiles(&config);
+        let custom = profiles.iter().find(|p| p.id == "custom").unwrap();
+        assert!(custom.is_agent);
+        assert_eq!(custom.name, "Custom Agent");
+        assert_eq!(custom.args, ["-i"]);
+        assert!(resolve_default(&config, std::slice::from_ref(custom))
+            .unwrap()
+            .is_none());
+        config.profiles.get_mut("custom").unwrap().agent = Some(false);
+        let profiles = local_profiles(&config);
+        let custom = profiles.iter().find(|p| p.id == "custom").unwrap();
+        assert!(!custom.is_agent);
+    }
+
+    #[test]
+    fn contextual_agent_prompt_is_one_literal_argument() {
+        let prompt = "Explain 'a.txt' ; $(echo ignored)\nSecond line";
+        let config = TerminalConfig::default();
+        for (command, prefix) in [
+            ("codex", None),
+            ("claude", None),
+            ("grok", None),
+            ("gemini", Some("--prompt-interactive")),
+            ("opencode", Some("--prompt")),
+        ] {
+            let profile =
+                ShellProfile::new(command, command, PathBuf::from(command), &["--existing"]);
+            let launch = with_initial_prompt(&config, &profile, prompt).unwrap();
+            let mut expected = vec!["--existing".to_string()];
+            if let Some(prefix) = prefix {
+                expected.push(prefix.into());
+            }
+            expected.push(prompt.into());
+            assert_eq!(launch.args, expected);
+            assert_eq!(profile.args, ["--existing"]);
+        }
+        let profile = ShellProfile::new("agy", "Antigravity", PathBuf::from("agy"), &[]);
+        assert!(with_initial_prompt(&config, &profile, prompt).is_none());
+        let shell = ShellProfile::new("shell", "Shell", PathBuf::from("bash"), &[]);
+        assert!(with_initial_prompt(&config, &shell, prompt).is_none());
     }
 
     #[test]

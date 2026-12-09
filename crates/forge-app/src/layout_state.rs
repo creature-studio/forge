@@ -4,6 +4,7 @@ use super::{splitter::SplitterState, PaneFocus, PaneLayout};
 pub(super) struct LayoutState {
     sidebar_visible: bool,
     sidebar_width: u16,
+    agent_sidebar_width: u16,
     terminal_height: Option<u16>,
     terminal_width: Option<u16>,
     terminal_position: TerminalPosition,
@@ -17,6 +18,7 @@ impl Default for LayoutState {
         Self {
             sidebar_visible: true,
             sidebar_width: 30,
+            agent_sidebar_width: 25,
             terminal_height: None,
             terminal_width: None,
             terminal_position: TerminalPosition::default(),
@@ -125,6 +127,8 @@ pub(super) enum LayoutHeaderAction {
 pub(super) struct LayoutSnapshot {
     sidebar_visible: bool,
     sidebar_width: u16,
+    #[serde(default = "default_agent_sidebar_width")]
+    agent_sidebar_width: u16,
     terminal_height: Option<u16>,
     #[serde(default)]
     terminal_width: Option<u16>,
@@ -134,11 +138,16 @@ pub(super) struct LayoutSnapshot {
     custom: CustomLayout,
 }
 
+fn default_agent_sidebar_width() -> u16 {
+    25
+}
+
 impl LayoutState {
     pub(super) fn snapshot(&self) -> LayoutSnapshot {
         LayoutSnapshot {
             sidebar_visible: self.sidebar_visible,
             sidebar_width: self.sidebar_width,
+            agent_sidebar_width: self.agent_sidebar_width,
             terminal_height: self.terminal_height,
             terminal_width: self.terminal_width,
             terminal_position: self.terminal_position,
@@ -149,6 +158,7 @@ impl LayoutState {
     pub(super) fn restore(&mut self, snapshot: LayoutSnapshot) {
         self.sidebar_visible = snapshot.sidebar_visible;
         self.sidebar_width = snapshot.sidebar_width.clamp(20, 1000);
+        self.agent_sidebar_width = snapshot.agent_sidebar_width.clamp(21, 1000);
         self.terminal_height = snapshot.terminal_height.map(|h| h.clamp(3, 1000));
         self.terminal_width = snapshot.terminal_width.map(|w| w.clamp(40, 1000));
         self.terminal_position = snapshot.terminal_position;
@@ -366,6 +376,21 @@ impl LayoutState {
                 .saturating_add(delta as u16)
                 .min(self.sidebar_max());
         }
+    }
+
+    // Includes the one-cell splitter. Preserve the requested width across
+    // temporary narrow windows; only an explicit drag changes it.
+    pub(super) fn agent_sidebar_width(&self, width: u16) -> u16 {
+        self.agent_sidebar_width
+            .clamp(21, width.saturating_sub(40).max(21))
+    }
+
+    pub(super) fn resize_agent_sidebar_at(&mut self, column: u16) {
+        let window = self.geometry.window;
+        self.agent_sidebar_width = column
+            .saturating_sub(window.x)
+            .saturating_add(1)
+            .clamp(21, window.width.saturating_sub(40).max(21));
     }
 
     pub(super) fn resize_sidebar_at(&mut self, column: u16) {

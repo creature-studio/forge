@@ -64,9 +64,34 @@ impl App {
         if !self.agent_desktop() {
             return;
         }
+        #[cfg(unix)]
+        if self.config.terminal_restore == forge_config::TerminalRestoreMode::Auto {
+            self.reattach_live_runtime_tabs();
+        } else {
+            // Discovery is independent of the policy for new launches.
+            self.discover_live_runtime_tabs();
+        }
         if !self.agent_session_ids().is_empty() {
             self.select_agent_session();
         } else if !self.terminals.saved_tabs(self.files.root()).is_empty() {
+            // A live session held by another frontend is not an invitation to
+            // launch a replacement program, regardless of old shell restore mode.
+            if self
+                .terminals
+                .saved_tabs(self.files.root())
+                .iter()
+                .any(|t| t.runtime_id.is_some())
+            {
+                // Retained sessions are visible in the Agent sidebar.
+                // Do not reopen an intrusive modal each time the desktop is entered.
+                self.desktop.saved_collapsed = false;
+                let window = self.layout_state.geometry.window;
+                if window.width < 80 || window.height < 20 {
+                    // Narrow terminals do not have a sidebar.
+                    self.open_saved_terminals_menu();
+                }
+                return;
+            }
             match self.config.terminal_restore {
                 forge_config::TerminalRestoreMode::Auto => self.restore_saved_shells(),
                 forge_config::TerminalRestoreMode::Ask => self.open_saved_terminals_menu(),
@@ -131,6 +156,58 @@ impl App {
     }
 
     pub(super) fn open_shell_profiles(&mut self, set_default: bool) {
+        self.open_profiles(set_default, false);
+    }
+
+    pub(super) fn open_agent_profiles(&mut self) {
+        self.open_profiles(false, true);
+    }
+
+    pub(super) fn open_group_agent_profiles(&mut self, id: u64) {
+        let root = terminal_sessions::TerminalSessions::root_key(self.files.root());
+        if self.terminals.group(&root, id).is_none() {
+            return;
+        }
+        self.open_profiles(false, true);
+        let anchor = self.agent_hits.iter().find_map(|(area, action)| {
+            (*action == desktop::AgentAction::Group(id)).then_some((area.x, area.bottom()))
+        });
+        if let Some(menu) = &mut self.session.context_menu {
+            if let Some((x, y)) = anchor {
+                menu.anchor_x = x;
+                menu.anchor_y = y;
+            }
+            menu.target = ContextTarget::GroupAgentProfiles { root, id };
+        }
+    }
+
+    pub(super) fn choose_group_agent_profile(&mut self, root: PathBuf, id: u64, index: usize) {
+        if root != terminal_sessions::TerminalSessions::root_key(self.files.root()) {
+            return;
+        }
+        let Some(name) = self.terminals.group(&root, id).map(|g| g.name.clone()) else {
+            return;
+        };
+        let Some(profile) = self
+            .shell_profiles
+            .as_ref()
+            .and_then(|p| p.get(index))
+            .filter(|p| p.is_agent)
+            .cloned()
+        else {
+            return;
+        };
+        if self.open_terminal_at(Some(&profile), None) {
+            if let Some(id) = self.terminals.active.as_ref().map(|t| t.id) {
+                self.set_session_group(id, &name);
+            }
+        } else {
+            self.session.status =
+                format!("Cannot launch {}: {}", profile.name, self.session.status);
+        }
+    }
+
+    fn open_profiles(&mut self, set_default: bool, agent_only: bool) {
         if !set_default && !self.agent_desktop() {
             self.switch_desktop(desktop::Desktop::Agent);
             if !self.agent_desktop() {
@@ -151,10 +228,15 @@ impl App {
                 notify.notify_one();
             });
         }
-        self.render_shell_profiles_menu(set_default);
+        self.render_shell_profiles_menu(set_default, agent_only, None);
     }
 
-    fn render_shell_profiles_menu(&mut self, set_default: bool) {
+    fn render_shell_profiles_menu(
+        &mut self,
+        set_default: bool,
+        agent_only: bool,
+        previous_anchor: Option<(u16, u16)>,
+    ) {
         use forge_ui::ContextMenuItem;
         let mut items = Vec::new();
         let mut labels = std::collections::HashMap::new();
@@ -165,6 +247,9 @@ impl App {
                     .flatten()
                     .map(|p| p.id);
             for (i, profile) in profiles.iter().enumerate() {
+                if agent_only && !profile.is_agent {
+                    continue;
+                }
                 let action = ContextAction::ShellProfile(i);
                 items.push(ContextMenuItem {
                     action,
@@ -174,7 +259,7 @@ impl App {
                     action,
                     format!(
                         "{}{}",
-                        if embedded_terminal::shell::agent_name(&profile.command).is_some() {
+                        if profile.is_agent {
                             format!("Agent · {}", profile.name)
                         } else {
                             profile.name.clone()
@@ -192,8 +277,21 @@ impl App {
                 action: ContextAction::ShellLoading,
                 enabled: false,
             });
+            if agent_only {
+                labels.insert(ContextAction::ShellLoading, "Discovering agents…".into());
+            }
         }
-        if !set_default {
+        if agent_only && self.shell_profiles.is_some() && items.is_empty() {
+            items.push(ContextMenuItem {
+                action: ContextAction::ShellLoading,
+                enabled: false,
+            });
+            labels.insert(
+                ContextAction::ShellLoading,
+                "No agent profiles found".into(),
+            );
+        }
+        if !set_default && !agent_only {
             if !self.terminals.saved_tabs(self.files.root()).is_empty() {
                 items.push(ContextMenuItem {
                     action: ContextAction::ShowSavedTerminals,
@@ -202,6 +300,10 @@ impl App {
             }
             items.push(ContextMenuItem {
                 action: ContextAction::ShellDefaultMenu,
+                enabled: true,
+            });
+            items.push(ContextMenuItem {
+                action: ContextAction::AgentDefaultMenu,
                 enabled: true,
             });
         }
@@ -216,8 +318,28 @@ impl App {
             .find_map(|(area, action)| (*action == TerminalTabAction::Profiles).then_some(area.x))
             .unwrap_or_else(|| bar.right().saturating_sub(25));
         let y = bar.bottom();
-        self.session.context_menu =
-            ContextMenu::new(items, x, y, ContextTarget::TerminalProfiles { set_default });
+        // The launch surface owns its own anchor, including when discovery
+        // completes asynchronously. The terminal dropdown stays independent.
+        let (x, y) = if agent_only {
+            self.agent_hits
+                .iter()
+                .find_map(|(area, action)| {
+                    (*action == desktop::AgentAction::NewAgent).then_some((area.x, area.bottom()))
+                })
+                .or(previous_anchor)
+                .unwrap_or_else(|| {
+                    let window = self.layout_state.geometry.window;
+                    (window.x.saturating_add(1), window.y.saturating_add(3))
+                })
+        } else {
+            previous_anchor.unwrap_or((x, y))
+        };
+        let target = if agent_only {
+            ContextTarget::AgentProfiles
+        } else {
+            ContextTarget::TerminalProfiles { set_default }
+        };
+        self.session.context_menu = ContextMenu::new(items, x, y, target);
         if let Some(menu) = &mut self.session.context_menu {
             menu.labels = labels;
         }
@@ -231,11 +353,30 @@ impl App {
         if let Some(profiles) = result {
             self.shell_discovery = None;
             self.shell_profiles = Some(profiles);
-            if let Some(ContextTarget::TerminalProfiles { set_default }) =
-                self.session.context_menu.as_ref().map(|m| &m.target)
-            {
-                let set_default = *set_default;
-                self.render_shell_profiles_menu(set_default);
+            let pending = self.session.context_menu.as_ref().and_then(|menu| {
+                let (set_default, agent_only) = match &menu.target {
+                    ContextTarget::TerminalProfiles { set_default } => (*set_default, false),
+                    ContextTarget::AgentProfiles | ContextTarget::GroupAgentProfiles { .. } => {
+                        (false, true)
+                    }
+                    _ => return None,
+                };
+                Some((
+                    set_default,
+                    agent_only,
+                    (menu.anchor_x, menu.anchor_y),
+                    menu.target.clone(),
+                ))
+            });
+            if let Some((set_default, agent_only, anchor, target)) = pending {
+                self.render_shell_profiles_menu(set_default, agent_only, Some(anchor));
+                if matches!(target, ContextTarget::GroupAgentProfiles { .. }) {
+                    if let Some(menu) = &mut self.session.context_menu {
+                        menu.target = target;
+                        menu.anchor_x = anchor.0;
+                        menu.anchor_y = anchor.1;
+                    }
+                }
             }
         }
     }
@@ -261,8 +402,188 @@ impl App {
                 return;
             }
             self.session.status = format!("Default terminal: {}", profile.name);
-        } else {
-            self.open_terminal_with_profile(Some(&profile));
+        } else if !self.open_terminal_at(Some(&profile), None) {
+            self.session.status =
+                format!("Cannot launch {}: {}", profile.name, self.session.status);
+        }
+    }
+
+    pub(super) fn open_default_agent_menu(&mut self) {
+        self.open_default_agent_menu_for(None);
+    }
+
+    fn open_default_agent_menu_for(&mut self, explanation: Option<(PathBuf, String)>) {
+        use forge_ui::ContextMenuItem;
+        let language = self.config.ui_language;
+        let profiles = embedded_terminal::shell::local_profiles(&self.config.terminal);
+        let mut items = Vec::new();
+        let mut labels = std::collections::HashMap::new();
+        let mut profile_ids = Vec::new();
+        for profile in profiles.iter().filter(|p| p.is_agent) {
+            let action = ContextAction::ShellProfile(profile_ids.len());
+            profile_ids.push(profile.id.clone());
+            let supported =
+                embedded_terminal::shell::prompt_template(&self.config.terminal, profile).is_some();
+            items.push(ContextMenuItem {
+                action,
+                enabled: supported,
+            });
+            let selected = self.config.terminal.default_agent_profile.as_ref() == Some(&profile.id);
+            labels.insert(
+                action,
+                format!(
+                    "{}{}{}",
+                    if explanation.is_some() && supported {
+                        format!(
+                            "{} · {}",
+                            profile.name,
+                            language.pick(
+                                "Set & explain",
+                                "设为默认并解释",
+                                "既定に設定して解説",
+                                "Choisir et expliquer"
+                            )
+                        )
+                    } else {
+                        profile.name.clone()
+                    },
+                    if selected { " ✓" } else { "" },
+                    if supported {
+                        ""
+                    } else {
+                        " (configure prompt_args)"
+                    }
+                ),
+            );
+        }
+        items.push(ContextMenuItem {
+            action: ContextAction::ClearDefaultAgent,
+            enabled: self.config.terminal.default_agent_profile.is_some(),
+        });
+        labels.insert(
+            ContextAction::ClearDefaultAgent,
+            language
+                .pick(
+                    "No default agent",
+                    "不设置默认 Agent",
+                    "既定 Agent なし",
+                    "Aucun Agent par défaut",
+                )
+                .into(),
+        );
+        let window = self.layout_state.geometry.window;
+        self.session.context_menu = ContextMenu::new(
+            items,
+            window.x + window.width / 3,
+            window.y + window.height / 3,
+            ContextTarget::DefaultAgent {
+                profile_ids,
+                explanation,
+            },
+        );
+        if let Some(menu) = &mut self.session.context_menu {
+            menu.labels = labels;
+        }
+    }
+
+    pub(super) fn choose_default_agent(&mut self, id: Option<String>) -> bool {
+        if let Some(id) = &id {
+            let profiles = embedded_terminal::shell::local_profiles(&self.config.terminal);
+            if !profiles.iter().any(|p| {
+                &p.id == id
+                    && embedded_terminal::shell::prompt_template(&self.config.terminal, p).is_some()
+            }) {
+                self.session.status = "Agent profile unavailable or missing prompt_args".into();
+                return false;
+            }
+        }
+        let mut next = self.config.clone();
+        next.terminal.default_agent_profile = id.clone();
+        match next.save() {
+            Ok(()) => {
+                self.config = next;
+                self.session.status = match id {
+                    Some(id) => format!("Default agent: {id} · saved"),
+                    None => "Default agent cleared".into(),
+                };
+                true
+            }
+            Err(error) => {
+                self.session.status = format!("Cannot save default agent: {error}");
+                false
+            }
+        }
+    }
+
+    pub(super) fn launch_diff_explanation(&mut self) {
+        let prompt = match self.diff_explanation_prompt() {
+            Ok(value) => value,
+            Err(error) => {
+                self.session.status = error.into();
+                return;
+            }
+        };
+        let Some(id) = self.config.terminal.default_agent_profile.as_ref() else {
+            self.open_default_agent_menu_for(Some(prompt));
+            self.session.status = self
+                .config
+                .ui_language
+                .pick(
+                    "Choose an Agent to explain this change",
+                    "选择 Agent 解释此改动",
+                    "変更を解説する Agent を選択",
+                    "Choisir un Agent pour expliquer",
+                )
+                .into();
+            return;
+        };
+        let profiles = embedded_terminal::shell::local_profiles(&self.config.terminal);
+        let Some(profile) = profiles.iter().find(|p| &p.id == id).and_then(|p| {
+            embedded_terminal::shell::with_initial_prompt(&self.config.terminal, p, &prompt.1)
+        }) else {
+            self.open_default_agent_menu_for(Some(prompt));
+            self.session.status = self
+                .config
+                .ui_language
+                .pick(
+                    "Default Agent unavailable; choose another",
+                    "默认 Agent 不可用，请重新选择",
+                    "既定 Agent が利用できません",
+                    "Agent par défaut indisponible",
+                )
+                .into();
+            return;
+        };
+        if self.modal_open() || self.write_busy() {
+            self.session.status =
+                "Finish current dialog or write before explaining a change".into();
+            return;
+        }
+        let mut profile = profile;
+        profile.cwd = Some(prompt.0.clone());
+        // Open first; a failed launch must leave the user in the current Diff.
+        // Session installation can reconcile terminal input; preserve the
+        // Files desktop's actual return focus before handing it off.
+        let previous_focus = self.session.focus;
+        let previous_find = self.preview_state.find.input_active;
+        if self.open_terminal_at(Some(&profile), Some(&prompt.0)) {
+            self.session.focus = previous_focus;
+            self.preview_state.find.input_active = previous_find;
+            let id = self.terminals.active.as_ref().map(|t| t.id);
+            self.change_desktop(desktop::Desktop::Agent);
+            if let Some(id) = id {
+                self.activate_terminal_tab(id);
+            }
+            self.session.status = format!(
+                "{} · {}",
+                self.config.ui_language.pick(
+                    "Explain change",
+                    "解释改动",
+                    "変更を解説",
+                    "Expliquer"
+                ),
+                profile.name
+            );
         }
     }
 
@@ -281,15 +602,88 @@ impl App {
         self.shell_discovery = None;
         self.open_terminal_config_editor(path);
         self.session.status =
-            "Edit [terminal.profiles] in config.toml; changes reload on save".into();
+            "Edit [terminal.profiles]; agent = true marks custom agents; save to reload".into();
     }
 
     /// Only called on an explicit Terminal open. Failure leaves the
     /// corresponding descriptor dormant; do not loop or silently substitute.
+    #[cfg(unix)]
+    fn discover_live_runtime_tabs(&mut self) {
+        let root = terminal_sessions::TerminalSessions::root_key(self.files.root());
+        match embedded_terminal::EmbeddedTerminal::persistent_sessions() {
+            Ok(sessions) => self.terminals.merge_runtime_descriptors(&root, sessions),
+            Err(error) => self.session.status = format!("Cannot discover runtime: {error}"),
+        }
+    }
+
+    #[cfg(unix)]
+    fn reattach_live_runtime_tabs(&mut self) {
+        let root = terminal_sessions::TerminalSessions::root_key(self.files.root());
+        let sessions = match embedded_terminal::EmbeddedTerminal::persistent_sessions() {
+            Ok(sessions) => sessions,
+            Err(error) => {
+                self.session.status = format!("Cannot discover runtime: {error}");
+                return;
+            }
+        };
+        self.terminals
+            .merge_runtime_descriptors(&root, sessions.clone());
+        let preferred = self.terminals.preferred_rank(&root);
+        let mut attached = 0;
+        let mut index = 0;
+        let count = self.terminals.saved_tabs(&root).len();
+        for _ in 0..count {
+            let Some(tab) = self.terminals.saved_tabs(&root).get(index) else {
+                break;
+            };
+            let Some(id) = tab.runtime_id.as_ref() else {
+                index += 1;
+                continue;
+            };
+            if self.terminals.manually_detached(&root, id) {
+                index += 1;
+                continue;
+            }
+            let Some(info) = sessions.iter().find(|info| {
+                &info.id == id
+                    && info.workspace.as_deref() == Some(root.as_path())
+                    && info.exit_code.is_none()
+            }) else {
+                index += 1;
+                continue;
+            };
+            match embedded_terminal::EmbeddedTerminal::attach_persistent(
+                info.clone(),
+                self.terminal_notify.clone(),
+            ) {
+                Ok(mut term) => {
+                    let tab = self
+                        .terminals
+                        .take_saved(&root, index)
+                        .expect("saved runtime descriptor");
+                    term.sidebar_rank = tab.sidebar_rank;
+                    term.sidebar_group = tab.sidebar_group;
+                    term.set_session_alias(tab.session_alias.as_deref().unwrap_or(""));
+                    self.terminals.install(term);
+                    attached += 1;
+                }
+                Err(error) => {
+                    self.session.status = format!("Cannot reattach {id}: {error}");
+                    index += 1;
+                }
+            }
+        }
+        if attached > 0 {
+            self.terminals.activate_preferred(&root, preferred);
+            self.reconcile_terminal_focus();
+            self.desktop.agent_reveal_selection = true;
+        }
+    }
     fn restore_saved_shells(&mut self) {
         let root = self.files.root().to_path_buf();
         let count = self.terminals.saved_tabs(&root).len();
         let mut index = 0;
+        let preferred = self.terminals.preferred_rank(&root);
         let mut restored = 0;
         for _ in 0..count {
             let Some(tab) = self.terminals.take_saved(&root, index) else {
@@ -302,6 +696,10 @@ impl App {
                     index += 1;
                 }
             }
+        }
+        if restored > 0 {
+            self.terminals.activate_preferred(&root, preferred);
+            self.reconcile_terminal_focus();
         }
         if restored != count {
             self.session.status =
@@ -326,11 +724,15 @@ impl App {
         }
         items.push(forge_ui::ContextMenuItem {
             action: ContextAction::NewTerminalWithoutRestore,
-            enabled: self.terminals.project_tab_count(&root) < 8,
+            enabled: self.terminals.can_open(self.config.max_live_sessions),
         });
         items.push(forge_ui::ContextMenuItem {
             action: ContextAction::DiscardSavedTerminals,
-            enabled: !labels.is_empty(),
+            enabled: self
+                .terminals
+                .saved_tabs(&root)
+                .iter()
+                .any(|tab| tab.runtime_id.is_none()),
         });
         let bar = self.terminal_tab_bar;
         let x = if bar.width == 0 { 4 } else { bar.x };
@@ -351,20 +753,185 @@ impl App {
             ContextAction::NewTerminalWithoutRestore => self.open_terminal_tab(),
             ContextAction::DiscardSavedTerminals => {
                 self.terminals.clear_saved(&root);
-                self.session.status = "Saved terminal descriptors forgotten".into();
+                self.save_workspace_state();
+                self.session.status =
+                    "Saved launch records forgotten; runtime sessions retained".into();
+            }
+            ContextAction::ForgetSavedTerminal(index) => {
+                if let Some(tab) = self.terminals.saved_tabs(&root).get(index).cloned() {
+                    let title = tab.label.clone();
+                    self.confirm(tools::Operation::ForgetSavedSession{root,index,expected:Box::new(tab)},format!("Forget {title}? This removes a saved launch record only. Retained Runtime sessions must be opened and closed explicitly."),None);
+                }
             }
             ContextAction::RestoreTerminal(index) => {
                 let Some(tab) = self.terminals.take_saved(&root, index) else {
                     return;
                 };
-                let result = self.restore_terminal_descriptor(&tab, true);
-                if let Err(error) = result {
-                    self.terminals.put_saved_back(&root, index, tab);
-                    self.session.status = format!("Cannot restore terminal: {error}");
+                match self.restore_terminal_descriptor(&tab, true) {
+                    Ok(()) => {
+                        if let Some(id) = tab.runtime_id.as_deref() {
+                            self.terminals.mark_reattached(&root, id);
+                        }
+                        self.desktop.agent_reveal_selection = true;
+                        self.save_workspace_state();
+                    }
+                    Err(error) => {
+                        self.terminals.put_saved_back(&root, index, tab);
+                        self.desktop.saved_collapsed = false;
+                        self.session.status = format!("Cannot restore terminal: {error}");
+                    }
                 }
             }
             _ => {}
         }
+    }
+
+    pub(super) fn forget_saved_terminal(
+        &mut self,
+        root: PathBuf,
+        index: usize,
+        expected: &embedded_terminal::RestorableTab,
+    ) {
+        if root != self.files.root()
+            || self.terminals.saved_tabs(&root).get(index) != Some(expected)
+        {
+            self.session.status = "Cannot forget saved record: workspace or record changed".into();
+            return;
+        }
+        if let Some(id) = expected.runtime_id.as_deref() {
+            #[cfg(unix)]
+            match embedded_terminal::EmbeddedTerminal::persistent_sessions() {
+                Ok(sessions) if sessions.iter().any(|session| session.id == id) => {
+                    self.session.status="Cannot forget saved record: retained Runtime session still exists; open and close it explicitly".into();
+                    return;
+                }
+                Ok(_) => {}
+                Err(error) => {
+                    self.session.status = format!("Cannot forget saved record: {error}");
+                    return;
+                }
+            }
+            #[cfg(not(unix))]
+            {
+                let _ = id;
+                self.session.status =
+                    "Cannot forget saved record: Runtime unavailable on this platform".into();
+                return;
+            }
+        }
+        self.terminals.take_saved(&root, index);
+        if let Some(id) = expected.runtime_id.as_deref() {
+            self.terminals.mark_reattached(&root, id);
+        }
+        self.save_workspace_state();
+        self.session.status = "Saved record forgotten".into();
+    }
+
+    pub(super) fn reconnect_agent_session(&mut self, id: u64) {
+        let root = terminal_sessions::TerminalSessions::root_key(self.files.root());
+        let Some(runtime_id) = self
+            .terminals
+            .get(id)
+            .filter(|t| t.disconnected())
+            .and_then(|t| t.persistent_id())
+            .map(str::to_owned)
+        else {
+            return;
+        };
+        // Drop the stale frontend attachment, retain its metadata and never
+        // create a substitute process. If its lease is still releasing,
+        // the saved entry remains available for an explicit later retry.
+        if self.terminals.detach_by_id(&root, id) {
+            self.tab_interaction.forget(tab_group::TabKey::Terminal(id));
+            self.select_agent_session();
+            self.reconcile_terminal_focus();
+            self.desktop.saved_collapsed = false;
+            self.save_workspace_state();
+            if let Some(index) = self
+                .terminals
+                .saved_tabs(&root)
+                .iter()
+                .position(|t| t.runtime_id.as_deref() == Some(runtime_id.as_str()))
+            {
+                self.apply_saved_terminal_action(root, ContextAction::RestoreTerminal(index));
+            }
+        }
+    }
+
+    pub(super) fn relaunch_agent_session(&mut self, id: u64, restart: bool) {
+        let root = terminal_sessions::TerminalSessions::root_key(self.files.root());
+        let Some(old) = self
+            .terminals
+            .get(id)
+            .filter(|t| t.workspace_origin() == Some(root.as_path()))
+        else {
+            return;
+        };
+        let mut tab = old.recovery_descriptor(false);
+        tab.sidebar_rank = None;
+        tab.runtime_id = None;
+        if !restart {
+            tab.session_alias = None;
+        }
+        if let Err(error) = self.restore_terminal_descriptor(&tab, true) {
+            self.session.status = format!("Cannot launch replacement: {error}");
+            return;
+        }
+        let new_id = self
+            .terminals
+            .active
+            .as_ref()
+            .map(|t| t.id)
+            .expect("successful terminal launch");
+        if let Some(name) = tab.sidebar_group.as_deref() {
+            self.terminals.expand_group(&root, name);
+        }
+        self.desktop.agent_reveal_selection = true;
+        self.save_workspace_state();
+        if restart {
+            self.session.status = "Replacement created; original retained".into();
+            self.confirm(tools::Operation::FinishRestart{original:id,replacement:new_id},
+                "Replacement process created, but Agent readiness is not verified. Enter ends the original. Esc keeps both sessions so you can inspect the replacement first.".into(),None);
+        } else {
+            self.session.status = "Session duplicated (new process)".into();
+        }
+    }
+
+    pub(super) fn finish_agent_restart(&mut self, original: u64, replacement: u64) {
+        use std::sync::atomic::Ordering;
+        let root = terminal_sessions::TerminalSessions::root_key(self.files.root());
+        let Some(old) = self
+            .terminals
+            .get(original)
+            .filter(|t| t.workspace_origin() == Some(root.as_path()))
+        else {
+            return;
+        };
+        let rank = old.sidebar_rank;
+        if original == replacement
+            || !self.terminals.get(replacement).is_some_and(|t| {
+                t.workspace_origin() == Some(root.as_path())
+                    && !t.ended.load(Ordering::Acquire)
+                    && !t.disconnected()
+            })
+        {
+            self.session.status =
+                "Cannot launch replacement: replacement is no longer available; original retained"
+                    .into();
+            return;
+        }
+        self.close_terminal_tab_now(original);
+        if self.terminals.get(original).is_some() {
+            self.session.status =
+                "Cannot terminate runtime session: replacement launched, original retained".into();
+            return;
+        }
+        if let Some(new) = self.terminals.get_mut(replacement) {
+            new.sidebar_rank = rank;
+        }
+        self.activate_terminal_tab(replacement);
+        self.save_workspace_state();
+        self.session.status = "Session restarted (new process)".into();
     }
 
     fn restore_terminal_descriptor(
@@ -372,6 +939,46 @@ impl App {
         tab: &embedded_terminal::RestorableTab,
         explicit: bool,
     ) -> anyhow::Result<()> {
+        if let Some(id) = &tab.runtime_id {
+            #[cfg(unix)]
+            {
+                let root = terminal_sessions::TerminalSessions::root_key(self.files.root());
+                let info = embedded_terminal::EmbeddedTerminal::persistent_sessions()?
+                    .into_iter()
+                    .find(|s| &s.id == id && s.workspace.as_deref() == Some(root.as_path()))
+                    .ok_or_else(|| {
+                        anyhow::anyhow!(
+                            "Live runtime session is unavailable; no command was restarted"
+                        )
+                    })?;
+                let mut next = embedded_terminal::EmbeddedTerminal::attach_persistent(
+                    info,
+                    self.terminal_notify.clone(),
+                )?;
+                next.sidebar_rank = tab.sidebar_rank;
+                next.sidebar_group = tab.sidebar_group.clone();
+                next.set_session_alias(tab.session_alias.as_deref().unwrap_or(""));
+                self.terminals.install(next);
+                self.reconcile_terminal_focus();
+                self.session.status = if self
+                    .terminals
+                    .active
+                    .as_ref()
+                    .is_some_and(|t| t.ended.load(std::sync::atomic::Ordering::Acquire))
+                {
+                    "Opened retained terminal archive"
+                } else {
+                    "Reattached original terminal"
+                }
+                .into();
+                return Ok(());
+            }
+            #[cfg(not(unix))]
+            {
+                let _ = id;
+                anyhow::bail!("persistent terminal runtime is unavailable on this platform");
+            }
+        }
         let directory = tab.directory();
         anyhow::ensure!(
             directory.is_absolute() && directory.is_dir(),
@@ -395,10 +1002,7 @@ impl App {
             None
         };
         anyhow::ensure!(
-            explicit
-                || profile
-                    .as_ref()
-                    .is_none_or(|p| embedded_terminal::shell::agent_name(&p.command).is_none()),
+            explicit || profile.as_ref().is_none_or(|p| !p.is_agent),
             "Agent profiles require explicit launch"
         );
         anyhow::ensure!(
@@ -414,15 +1018,15 @@ impl App {
             "{}",
             self.session.status
         );
+        if let Some(term) = &mut self.terminals.active {
+            if tab.sidebar_rank.is_some() {
+                term.sidebar_rank = tab.sidebar_rank;
+            }
+            term.sidebar_group = tab.sidebar_group.clone();
+            term.set_session_alias(tab.session_alias.as_deref().unwrap_or(""));
+        }
         self.session.status = "Restored terminal (new shell session)".into();
         Ok(())
-    }
-
-    fn open_terminal_with_profile(
-        &mut self,
-        profile: Option<&embedded_terminal::shell::ShellProfile>,
-    ) {
-        self.open_terminal_at(profile, None);
     }
 
     fn open_terminal_at(
@@ -439,36 +1043,58 @@ impl App {
         directory: Option<&Path>,
         history: Option<&embedded_terminal::HistorySnapshot>,
     ) -> bool {
-        if !self.terminals.can_open(self.config.max_live_sessions) {
+        // A reattachment does not create a process. For new launches use
+        // authoritative retained processes plus locally owned native PTYs.
+        #[cfg(unix)]
+        let live_count = match embedded_terminal::EmbeddedTerminal::persistent_sessions() {
+            Ok(runtime) => self.terminals.live_process_count(&runtime),
+            Err(error) => {
+                self.session.status = format!("Cannot discover runtime capacity: {error}");
+                return false;
+            }
+        };
+        #[cfg(not(unix))]
+        let live_count = self.terminals.live_count();
+        if live_count >= self.config.max_live_sessions.clamp(1, 64) {
             self.session.status = format!(
                 "Global live session limit: {} (Settings)",
                 self.config.max_live_sessions.clamp(1, 64)
             );
             return false;
         }
-        if self.terminals.project_tab_count(self.files.root()) >= 8 {
-            self.session.status = "Project session limit: 8 live or saved sessions".into();
-            return false;
-        }
         let cwd = directory.unwrap_or_else(|| self.files.root());
         let notify = self.terminal_notify.clone();
-        let next = match (profile, history) {
-            (_, Some(history)) => embedded_terminal::EmbeddedTerminal::start_with_history(
+        let next = if embedded_terminal::EmbeddedTerminal::persistent_enabled(
+            self.config.terminal_persistence,
+            profile.is_some_and(|p| p.is_agent),
+        ) {
+            embedded_terminal::EmbeddedTerminal::start_persistent(
                 cwd,
                 80,
                 12,
                 notify,
                 profile,
-                Some(history),
-            ),
-            (Some(profile), None) => embedded_terminal::EmbeddedTerminal::start_with_profile(
-                cwd,
-                80,
-                12,
-                notify,
-                Some(profile),
-            ),
-            (None, None) => embedded_terminal::EmbeddedTerminal::start(cwd, 80, 12, notify),
+                &terminal_sessions::TerminalSessions::root_key(self.files.root()),
+            )
+        } else {
+            match (profile, history) {
+                (_, Some(history)) => embedded_terminal::EmbeddedTerminal::start_with_history(
+                    cwd,
+                    80,
+                    12,
+                    notify,
+                    profile,
+                    Some(history),
+                ),
+                (Some(profile), None) => embedded_terminal::EmbeddedTerminal::start_with_profile(
+                    cwd,
+                    80,
+                    12,
+                    notify,
+                    Some(profile),
+                ),
+                (None, None) => embedded_terminal::EmbeddedTerminal::start(cwd, 80, 12, notify),
+            }
         };
         match next {
             Ok(mut next) => {
@@ -534,10 +1160,17 @@ impl App {
         if self.config.confirm_session_close
             && !term.ended.load(std::sync::atomic::Ordering::Acquire)
         {
-            let detail = format!(
-                "Close session {}? Running commands or agents may be interrupted.",
-                term.display_title()
-            );
+            let detail = if term.persistent_id().is_some() {
+                format!(
+                    "Terminate session {}? This stops the background process, not just the tab.",
+                    term.display_title()
+                )
+            } else {
+                format!(
+                    "Close session {}? Running commands or agents may be interrupted.",
+                    term.display_title()
+                )
+            };
             self.cancel_pointer_capture();
             self.confirm(tools::Operation::CloseSession(id), detail, None);
             return;
@@ -546,6 +1179,12 @@ impl App {
     }
 
     pub(super) fn close_terminal_tab_now(&mut self, id: u64) {
+        if let Some(term) = self.terminals.get(id) {
+            if let Err(error) = term.terminate_persistent() {
+                self.session.status = format!("Cannot terminate runtime session: {error}");
+                return;
+            }
+        }
         let was_detached = self.detached_terminal_id() == Some(id);
         let main = self.main_terminal_id();
         if self.terminals.close_by_id(id) {
@@ -563,6 +1202,7 @@ impl App {
                 self.after_split_terminal_close(id, was_detached, main);
             }
             self.reconcile_terminal_focus();
+            self.save_workspace_state();
             self.session.status = "Terminal tab closed".into();
         }
     }
@@ -598,6 +1238,15 @@ impl App {
         match action {
             TerminalTabAction::Activate(id) => self.activate_terminal_tab(id),
             TerminalTabAction::Close(id) => self.close_terminal_tab_by_id(id),
+            TerminalTabAction::SessionMenu(id) => {
+                let anchor = self
+                    .terminal_tab_hits
+                    .iter()
+                    .find(|(_, a)| *a == action)
+                    .map(|(r, _)| (r.x, r.bottom()))
+                    .unwrap_or((1, 2));
+                self.open_agent_context(desktop::AgentAction::Select(id), anchor.0, anchor.1);
+            }
             TerminalTabAction::New => self.open_terminal_tab(),
             TerminalTabAction::Profiles => self.open_shell_profiles(false),
             TerminalTabAction::Previous => self.switch_terminal_tab(true),
@@ -1525,13 +2174,16 @@ impl App {
                         self.scroll_preview(sign * page);
                     }
                     PaneFocus::List | PaneFocus::Staging if self.in_git_sidebar() => {
-                        let page = self
-                            .layout_state
-                            .geometry
-                            .list_inner
-                            .height
-                            .saturating_sub(2)
-                            .max(1) as isize;
+                        let geometry = &self.layout_state.geometry;
+                        let area = if self.scm.scm_selected
+                            >= Self::git_history_start(&self.scm_rows())
+                            && geometry.git_history_body.height > 0
+                        {
+                            geometry.git_history_body
+                        } else {
+                            geometry.list_inner
+                        };
+                        let page = area.height.saturating_sub(2).max(1) as isize;
                         self.move_scm(sign * page);
                     }
                     _ => {
@@ -1581,7 +2233,7 @@ impl App {
             .or_else(|| HitGeometry::new(&self.layout_state.geometry).activity(point))
     }
 
-    fn pointer_capture(&self) -> Option<input_router::PointerCapture> {
+    pub(super) fn pointer_capture(&self) -> Option<input_router::PointerCapture> {
         input_router::PointerCapture::resolve(
             self.layout_state.splitter.captured(),
             self.terminals
@@ -1673,6 +2325,54 @@ impl App {
         }
     }
 
+    fn handle_splitter_mouse(&mut self, mouse: MouseEvent, modal: bool) -> bool {
+        let sidebar_visible = self.layout_state.sidebar_visible() || self.agent_desktop();
+        let splitter_gesture = self.layout_state.splitter.mouse(
+            mouse,
+            &self.layout_state.geometry,
+            sidebar_visible,
+            modal,
+        );
+        match splitter_gesture {
+            SplitterGesture::Started => {
+                self.session.activity_pressed = None;
+                true
+            }
+            SplitterGesture::Moved(SplitterAxis::GitHistory, row)
+            | SplitterGesture::Released(SplitterAxis::GitHistory, row) => {
+                let area = self.layout_state.geometry.list;
+                let available = area.height.saturating_sub(2).max(1);
+                self.scm.changes_percent = ((u32::from(row.saturating_sub(area.y)) * 100
+                    / u32::from(available))
+                .clamp(10, 90)) as u16;
+                true
+            }
+            SplitterGesture::Moved(SplitterAxis::Horizontal, row)
+            | SplitterGesture::Released(SplitterAxis::Horizontal, row) => {
+                self.layout_state.resize_terminal_at(row);
+                true
+            }
+            SplitterGesture::Moved(SplitterAxis::TerminalVertical, column)
+            | SplitterGesture::Released(SplitterAxis::TerminalVertical, column) => {
+                self.layout_state.resize_terminal_width_at(column);
+                true
+            }
+            SplitterGesture::Moved(SplitterAxis::Vertical, column)
+            | SplitterGesture::Released(SplitterAxis::Vertical, column) => {
+                if self.agent_desktop() {
+                    self.layout_state.resize_agent_sidebar_at(column);
+                    if matches!(splitter_gesture, SplitterGesture::Released(..)) {
+                        self.save_workspace_state();
+                    }
+                } else {
+                    self.layout_state.resize_sidebar_at(column);
+                }
+                true
+            }
+            SplitterGesture::None => false,
+        }
+    }
+
     pub(super) fn handle_mouse(&mut self, mouse: MouseEvent) {
         // Confirmation owns the entire surface, including its backdrop.
         // Do this before hover, drag continuation or PTY hit testing.
@@ -1690,6 +2390,15 @@ impl App {
         }
         let point = ratatui::layout::Position::new(mouse.column, mouse.row);
         self.scrollbar_pointer = Some(point);
+        // A captured divider must win over sidebar rows and PTY mouse input,
+        // including a release outside the splitter itself.
+        if self.layout_state.splitter.captured() {
+            if self.modal_open() || matches!(mouse.kind, MouseEventKind::Down(MouseButton::Left)) {
+                self.cancel_pointer_capture();
+            } else if self.handle_splitter_mouse(mouse, false) {
+                return;
+            }
+        }
         if matches!(mouse.kind, MouseEventKind::Moved) {
             if let Some(pressed) = self.session.activity_pressed {
                 if self.activity_at(mouse.column, mouse.row) != Some(pressed) {
@@ -1712,9 +2421,10 @@ impl App {
             // Preserve xterm mouse-tracking for an embedded PTY, but it owns
             // its own focus; motion alone cannot focus it or the workspace.
             let modal = self.modal_open();
+            let sidebar_visible = self.layout_state.sidebar_visible() || self.agent_desktop();
             self.layout_state.splitter.hover(
                 &self.layout_state.geometry,
-                self.layout_state.sidebar_visible(),
+                sidebar_visible,
                 point,
                 modal,
             );
@@ -1732,6 +2442,9 @@ impl App {
             return;
         }
         let modal = self.modal_open();
+        if self.agent_desktop() && self.continue_tab_drag(mouse, modal) {
+            return;
+        }
         if !modal {
             if let Some(menu) = self.menu_hits.action_at(mouse.column, mouse.row) {
                 if matches!(mouse.kind, MouseEventKind::Down(MouseButton::Left)) {
@@ -1756,7 +2469,16 @@ impl App {
                 }
                 if let Some(action) = self.agent_hits.action_at(mouse.column, mouse.row) {
                     if matches!(mouse.kind, MouseEventKind::Down(MouseButton::Left)) {
+                        if let desktop::AgentAction::Group(id) = action {
+                            self.begin_agent_group_drag(id, mouse);
+                            return;
+                        }
                         self.handle_agent_action(action);
+                        if let desktop::AgentAction::Select(id) = action {
+                            self.begin_tab_drag(tab_group::TabKey::Terminal(id), mouse);
+                        }
+                    } else if matches!(mouse.kind, MouseEventKind::Down(MouseButton::Right)) {
+                        self.open_agent_context(action, mouse.column, mouse.row);
                     } else if let (
                         MouseEventKind::Down(MouseButton::Middle),
                         desktop::AgentAction::Select(id),
@@ -1797,33 +2519,8 @@ impl App {
         // Both dividers share one pointer-capturing splitter component.
         // It owns a gesture until release (including outside the hit region)
         // and prevents accidental file clicks or PTY mouse injection.
-        let splitter_gesture = self.layout_state.splitter.mouse(
-            mouse,
-            &self.layout_state.geometry,
-            self.layout_state.sidebar_visible(),
-            modal,
-        );
-        match splitter_gesture {
-            SplitterGesture::Started => {
-                self.session.activity_pressed = None;
-                return;
-            }
-            SplitterGesture::Moved(SplitterAxis::Horizontal, row)
-            | SplitterGesture::Released(SplitterAxis::Horizontal, row) => {
-                self.layout_state.resize_terminal_at(row);
-                return;
-            }
-            SplitterGesture::Moved(SplitterAxis::TerminalVertical, column)
-            | SplitterGesture::Released(SplitterAxis::TerminalVertical, column) => {
-                self.layout_state.resize_terminal_width_at(column);
-                return;
-            }
-            SplitterGesture::Moved(SplitterAxis::Vertical, column)
-            | SplitterGesture::Released(SplitterAxis::Vertical, column) => {
-                self.layout_state.resize_sidebar_at(column);
-                return;
-            }
-            SplitterGesture::None => {}
+        if self.handle_splitter_mouse(mouse, modal) {
+            return;
         }
         // Activity Bar is a click target, never an on-press navigation target.
         // A stray press reported during mouse movement must not switch Files/Git.
@@ -2123,8 +2820,23 @@ impl App {
             }
             if let Some(hit) = HitGeometry::new(&self.layout_state.geometry).header(point) {
                 match hit {
+                    HeaderHit::Branches => self.run_command(tools::Command::Branches),
                     HeaderHit::Sync => self.run_command(tools::Command::Sync),
                     HeaderHit::OpenFile => self.open_selected_worktree_file(),
+                    HeaderHit::ExplainDiff => {
+                        self.session.focus = PaneFocus::Preview;
+                        self.launch_diff_explanation();
+                    }
+                    HeaderHit::ExplainHunk => {
+                        if let Some(index) = self
+                            .preview_state
+                            .diff_hunk_at(self.layout_state.geometry.preview_inner, point)
+                        {
+                            self.preview_state.hunk_index = Some(index);
+                            self.session.focus = PaneFocus::Preview;
+                            self.launch_diff_explanation();
+                        }
+                    }
                     HeaderHit::MarkdownPreview | HeaderHit::MarkdownCode => {
                         self.set_markdown_code(hit == HeaderHit::MarkdownCode);
                         self.session.focus = PaneFocus::Preview;
@@ -2179,6 +2891,9 @@ impl App {
                     if mouse.modifiers == KeyModifiers::CONTROL {
                         self.open_live_diff_line(point);
                     } else {
+                        self.preview_state.hunk_index = self
+                            .preview_state
+                            .diff_hunk_at(self.layout_state.geometry.preview_inner, point);
                         self.open_diff_context_menu(col, row);
                     }
                 } else if over_list && git {
@@ -2186,13 +2901,7 @@ impl App {
                     if let Some(RowHit {
                         index: flat,
                         pinned: _,
-                    }) = (ListHitGeometry {
-                        area: self.layout_state.geometry.list_inner,
-                        scroll: self.scm.scroll_scm,
-                        sticky: &self.scm.sticky_headers,
-                        len: rows.len(),
-                    })
-                    .row(point)
+                    }) = self.git_row_hit(point, &rows)
                     {
                         if let Some(ScmRow::Change { column, index, .. }) = rows.get(flat) {
                             self.open_staging_context_menu(*column, *index, col, row);
@@ -2234,13 +2943,7 @@ impl App {
                     if let Some(RowHit {
                         index: flat,
                         pinned,
-                    }) = (ListHitGeometry {
-                        area: self.layout_state.geometry.list_inner,
-                        scroll: self.scm.scroll_scm,
-                        sticky: &self.scm.sticky_headers,
-                        len: rows.len(),
-                    })
-                    .row(point)
+                    }) = self.git_row_hit(point, &rows)
                     {
                         let same = flat == self.scm.scm_selected;
                         self.scm.scm_selected = flat;
@@ -2249,7 +2952,12 @@ impl App {
                         if pinned {
                             // Clicking a sticky title navigates to its real
                             // location; it must not collapse the subtree.
-                            self.scm.scroll_scm = flat;
+                            let split = Self::git_history_start(&rows);
+                            if flat > split {
+                                self.scm.history_scroll = flat - split - 1;
+                            } else {
+                                self.scm.scroll_scm = flat;
+                            }
                             return;
                         }
                         match self.selected_scm_row() {
@@ -2399,7 +3107,7 @@ impl App {
             MouseEventKind::ScrollUp => {
                 if over_list || (!over_preview && self.sidebar_focused()) {
                     if self.in_git_sidebar() {
-                        self.wheel_scroll_git(-3);
+                        self.wheel_scroll_git_at(-3, point);
                     } else {
                         self.wheel_scroll_files(-3);
                     }
@@ -2410,7 +3118,7 @@ impl App {
             MouseEventKind::ScrollDown => {
                 if over_list || (!over_preview && self.sidebar_focused()) {
                     if self.in_git_sidebar() {
-                        self.wheel_scroll_git(3);
+                        self.wheel_scroll_git_at(3, point);
                     } else {
                         self.wheel_scroll_files(3);
                     }
@@ -2434,17 +3142,74 @@ impl App {
             .min(self.files.visible.len() - 1);
     }
 
-    pub(super) fn wheel_scroll_git(&mut self, delta: isize) {
-        let count = self.scm_rows().len();
-        if count == 0 {
-            return;
+    fn git_history_start(rows: &[ScmRow]) -> usize {
+        rows.iter()
+            .position(|r| matches!(r, ScmRow::HistorySection { .. }))
+            .unwrap_or(rows.len())
+    }
+
+    fn git_row_hit(&self, point: ratatui::layout::Position, rows: &[ScmRow]) -> Option<RowHit> {
+        let geometry = &self.layout_state.geometry;
+        let split = Self::git_history_start(rows);
+        // Keep legacy synthetic geometry (unit tests and pre-render callers).
+        if geometry.git_history_header.height == 0 {
+            return ListHitGeometry {
+                area: geometry.list_inner,
+                scroll: self.scm.scroll_scm,
+                sticky: &self.scm.sticky_headers,
+                len: rows.len(),
+            }
+            .row(point);
         }
+        if geometry.git_history_header.contains(point) {
+            return Some(RowHit {
+                index: split,
+                pinned: false,
+            });
+        }
+        if geometry.git_history_body.contains(point) {
+            return ListHitGeometry {
+                area: geometry.git_history_body,
+                scroll: self.scm.history_scroll,
+                sticky: &self.scm.history_sticky,
+                len: rows.len().saturating_sub(split + 1),
+            }
+            .row(point)
+            .map(|hit| RowHit {
+                index: hit.index + split + 1,
+                pinned: hit.pinned,
+            });
+        }
+        ListHitGeometry {
+            area: geometry.list_inner,
+            scroll: self.scm.scroll_scm,
+            sticky: &self.scm.sticky_headers,
+            len: split,
+        }
+        .row(point)
+    }
+
+    fn wheel_scroll_git_at(&mut self, delta: isize, point: ratatui::layout::Position) {
+        let rows = self.scm_rows();
+        let split = Self::git_history_start(&rows);
+        let geometry = &self.layout_state.geometry;
+        let history = geometry.git_history_body.contains(point)
+            || geometry.git_history_header.contains(point)
+            || (!geometry.list.contains(point) && self.scm.scm_selected >= split);
         self.scm.follow_selection = false;
-        self.scm.scroll_scm = self
-            .scm
-            .scroll_scm
-            .saturating_add_signed(delta)
-            .min(count - 1);
+        if history {
+            self.scm.history_scroll = self
+                .scm
+                .history_scroll
+                .saturating_add_signed(delta)
+                .min(rows.len().saturating_sub(split + 2));
+        } else {
+            self.scm.scroll_scm = self
+                .scm
+                .scroll_scm
+                .saturating_add_signed(delta)
+                .min(split.saturating_sub(1));
+        }
     }
 
     pub(super) fn diff_selected_file(&mut self) {
@@ -2532,7 +3297,10 @@ impl App {
             )),
             ScrollbarTarget::Sidebar => {
                 let (first, total) = if self.in_git_sidebar() {
-                    (self.scm.scroll_scm, self.scm_rows().len())
+                    (
+                        self.scm.scroll_scm,
+                        Self::git_history_start(&self.scm_rows()),
+                    )
                 } else {
                     (self.files.scroll, self.files.visible.len())
                 };
@@ -2540,6 +3308,15 @@ impl App {
                     self.layout_state.geometry.sidebar_scrollbar,
                     first,
                     total,
+                ))
+            }
+            ScrollbarTarget::GitHistory => {
+                let rows = self.scm_rows();
+                Some(VerticalScrollbar::new(
+                    self.layout_state.geometry.git_history_scrollbar,
+                    self.scm.history_scroll,
+                    rows.len()
+                        .saturating_sub(Self::git_history_start(&rows) + 1),
                 ))
             }
             ScrollbarTarget::PreviewHorizontal => None,
@@ -2584,12 +3361,15 @@ impl App {
                     self.maybe_request_preview_page();
                 }
             }
+            ScrollbarTarget::GitHistory => {
+                self.scm.follow_selection = false;
+                self.scm.history_scroll = scroll;
+            }
             ScrollbarTarget::Sidebar => {
                 self.session.focus = PaneFocus::List;
                 if self.in_git_sidebar() {
                     self.scm.follow_selection = false;
                     self.scm.scroll_scm = scroll;
-                    self.maybe_page_history();
                 } else {
                     self.files.follow_selection = false;
                     self.files.scroll = scroll;
@@ -3195,6 +3975,121 @@ changed
         assert_eq!(app.typing_owner(), input_router::KeyOwner::Terminal);
         app.handle_mouse(event(up, 36, 25));
         assert!(app.pointer_capture().is_none());
+    }
+
+    #[tokio::test]
+    async fn agent_sidebar_splitter_captures_and_preserves_files_width() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut app = create_workspace_at(ColorMode::Ansi16, dir.path().to_path_buf());
+        app.change_desktop(desktop::Desktop::Agent);
+        app.layout_state.set_sidebar_visible(false);
+        app.layout_state.geometry.window = Rect::new(0, 0, 120, 40);
+        app.layout_state.geometry.sidebar_divider = Rect::new(24, 1, 1, 38);
+        let send = |app: &mut App, kind, column, row| {
+            app.handle_mouse(MouseEvent {
+                kind,
+                column,
+                row,
+                modifiers: KeyModifiers::NONE,
+            });
+        };
+        send(&mut app, MouseEventKind::Moved, 24, 5);
+        assert!(app
+            .layout_state
+            .splitter
+            .highlighted(SplitterAxis::Vertical));
+        send(&mut app, MouseEventKind::Down(MouseButton::Left), 24, 5);
+        assert_eq!(
+            app.pointer_capture(),
+            Some(input_router::PointerCapture::Splitter)
+        );
+        send(&mut app, MouseEventKind::Drag(MouseButton::Left), 49, 5);
+        assert_eq!(app.layout_state.agent_sidebar_width(120), 50);
+        send(&mut app, MouseEventKind::Up(MouseButton::Left), 59, 0);
+        assert_eq!(app.layout_state.agent_sidebar_width(120), 60);
+        assert!(app.pointer_capture().is_none());
+        assert_eq!(app.layout_state.sidebar_width(), 30);
+        assert!(!app.layout_state.sidebar_visible());
+        let snapshot = app.layout_state.snapshot();
+        let mut restored = layout_state::LayoutState::default();
+        restored.restore(snapshot);
+        assert_eq!(restored.agent_sidebar_width(80), 40);
+        assert_eq!(restored.agent_sidebar_width(120), 60);
+        assert_eq!(restored.sidebar_width(), 30);
+    }
+
+    #[tokio::test]
+    async fn git_history_splitter_and_wheel_own_only_their_panel() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut app = create_workspace_at(ColorMode::Ansi16, dir.path().to_path_buf());
+        let mut snapshot = StatusSnapshot::new(dir.path().to_owned());
+        for i in 0..60 {
+            snapshot.push_change(
+                format!("file-{i}.rs"),
+                forge_model::GitStatus::Modified,
+                DiffSide::Unstaged,
+            );
+        }
+        snapshot.finish();
+        app.scm.set_status(Some(snapshot));
+        app.session.activity = ActivityTab::Git;
+        app.history.set_expanded(true);
+        app.history.seed(
+            (0..30)
+                .map(|i| forge_git::GraphCommit {
+                    id: format!("{i:040x}"),
+                    short: format!("{i:07x}"),
+                    parents: Vec::new(),
+                    refs: Vec::new(),
+                    author: "test".into(),
+                    time: 1_700_000_000,
+                    subject: format!("commit-{i}"),
+                })
+                .collect(),
+        );
+        app.layout_state.geometry.list = Rect::new(5, 2, 30, 22);
+        app.layout_state.geometry.list_inner = Rect::new(5, 2, 30, 12);
+        app.layout_state.geometry.git_history_divider = Rect::new(5, 14, 30, 1);
+        app.layout_state.geometry.git_history_header = Rect::new(5, 15, 30, 1);
+        app.layout_state.geometry.git_history_body = Rect::new(5, 16, 30, 8);
+        let send = |app: &mut App, kind, column, row| {
+            app.handle_mouse(MouseEvent {
+                kind,
+                column,
+                row,
+                modifiers: KeyModifiers::NONE,
+            })
+        };
+        let rows = app.scm_rows();
+        let split = App::git_history_start(&rows);
+        assert_eq!(
+            app.git_row_hit(ratatui::layout::Position::new(8, 15), &rows)
+                .unwrap()
+                .index,
+            split
+        );
+        send(&mut app, MouseEventKind::ScrollDown, 10, 5);
+        assert_eq!(app.scm.scroll_scm, 3);
+        assert_eq!(app.scm.history_scroll, 0);
+        send(&mut app, MouseEventKind::ScrollDown, 10, 19);
+        assert_eq!(app.scm.scroll_scm, 3);
+        assert_eq!(app.scm.history_scroll, 3);
+        assert_eq!(
+            app.git_row_hit(ratatui::layout::Position::new(8, 16), &rows)
+                .unwrap()
+                .index,
+            split + 4
+        );
+        send(&mut app, MouseEventKind::Down(MouseButton::Left), 10, 14);
+        assert!(app.layout_state.splitter.dragging(SplitterAxis::GitHistory));
+        send(&mut app, MouseEventKind::Drag(MouseButton::Left), 70, 10);
+        assert_eq!(app.scm.changes_percent, 40);
+        send(&mut app, MouseEventKind::Up(MouseButton::Left), 70, 18);
+        assert_eq!(app.scm.changes_percent, 80);
+        assert!(!app.layout_state.splitter.captured());
+        assert_eq!(app.layout_state.sidebar_width(), 30);
+        assert_eq!(app.scm.scroll_scm, 3);
+        assert_eq!(app.scm.history_scroll, 3);
     }
 
     #[tokio::test]

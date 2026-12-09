@@ -164,7 +164,9 @@ impl FooterModel {
                 error_status(&model.session.status).then_some(model.session.status.as_str())
             })
         };
-        let is_error = notice.is_some_and(error_status);
+        let notice = model.session.persistence_error.as_deref().or(notice);
+        let is_error =
+            model.session.persistence_error.is_some() || notice.is_some_and(error_status);
         let description = notice.map(str::to_owned).unwrap_or(description);
         let position = match context {
             FooterContext::FilesPreview | FooterContext::GitPreview => {
@@ -194,7 +196,7 @@ pub(super) fn draw_workspace_footer(
     area: Rect,
     model: &App,
     p: Palette,
-) -> Rect {
+) -> (Rect, Rect) {
     let presentation = FooterModel::resolve(model);
     let rows = Layout::vertical([Constraint::Min(0), Constraint::Length(1)]).split(area);
     if rows[0].height > 0 {
@@ -237,20 +239,37 @@ pub(super) fn draw_workspace_footer(
             }),
             rows[1],
         );
-        return Rect::default();
+        return (Rect::default(), Rect::default());
     }
-    // A persistent, clickable Git status chip lives in the bottom-left
-    // status line, VS Code style. It only opens the Sync panel: never Push.
+    // Preserve the existing status text, but branch and sync own separate
+    // painted regions. Both open existing panels; neither writes to Git.
     let chip = if presentation.context.is_regular_pane() {
         git_status_chip(model, p, (area.width as usize / 2).min(46))
     } else {
         None
     };
-    let mut hitbox = Rect::default();
+    let mut branch = Rect::default();
+    let mut sync = Rect::default();
     let mut keys_area = rows[1];
-    if let Some((content, width)) = chip {
-        hitbox = Rect::new(keys_area.x, keys_area.y, width as u16, 1);
-        frame.render_widget(Paragraph::new(content), hitbox);
+    if let Some((mut content, width)) = chip {
+        // The first two spans are the branch icon and visible branch label.
+        // Measure the rendered cell widths, not the underlying branch name.
+        let branch_width = content.spans.iter().take(2).map(Span::width).sum::<usize>() as u16;
+        branch = Rect::new(keys_area.x, keys_area.y, branch_width, 1);
+        sync = Rect::new(branch.right(), keys_area.y, width as u16 - branch_width, 1);
+        let sync_spans = content.spans.split_off(2);
+        let hover_style = |rect| {
+            if model.activity_hits.is_hovered(rect) {
+                Style::default().bg(p.selection)
+            } else {
+                Style::default()
+            }
+        };
+        frame.render_widget(Paragraph::new(content).style(hover_style(branch)), branch);
+        frame.render_widget(
+            Paragraph::new(Line::from(sync_spans)).style(hover_style(sync)),
+            sync,
+        );
         keys_area.x += width as u16;
         keys_area.width = keys_area.width.saturating_sub(width as u16);
     }
@@ -289,7 +308,7 @@ pub(super) fn draw_workspace_footer(
         ));
     }
     frame.render_widget(Paragraph::new(Line::from(spans)), keys_area);
-    hitbox
+    (branch, sync)
 }
 
 fn shortcut(key: &'static str, label: &'static str) -> interaction::Shortcut {
@@ -509,6 +528,11 @@ fn focused_tools_actions(model: &App) -> Vec<interaction::Shortcut> {
             if !panel.rows.is_empty() {
                 actions.push(shortcut("Enter", "Open"));
             }
+        }
+        tools::PanelKind::PathPicker(_) => {
+            actions.push(shortcut("←/→", "Navigate"));
+            actions.push(shortcut("Enter", "Browse"));
+            actions.push(shortcut("Ctrl+Enter", "Open folder"));
         }
         tools::PanelKind::Settings => {
             if panel.rows.len() > 1 {

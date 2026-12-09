@@ -37,6 +37,12 @@ impl App {
             self.close_tools();
             return;
         }
+        if self.handle_path_picker_key(key) {
+            return;
+        }
+        let Some(panel) = &mut self.tools.panel else {
+            return;
+        };
         // Ctrl+R is Refresh in Forge; Alt+R toggles regex locally in search.
         if key.code == KeyCode::Char('r')
             && key.modifiers == KeyModifiers::ALT
@@ -121,12 +127,7 @@ impl App {
             return;
         }
         if key.code == KeyCode::Char('O') && matches!(kind, PanelKind::Workspaces) {
-            self.prompt(
-                PromptAction::OpenWorkspace,
-                "Open workspace directory",
-                String::new(),
-                "Absolute path, ~/path, or relative to current workspace · Enter open",
-            );
+            self.open_workspace_picker();
             return;
         }
         if key.code == KeyCode::Enter {
@@ -167,7 +168,13 @@ impl App {
             RowValue::Command(c) => {
                 // File commands must never target a hidden Files selection.
                 if self.agent_desktop()
-                    && !matches!(c, Command::Settings | Command::ShortcutSettings)
+                    && !matches!(
+                        c,
+                        Command::Settings
+                            | Command::ShortcutSettings
+                            | Command::Sessions
+                            | Command::PasteImageFile
+                    )
                     && self.tools.panel.as_ref().is_some_and(|p| p.menu.is_some())
                 {
                     self.close_tools();
@@ -183,6 +190,42 @@ impl App {
                 self.reveal_file(path, line);
             }
             RowValue::Line(_) => {}
+            RowValue::BrowseWorkspace => self.open_workspace_picker(),
+            RowValue::BrowsePath(path) => self.navigate_path_picker(path),
+            RowValue::SelectPath(path) => self.select_workspace_path(path),
+            RowValue::SavedSession(root, index) => {
+                if root == self.files.root() && !self.write_busy() {
+                    self.close_tools();
+                    self.apply_saved_terminal_action(
+                        root,
+                        forge_ui::ContextAction::RestoreTerminal(index),
+                    );
+                }
+            }
+            RowValue::Session(id) => {
+                let Some(root) = self
+                    .terminals
+                    .get(id)
+                    .and_then(|t| t.workspace_origin())
+                    .map(Path::to_path_buf)
+                else {
+                    if let Some(panel) = &mut self.tools.panel {
+                        panel.message = "Session no longer available".into();
+                    }
+                    return;
+                };
+                if self.write_busy() || !root.is_dir() {
+                    if let Some(panel) = &mut self.tools.panel {
+                        panel.message = "Workspace unavailable or a write is in progress".into();
+                    }
+                    return;
+                }
+                self.close_tools();
+                if root != terminal_sessions::TerminalSessions::root_key(self.files.root()) {
+                    self.switch_workspace(root);
+                }
+                self.activate_terminal_tab(id);
+            }
             RowValue::Workspace(path) => {
                 if self.write_busy() {
                     if let Some(panel) = &mut self.tools.panel {

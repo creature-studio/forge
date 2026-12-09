@@ -20,8 +20,14 @@ pub(super) struct TabInteraction {
     rendered: Vec<(u64, ratatui::layout::Rect)>,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum DragSource {
+    Tab(TabKey),
+    Group(u64),
+}
+
 struct TabDrag {
-    key: TabKey,
+    source: DragSource,
     column: u16,
     row: u16,
     moved: bool,
@@ -79,15 +85,39 @@ impl TabInteraction {
 
     pub(super) fn forget(&mut self, key: TabKey) {
         self.order.retain(|item| *item != key);
-        if self.drag.as_ref().is_some_and(|drag| drag.key == key) {
+        if self
+            .drag
+            .as_ref()
+            .is_some_and(|drag| drag.source == DragSource::Tab(key))
+        {
             self.drag = None;
         }
+    }
+
+    pub(super) fn dragged_terminal(&self) -> Option<u64> {
+        self.drag
+            .as_ref()
+            .filter(|drag| drag.moved)
+            .and_then(|drag| match drag.source {
+                DragSource::Tab(TabKey::Terminal(id)) => Some(id),
+                _ => None,
+            })
+    }
+
+    pub(super) fn dragged_group(&self) -> Option<u64> {
+        self.drag
+            .as_ref()
+            .filter(|d| d.moved)
+            .and_then(|d| match d.source {
+                DragSource::Group(id) => Some(id),
+                _ => None,
+            })
     }
 
     pub(super) fn dragging(&self, key: TabKey) -> bool {
         self.drag
             .as_ref()
-            .is_some_and(|drag| drag.key == key && drag.moved)
+            .is_some_and(|drag| drag.source == DragSource::Tab(key) && drag.moved)
     }
 }
 
@@ -204,14 +234,26 @@ impl App {
     }
 
     pub(super) fn begin_tab_drag(&mut self, key: TabKey, mouse: MouseEvent) {
-        if self.agent_desktop() {
+        if self.agent_desktop() && !matches!(key, TabKey::Terminal(_)) {
             return;
         }
         if key == TabKey::Transient || self.write_busy() {
             return;
         }
         self.tab_interaction.drag = Some(TabDrag {
-            key,
+            source: DragSource::Tab(key),
+            column: mouse.column,
+            row: mouse.row,
+            moved: false,
+        });
+    }
+
+    pub(super) fn begin_agent_group_drag(&mut self, id: u64, mouse: MouseEvent) {
+        if self.write_busy() {
+            return;
+        }
+        self.tab_interaction.drag = Some(TabDrag {
+            source: DragSource::Group(id),
             column: mouse.column,
             row: mouse.row,
             moved: false,
@@ -235,8 +277,40 @@ impl App {
             }
             MouseEventKind::Up(MouseButton::Left) => {
                 let drag = self.tab_interaction.drag.take().unwrap();
-                if drag.moved && !self.write_busy() {
-                    self.drop_tab(drag.key, mouse.column, mouse.row);
+                match drag.source {
+                    DragSource::Group(id) => {
+                        if drag.moved && !self.write_busy() {
+                            use terminal_sessions::SidebarBlock;
+                            let root =
+                                terminal_sessions::TerminalSessions::root_key(self.files.root());
+                            let target = match self.agent_hits.action_at(mouse.column, mouse.row) {
+                                Some(
+                                    desktop::AgentAction::Group(g)
+                                    | desktop::AgentAction::Menu(g, true),
+                                ) => Some(SidebarBlock::Group(g)),
+                                Some(
+                                    desktop::AgentAction::Select(t)
+                                    | desktop::AgentAction::Menu(t, false),
+                                ) => Some(
+                                    self.terminals
+                                        .session_group_id(&root, t)
+                                        .map(SidebarBlock::Group)
+                                        .unwrap_or(SidebarBlock::Session(t)),
+                                ),
+                                _ => None,
+                            };
+                            if target.is_some_and(|b| self.terminals.move_group_to(&root, id, b)) {
+                                self.desktop.agent_reveal_selection = false;
+                                self.save_workspace_state();
+                            }
+                        } else if !drag.moved {
+                            self.handle_agent_action(desktop::AgentAction::Group(id));
+                        }
+                    }
+                    DragSource::Tab(key) if drag.moved && !self.write_busy() => {
+                        self.drop_tab(key, mouse.column, mouse.row)
+                    }
+                    _ => {}
                 }
                 true
             }
@@ -266,6 +340,37 @@ impl App {
                 }
                 _ => None,
             });
+        if self.agent_desktop() {
+            if let TabKey::Terminal(id) = from {
+                let root = terminal_sessions::TerminalSessions::root_key(self.files.root());
+                if let Some(
+                    desktop::AgentAction::Group(gid) | desktop::AgentAction::Menu(gid, true),
+                ) = self.agent_hits.action_at(column, row)
+                {
+                    if let Some(name) = self.terminals.group(&root, gid).map(|g| g.name.clone()) {
+                        self.set_session_group(id, &name);
+                    }
+                    return;
+                }
+                let target = match self.agent_hits.action_at(column, row) {
+                    Some(
+                        desktop::AgentAction::Select(to) | desktop::AgentAction::Menu(to, false),
+                    ) => Some((to, false)),
+                    _ => match dock_target {
+                        Some(TabKey::Terminal(to)) => Some((to, false)),
+                        _ => None,
+                    },
+                };
+                if let Some((to, group)) = target {
+                    let root = terminal_sessions::TerminalSessions::root_key(self.files.root());
+                    if self.terminals.move_session(&root, id, to, group) {
+                        self.desktop.agent_reveal_selection = true;
+                        self.save_workspace_state();
+                    }
+                }
+            }
+            return;
+        }
         let detached = self.detached_terminal_id();
         let unified = self.terminals_in_main_group();
         let is_terminal = matches!(from, TabKey::Terminal(_));
@@ -395,11 +500,18 @@ impl App {
                 },
             })
             .collect();
-        items.sort_by_key(|item| match item.key {
-            TabKey::Terminal(id) => id,
-            _ => 0,
-        });
-        self.tab_interaction.sort(&mut items);
+        if let Some(ids) = allowed {
+            items.sort_by_key(|item| match item.key {
+                TabKey::Terminal(id) => ids.iter().position(|x| *x == id).unwrap_or(usize::MAX),
+                _ => usize::MAX,
+            });
+        } else {
+            items.sort_by_key(|item| match item.key {
+                TabKey::Terminal(id) => id,
+                _ => 0,
+            });
+            self.tab_interaction.sort(&mut items);
+        }
         TabGroup {
             items,
             active: active.map(TabKey::Terminal),

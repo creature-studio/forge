@@ -6,6 +6,22 @@ use std::{
     sync::atomic::Ordering,
 };
 
+/// A group is a persistent workspace entity, not a representative PTY.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub(super) struct SessionGroup {
+    pub id: u64,
+    pub name: String,
+    pub rank: u64,
+    pub collapsed: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum SidebarBlock {
+    Group(u64),
+    Session(u64),
+    Saved(usize),
+}
+
 /// Panel geometry belongs to the shared terminal panel, not to individual PTYs.
 #[derive(Clone, Default, serde::Serialize, serde::Deserialize)]
 pub(super) struct RestorableGroup {
@@ -14,6 +30,18 @@ pub(super) struct RestorableGroup {
     pub(super) maximized: bool,
     #[serde(default)]
     pub(super) visible: bool,
+    #[serde(default)]
+    pub(super) collapsed_groups: std::collections::BTreeSet<String>,
+    #[serde(default, skip_serializing_if = "std::collections::BTreeSet::is_empty")]
+    pub(super) manually_detached: std::collections::BTreeSet<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub(super) named_groups: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) selected_rank: Option<u64>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub(super) groups: Vec<SessionGroup>,
+    #[serde(default)]
+    pub(super) next_group_id: u64,
 }
 
 #[derive(Default)]
@@ -35,8 +63,95 @@ impl TerminalSessions {
     }
 
     pub(super) fn restore_descriptors(&mut self, root: &Path, mut group: RestorableGroup) {
-        group.tabs.truncate(8);
+        // Legacy snapshots used the first member's placement. Migrate once;
+        // new snapshots retain independent group positions, including empty groups.
+        if group.groups.is_empty() && group.next_group_id == 0 {
+            group.selected_rank = group.selected_rank.and_then(|rank| {
+                group
+                    .tabs
+                    .iter()
+                    .position(|tab| tab.sidebar_rank == Some(rank))
+                    .map(|i| i as u64)
+            });
+            for (i, tab) in group.tabs.iter_mut().enumerate() {
+                tab.sidebar_rank = Some(i as u64);
+            }
+        }
+        let mut names: Vec<_> = group
+            .tabs
+            .iter()
+            .filter_map(|tab| tab.sidebar_group.clone())
+            .collect();
+        names.extend(group.named_groups.iter().cloned());
+        let mut tail = group
+            .tabs
+            .iter()
+            .filter_map(|t| t.sidebar_rank)
+            .chain(group.groups.iter().map(|g| g.rank))
+            .max()
+            .map_or(0, |r| r.saturating_add(1));
+        group.next_group_id = group.next_group_id.max(
+            group
+                .groups
+                .iter()
+                .map(|g| g.id)
+                .max()
+                .unwrap_or(0)
+                .saturating_add(1),
+        );
+        for name in names {
+            if group.groups.iter().any(|g| g.name == name) {
+                continue;
+            }
+            let rank = group
+                .tabs
+                .iter()
+                .filter(|t| t.sidebar_group.as_deref() == Some(&name))
+                .filter_map(|t| t.sidebar_rank)
+                .min()
+                .unwrap_or_else(|| {
+                    let rank = tail;
+                    tail = tail.saturating_add(1);
+                    rank
+                });
+            let id = group.next_group_id;
+            group.next_group_id = group.next_group_id.saturating_add(1);
+            group.groups.push(SessionGroup {
+                id,
+                name: name.clone(),
+                rank,
+                collapsed: group.collapsed_groups.contains(&name),
+            });
+        }
         self.dormant.entry(Self::root_key(root)).or_insert(group);
+    }
+
+    pub(super) fn preferred_rank(&self, root: &Path) -> Option<u64> {
+        self.dormant
+            .get(&Self::root_key(root))
+            .and_then(|g| g.selected_rank)
+    }
+
+    fn remember_active(&mut self) {
+        if let Some((root, rank)) = self
+            .active
+            .as_ref()
+            .and_then(|t| Some((t.workspace_origin()?.to_path_buf(), t.sidebar_rank?)))
+        {
+            self.dormant.entry(root).or_default().selected_rank = Some(rank);
+        }
+    }
+
+    pub(super) fn activate_preferred(&mut self, root: &Path, rank: Option<u64>) {
+        if let Some(rank) = rank {
+            if let Some(id) = self
+                .ordered_ids(root)
+                .into_iter()
+                .find(|id| self.get(*id).and_then(|t| t.sidebar_rank) == Some(rank))
+            {
+                self.activate(id);
+            }
+        }
     }
 
     pub(super) fn saved_tabs(&self, root: &Path) -> &[RestorableTab] {
@@ -45,27 +160,113 @@ impl TerminalSessions {
             .map_or(&[], |group| group.tabs.as_slice())
     }
 
+    /// The daemon registry is authoritative for live PTYs. Recover a session
+    /// created just before a frontend crash even if terminals.json was never saved.
+    #[cfg(unix)]
+    pub(super) fn merge_runtime_descriptors(
+        &mut self,
+        root: &Path,
+        mut sessions: Vec<forge_runtime::SessionInfo>,
+    ) {
+        let root = Self::root_key(root);
+        let mut known: std::collections::BTreeSet<String> = self
+            .inactive
+            .iter()
+            .chain(self.active.iter())
+            .filter_map(|t| t.persistent_id().map(str::to_owned))
+            .collect();
+        known.extend(
+            self.saved_tabs(&root)
+                .iter()
+                .filter_map(|t| t.runtime_id.clone()),
+        );
+        sessions.sort_by_key(|s| {
+            s.id.rsplit('-')
+                .next()
+                .and_then(|n| n.parse::<u64>().ok())
+                .unwrap_or(u64::MAX)
+        });
+        for session in sessions {
+            if session.workspace.as_deref() != Some(root.as_path())
+                || !known.insert(session.id.clone())
+            {
+                continue;
+            }
+            let rank = self.next_rank(&root);
+            self.dormant
+                .entry(root.clone())
+                .or_default()
+                .tabs
+                .push(RestorableTab {
+                    runtime_id: Some(session.id),
+                    profile_id: session.profile_id,
+                    sidebar_rank: Some(rank),
+                    sidebar_group: None,
+                    session_alias: None,
+                    label: session.name.unwrap_or_else(|| "Shell".into()),
+                    initial_cwd: session.cwd,
+                    reported_cwd: None,
+                    process_cwd: None,
+                    history: None,
+                });
+        }
+    }
     pub(super) fn take_saved(&mut self, root: &Path, index: usize) -> Option<RestorableTab> {
         let tabs = &mut self.dormant.get_mut(&Self::root_key(root))?.tabs;
         (index < tabs.len()).then(|| tabs.remove(index))
     }
 
     pub(super) fn put_saved_back(&mut self, root: &Path, index: usize, tab: RestorableTab) {
-        let tabs = &mut self.dormant.entry(Self::root_key(root)).or_default().tabs;
+        let root = Self::root_key(root);
+        if let Some(name) = &tab.sidebar_group {
+            let rank = tab.sidebar_rank.unwrap_or_else(|| self.next_rank(&root));
+            self.insert_group(&root, name, rank);
+        }
+        let tabs = &mut self.dormant.entry(root).or_default().tabs;
         tabs.insert(index.min(tabs.len()), tab);
     }
 
-    pub(super) fn project_tab_count(&self, root: &Path) -> usize {
+    #[cfg(unix)]
+    pub(super) fn manually_detached(&self, root: &Path, id: &str) -> bool {
+        self.dormant
+            .get(&Self::root_key(root))
+            .is_some_and(|group| group.manually_detached.contains(id))
+    }
+
+    pub(super) fn mark_reattached(&mut self, root: &Path, id: &str) {
+        if let Some(group) = self.dormant.get_mut(&Self::root_key(root)) {
+            group.manually_detached.remove(id);
+        }
+    }
+
+    /// Only persistent sessions can be detached without terminating the child.
+    pub(super) fn detach_by_id(&mut self, root: &Path, id: u64) -> bool {
         let root = Self::root_key(root);
-        self.dormant.get(&root).map_or(0, |group| group.tabs.len())
-            + self
-                .inactive
-                .iter()
-                .chain(self.active.iter())
-                .filter(|t| {
-                    t.workspace_origin() == Some(root.as_path()) && !t.ended.load(Ordering::Acquire)
-                })
-                .count()
+        let Some(term) = self.get(id).filter(|term| {
+            term.workspace_origin() == Some(root.as_path())
+                && !term.ended.load(Ordering::Acquire)
+                && term.persistent_id().is_some()
+        }) else {
+            return false;
+        };
+        let tab = term.recovery_descriptor(false);
+        let runtime_id = tab.runtime_id.clone().unwrap();
+        if !self.close_by_id(id) {
+            return false;
+        }
+        let group = self.dormant.entry(root).or_default();
+        group.manually_detached.insert(runtime_id.clone());
+        if !group
+            .tabs
+            .iter()
+            .any(|t| t.runtime_id.as_deref() == Some(runtime_id.as_str()))
+        {
+            group.tabs.push(tab);
+            group
+                .tabs
+                .sort_by_key(|t| t.sidebar_rank.unwrap_or(u64::MAX));
+        }
+        true
     }
 
     pub(super) fn clear_saved_history(&mut self) {
@@ -77,11 +278,9 @@ impl TerminalSessions {
     }
 
     pub(super) fn clear_saved(&mut self, root: &Path) {
-        self.dormant
-            .entry(Self::root_key(root))
-            .or_default()
-            .tabs
-            .clear();
+        let group = self.dormant.entry(Self::root_key(root)).or_default();
+        // Keep runtime references: forgetting metadata is not terminating a PTY.
+        group.tabs.retain(|tab| tab.runtime_id.is_some());
     }
 
     /// All visited project groups, including a prior project whose live PTY
@@ -119,13 +318,439 @@ impl TerminalSessions {
                     .is_some_and(|active| active.id == term.id)
                 {
                     group.visible = term.is_visible() && !term.ended.load(Ordering::Acquire);
+                    group.selected_rank = term.sidebar_rank;
                 }
-                if !term.ended.load(Ordering::Acquire) && group.tabs.len() < 8 {
+                if !term.ended.load(Ordering::Acquire) || term.persistent_id().is_some() {
                     group.tabs.push(term.recovery_descriptor(save_history));
                 }
             }
         }
+        for group in groups.values_mut() {
+            let ranks: BTreeMap<_, _> = group
+                .groups
+                .iter()
+                .map(|g| (g.name.clone(), g.rank))
+                .collect();
+            group.tabs.sort_by_key(|t| {
+                let rank = t.sidebar_rank.unwrap_or(u64::MAX);
+                (
+                    t.sidebar_group
+                        .as_ref()
+                        .and_then(|name| ranks.get(name))
+                        .copied()
+                        .unwrap_or(rank),
+                    rank,
+                )
+            });
+            // Compatibility projection for old readers; new readers use group records.
+            group.named_groups = group.groups.iter().map(|g| g.name.clone()).collect();
+            group.collapsed_groups = group
+                .groups
+                .iter()
+                .filter(|g| g.collapsed)
+                .map(|g| g.name.clone())
+                .collect();
+        }
         groups
+    }
+
+    pub(super) fn ordered_ids(&self, root: &Path) -> Vec<u64> {
+        let mut terms: Vec<_> = self
+            .inactive
+            .iter()
+            .chain(self.active.iter())
+            .filter(|t| t.workspace_origin() == Some(root))
+            .collect();
+        terms.sort_by_key(|t| (t.sidebar_rank.unwrap_or(u64::MAX), t.id));
+        terms.into_iter().map(|t| t.id).collect()
+    }
+
+    fn next_rank(&self, root: &Path) -> u64 {
+        self.inactive
+            .iter()
+            .chain(self.active.iter())
+            .filter(|t| t.workspace_origin() == Some(root))
+            .filter_map(|t| t.sidebar_rank)
+            .chain(self.saved_tabs(root).iter().filter_map(|t| t.sidebar_rank))
+            .chain(
+                self.dormant
+                    .get(root)
+                    .into_iter()
+                    .flat_map(|g| g.groups.iter().map(|g| g.rank)),
+            )
+            .max()
+            .map_or(0, |rank| rank.saturating_add(1))
+    }
+
+    pub(super) fn group(&self, root: &Path, id: u64) -> Option<&SessionGroup> {
+        self.dormant.get(root)?.groups.iter().find(|g| g.id == id)
+    }
+    pub(super) fn group_id(&self, root: &Path, name: &str) -> Option<u64> {
+        self.dormant
+            .get(root)?
+            .groups
+            .iter()
+            .find(|g| g.name == name)
+            .map(|g| g.id)
+    }
+    pub(super) fn session_group_id(&self, root: &Path, id: u64) -> Option<u64> {
+        self.group_id(root, self.get(id)?.sidebar_group.as_deref()?)
+    }
+    fn group_mut(&mut self, root: &Path, id: u64) -> Option<&mut SessionGroup> {
+        self.dormant
+            .get_mut(root)?
+            .groups
+            .iter_mut()
+            .find(|g| g.id == id)
+    }
+    fn insert_group(&mut self, root: &Path, name: &str, rank: u64) -> u64 {
+        if let Some(id) = self.group_id(root, name) {
+            return id;
+        }
+        let group = self.dormant.entry(root.to_path_buf()).or_default();
+        let id = group.next_group_id.max(1);
+        group.next_group_id = id.saturating_add(1);
+        group.groups.push(SessionGroup {
+            id,
+            name: name.into(),
+            rank,
+            collapsed: false,
+        });
+        id
+    }
+    #[cfg(test)]
+    pub(super) fn collapsed(&self, root: &Path, name: &str) -> bool {
+        self.group_id(root, name)
+            .and_then(|id| self.group(root, id))
+            .is_some_and(|g| g.collapsed)
+    }
+    pub(super) fn toggle_group(&mut self, root: &Path, id: u64) {
+        if let Some(group) = self.group_mut(root, id) {
+            group.collapsed = !group.collapsed;
+        }
+    }
+    pub(super) fn group_names(&self, root: &Path) -> Vec<String> {
+        self.sidebar_blocks(root)
+            .into_iter()
+            .filter_map(|b| match b {
+                SidebarBlock::Group(id) => self.group(root, id).map(|g| g.name.clone()),
+                _ => None,
+            })
+            .collect()
+    }
+    pub(super) fn create_group(&mut self, root: &Path, name: &str) -> bool {
+        if name.is_empty() || self.group_id(root, name).is_some() {
+            return false;
+        }
+        self.insert_group(root, name, self.next_rank(root));
+        true
+    }
+    #[cfg(test)]
+    pub(super) fn empty_group_names(&self, root: &Path) -> Vec<String> {
+        self.group_names(root)
+            .into_iter()
+            .filter(|name| {
+                self.group_id(root, name)
+                    .is_some_and(|id| self.group_members(root, id).is_empty())
+            })
+            .collect()
+    }
+    pub(super) fn group_members(&self, root: &Path, id: u64) -> Vec<u64> {
+        let Some(group) = self.group(root, id) else {
+            return vec![];
+        };
+        self.ordered_ids(root)
+            .into_iter()
+            .filter(|id| {
+                self.get(*id).and_then(|t| t.sidebar_group.as_deref()) == Some(group.name.as_str())
+            })
+            .collect()
+    }
+    pub(super) fn set_group(&mut self, root: &Path, id: u64, name: Option<String>) -> bool {
+        let Some(term) = self.get(id).filter(|t| t.workspace_origin() == Some(root)) else {
+            return false;
+        };
+        let old = term.sidebar_group.clone();
+        if old == name {
+            return true;
+        }
+        if let Some(name) = &name {
+            let rank = if old.is_none() {
+                term.sidebar_rank.unwrap_or_else(|| self.next_rank(root))
+            } else {
+                self.next_rank(root)
+            };
+            self.insert_group(root, name, rank);
+        } else if old.is_some() {
+            let rank = self.next_rank(root);
+            self.get_mut(id).unwrap().sidebar_rank = Some(rank);
+        }
+        self.get_mut(id).unwrap().sidebar_group = name;
+        true
+    }
+    pub(super) fn expand_group(&mut self, root: &Path, name: &str) {
+        if let Some(id) = self.group_id(root, name) {
+            if let Some(g) = self.group_mut(root, id) {
+                g.collapsed = false;
+            }
+        }
+    }
+    fn block_rank(&self, root: &Path, b: SidebarBlock) -> u64 {
+        match b {
+            SidebarBlock::Group(id) => self.group(root, id).map(|g| g.rank),
+            SidebarBlock::Session(id) => self.get(id).and_then(|t| t.sidebar_rank),
+            SidebarBlock::Saved(i) => self.saved_tabs(root).get(i).and_then(|t| t.sidebar_rank),
+        }
+        .unwrap_or(u64::MAX)
+    }
+    /// One authoritative top-level placement, including dormant standalone records.
+    pub(super) fn sidebar_blocks(&self, root: &Path) -> Vec<SidebarBlock> {
+        let mut blocks: Vec<_> = self
+            .dormant
+            .get(root)
+            .into_iter()
+            .flat_map(|g| g.groups.iter().map(|g| SidebarBlock::Group(g.id)))
+            .collect();
+        blocks.extend(
+            self.ordered_ids(root)
+                .into_iter()
+                .filter(|id| self.session_group_id(root, *id).is_none())
+                .map(SidebarBlock::Session),
+        );
+        blocks.extend(
+            self.saved_tabs(root)
+                .iter()
+                .enumerate()
+                .filter(|(_, t)| {
+                    t.sidebar_group
+                        .as_deref()
+                        .and_then(|name| self.group_id(root, name))
+                        .is_none()
+                })
+                .map(|(i, _)| SidebarBlock::Saved(i)),
+        );
+        blocks.sort_by_key(|b| self.block_rank(root, *b));
+        blocks
+    }
+    pub(super) fn agent_ids(&self, root: &Path) -> Vec<u64> {
+        self.sidebar_blocks(root)
+            .into_iter()
+            .flat_map(|b| match b {
+                SidebarBlock::Group(id) => self.group_members(root, id),
+                SidebarBlock::Session(id) => vec![id],
+                SidebarBlock::Saved(_) => vec![],
+            })
+            .collect()
+    }
+    fn member_blocks(&self, root: &Path, id: u64) -> Vec<SidebarBlock> {
+        let Some(g) = self.group(root, id) else {
+            return vec![];
+        };
+        let mut members: Vec<_> = self
+            .group_members(root, id)
+            .into_iter()
+            .map(SidebarBlock::Session)
+            .collect();
+        members.extend(
+            self.saved_tabs(root)
+                .iter()
+                .enumerate()
+                .filter(|(_, t)| t.sidebar_group.as_deref() == Some(g.name.as_str()))
+                .map(|(i, _)| SidebarBlock::Saved(i)),
+        );
+        members.sort_by_key(|b| self.block_rank(root, *b));
+        members
+    }
+    fn assign_rank(&mut self, root: &Path, b: SidebarBlock, rank: u64) {
+        match b {
+            SidebarBlock::Group(id) => self.group_mut(root, id).unwrap().rank = rank,
+            SidebarBlock::Session(id) => self.get_mut(id).unwrap().sidebar_rank = Some(rank),
+            SidebarBlock::Saved(i) => {
+                self.dormant.get_mut(root).unwrap().tabs[i].sidebar_rank = Some(rank)
+            }
+        }
+    }
+    /// Reflow only on explicit placement edits; group identity/position does
+    /// not depend on the life or visibility of its first member.
+    fn reflow(&mut self, root: &Path, blocks: Vec<SidebarBlock>) {
+        let selected = self.preferred_rank(root);
+        let mut selected_new = None;
+        let mut rank = 0;
+        for b in blocks {
+            let members = match b {
+                SidebarBlock::Group(id) => {
+                    self.assign_rank(root, b, rank);
+                    self.member_blocks(root, id)
+                }
+                _ => vec![b],
+            };
+            if members.is_empty() {
+                rank += 1;
+                continue;
+            }
+            for member in members {
+                if selected == Some(self.block_rank(root, member)) {
+                    selected_new = Some(rank);
+                }
+                self.assign_rank(root, member, rank);
+                rank += 1;
+            }
+        }
+        if let Some(g) = self.dormant.get_mut(root) {
+            g.selected_rank = selected_new;
+        }
+    }
+    pub(super) fn dissolve_group(&mut self, root: &Path, name: &str) -> bool {
+        let Some(id) = self.group_id(root, name) else {
+            return false;
+        };
+        let members = self.member_blocks(root, id);
+        let mut blocks = self.sidebar_blocks(root);
+        let pos = blocks
+            .iter()
+            .position(|b| *b == SidebarBlock::Group(id))
+            .unwrap();
+        blocks.splice(pos..=pos, members);
+        for term in self.inactive.iter_mut().chain(self.active.iter_mut()) {
+            if term.workspace_origin() == Some(root) && term.sidebar_group.as_deref() == Some(name)
+            {
+                term.sidebar_group = None;
+            }
+        }
+        if let Some(group) = self.dormant.get_mut(root) {
+            for tab in &mut group.tabs {
+                if tab.sidebar_group.as_deref() == Some(name) {
+                    tab.sidebar_group = None;
+                }
+            }
+            group.groups.retain(|g| g.id != id);
+        }
+        self.reflow(root, blocks);
+        true
+    }
+    fn visible_blocks(&self, root: &Path) -> Vec<SidebarBlock> {
+        self.sidebar_blocks(root)
+            .into_iter()
+            .filter(|b| !matches!(b, SidebarBlock::Saved(_)))
+            .collect()
+    }
+    pub(super) fn can_move_group(&self, root: &Path, id: u64, down: bool) -> bool {
+        let blocks = self.visible_blocks(root);
+        blocks
+            .iter()
+            .position(|b| *b == SidebarBlock::Group(id))
+            .is_some_and(|i| if down { i + 1 < blocks.len() } else { i > 0 })
+    }
+    pub(super) fn move_group(&mut self, root: &Path, id: u64, down: bool) -> bool {
+        let visible = self.visible_blocks(root);
+        let Some(i) = visible.iter().position(|b| *b == SidebarBlock::Group(id)) else {
+            return false;
+        };
+        let Some(j) = (if down {
+            i.checked_add(1).filter(|j| *j < visible.len())
+        } else {
+            i.checked_sub(1)
+        }) else {
+            return false;
+        };
+        self.move_group_to(root, id, visible[j])
+    }
+    pub(super) fn move_group_to(&mut self, root: &Path, from: u64, to: SidebarBlock) -> bool {
+        let mut blocks = self.sidebar_blocks(root);
+        let from = SidebarBlock::Group(from);
+        let Some(i) = blocks.iter().position(|b| *b == from) else {
+            return false;
+        };
+        let Some(j) = blocks.iter().position(|b| *b == to) else {
+            return false;
+        };
+        if i == j {
+            return false;
+        }
+        blocks.remove(i);
+        blocks.insert(j, from);
+        self.reflow(root, blocks);
+        true
+    }
+    pub(super) fn rename_group(&mut self, root: &Path, old: &str, new: &str) -> bool {
+        let Some(id) = self.group_id(root, old) else {
+            return false;
+        };
+        if old == new {
+            return true;
+        }
+        if self.group_id(root, new).is_some() {
+            return false;
+        }
+        for term in self.inactive.iter_mut().chain(self.active.iter_mut()) {
+            if term.workspace_origin() == Some(root) && term.sidebar_group.as_deref() == Some(old) {
+                term.sidebar_group = Some(new.into());
+            }
+        }
+        if let Some(g) = self.dormant.get_mut(root) {
+            for tab in &mut g.tabs {
+                if tab.sidebar_group.as_deref() == Some(old) {
+                    tab.sidebar_group = Some(new.into());
+                }
+            }
+        }
+        self.group_mut(root, id).unwrap().name = new.into();
+        true
+    }
+    pub(super) fn move_session(
+        &mut self,
+        root: &Path,
+        from: u64,
+        to: u64,
+        into_group: bool,
+    ) -> bool {
+        if from == to {
+            return false;
+        }
+        let ids = self.ordered_ids(root);
+        let Some(old) = ids.iter().position(|id| *id == from) else {
+            return false;
+        };
+        let Some(new) = ids.iter().position(|id| *id == to) else {
+            return false;
+        };
+        let group = self.get(to).and_then(|t| t.sidebar_group.clone());
+        let mut blocks = self.sidebar_blocks(root);
+        let source = self
+            .session_group_id(root, from)
+            .map(SidebarBlock::Group)
+            .unwrap_or(SidebarBlock::Session(from));
+        let target = self
+            .session_group_id(root, to)
+            .map(SidebarBlock::Group)
+            .unwrap_or(SidebarBlock::Session(to));
+        if !self.set_group(root, from, group.clone()) {
+            return false;
+        }
+        if let Some(name) = group {
+            // Reorder only the target group's children; unrelated groups stay fixed.
+            let gid = self.group_id(root, &name).unwrap();
+            let mut members = self.member_blocks(root, gid);
+            let from = SidebarBlock::Session(from);
+            let to = SidebarBlock::Session(to);
+            members.retain(|b| *b != from);
+            let at = members.iter().position(|b| *b == to).unwrap();
+            members.insert(at + usize::from(old < new || into_group), from);
+            let mut ranks: Vec<_> = members.iter().map(|b| self.block_rank(root, *b)).collect();
+            ranks.sort_unstable();
+            for (b, rank) in members.into_iter().zip(ranks) {
+                self.assign_rank(root, b, rank);
+            }
+        } else {
+            let from = SidebarBlock::Session(from);
+            let before = blocks.iter().position(|b| *b == source).unwrap();
+            let dest = blocks.iter().position(|b| *b == target).unwrap();
+            blocks.retain(|b| *b != from);
+            let at = blocks.iter().position(|b| *b == target).unwrap();
+            blocks.insert(at + usize::from(before < dest), from);
+            self.reflow(root, blocks);
+        }
+        true
     }
 
     pub(super) fn inactive(&self) -> &[EmbeddedTerminal] {
@@ -155,13 +780,31 @@ impl TerminalSessions {
             .count()
     }
 
+    #[cfg(unix)]
+    pub(super) fn live_process_count(&self, runtime: &[forge_runtime::SessionInfo]) -> usize {
+        let local = self
+            .inactive
+            .iter()
+            .chain(self.active.iter())
+            .filter(|t| t.persistent_id().is_none() && !t.ended.load(Ordering::Acquire))
+            .count();
+        local + runtime.iter().filter(|s| s.exit_code.is_none()).count()
+    }
+
     pub(super) fn can_open(&self, limit: usize) -> bool {
         self.live_count() < limit.clamp(1, 64)
     }
 
     pub(super) fn install(&mut self, mut next: EmbeddedTerminal) {
-        if let Some(root) = next.workspace_origin() {
-            self.dormant.entry(root.to_path_buf()).or_default();
+        self.remember_active();
+        if let Some(root) = next.workspace_origin().map(Path::to_path_buf) {
+            if next.sidebar_rank.is_none() {
+                next.sidebar_rank = Some(self.next_rank(&root));
+            }
+            if let Some(name) = &next.sidebar_group {
+                self.insert_group(&root, name, next.sidebar_rank.unwrap());
+            }
+            self.dormant.entry(root).or_default();
         }
         next.maximized = self.active.as_ref().map_or_else(
             || {
@@ -190,7 +833,17 @@ impl TerminalSessions {
                 .filter(|(_, t)| t.ended.load(Ordering::Acquire))
                 .min_by_key(|(_, t)| t.id)
             {
-                self.inactive.remove(index);
+                let term = self.inactive.remove(index);
+                if let Some((root, id)) = term.workspace_origin().zip(term.persistent_id()) {
+                    let group = self.dormant.entry(root.to_path_buf()).or_default();
+                    if !group
+                        .tabs
+                        .iter()
+                        .any(|tab| tab.runtime_id.as_deref() == Some(id))
+                    {
+                        group.tabs.push(term.recovery_descriptor(false));
+                    }
+                }
             } else {
                 break;
             }
@@ -225,6 +878,7 @@ impl TerminalSessions {
     }
 
     pub(super) fn activate(&mut self, id: u64) {
+        self.remember_active();
         if let Some(term) = self.active.as_mut().filter(|t| t.id == id) {
             term.activate();
             return;

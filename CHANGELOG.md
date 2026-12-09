@@ -1,5 +1,21 @@
 # Changelog
 
+## [0.7.0] - 2026-12-08
+
+### Added
+- Independent Unix terminal runtime with configurable Off, Agents and All persistence modes; reconnect to the original PTY, process and screen after frontend exit or crash.
+- Agent session groups, stable ordering, explicit launch, detach, reattach, duplicate and confirmed restart actions, with activity and connection indicators.
+- Visual workspace folder picker with breadcrumbs, filtering, hidden folders and keyboard or mouse navigation.
+- OSC 5522 clipboard relay for text and images in compatible outer terminals, plus Git diff explanation via a configured agent.
+
+### Improved
+- Incremental terminal rendering and raw PTY checkpoint recovery, including terminal colors and synchronized updates.
+- Project-scoped session navigation, terminal input routing, settings, Git review and workspace interactions.
+- Isolate unit tests from user configuration and retained runtime sessions; resolve formatting and strict Clippy diagnostics.
+
+### Notes
+- Persistent PTYs are currently supported on Unix; Windows uses native non-retained terminal sessions. Image clipboard relay requires compatible terminal support.
+
 ## [0.6.0] - 2026-12-02
 
 ### Added

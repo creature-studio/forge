@@ -14,6 +14,7 @@ mod graph;
 mod icons;
 mod list_viewport;
 mod markdown;
+pub mod path_picker;
 mod preview_pane;
 mod scrollbar;
 mod staging;
@@ -88,6 +89,10 @@ pub struct PaneLayout {
     pub list_inner: Rect,
     /// Mouse-interactive scrollbar for Files or Git sidebar.
     pub sidebar_scrollbar: Rect,
+    pub git_history_header: Rect,
+    pub git_history_body: Rect,
+    pub git_history_scrollbar: Rect,
+    pub git_history_divider: Rect,
     pub preview: Rect,
     pub preview_inner: Rect,
     /// Clickable focus overview ruler beside a code preview.
@@ -104,10 +109,16 @@ pub struct PaneLayout {
     pub markdown_code_tab: Rect,
     /// Clickable Open file action in the Git Diff header.
     pub open_file_tab: Rect,
+    /// Visible contextual Agent action in the Diff heading.
+    pub explain_diff_tab: Rect,
+    /// Hover action on a rendered hunk heading (not on source code).
+    pub explain_hunk_tab: Rect,
     pub staging: StagingLayout,
     pub header: Rect,
     pub footer: Rect,
-    /// Clickable Git branch / ahead / behind / sync status chip.
+    /// Clickable current Git branch.
+    pub git_branch_status: Rect,
+    /// Clickable ahead / behind / remote synchronization status.
     pub git_sync_status: Rect,
     pub hotkeys: Rect,
     /// Left Activity Bar, independent of Sidebar visibility.

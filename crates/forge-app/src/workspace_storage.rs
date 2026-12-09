@@ -19,6 +19,23 @@ struct Snapshot {
     root: PathBuf,
     layout: layout_state::LayoutSnapshot,
     files: files_state::FileNavigation,
+    #[serde(default)]
+    git: GitSidebarSnapshot,
+}
+
+#[derive(Serialize, Deserialize)]
+struct GitSidebarSnapshot {
+    changes_percent: u16,
+    history_expanded: bool,
+}
+
+impl Default for GitSidebarSnapshot {
+    fn default() -> Self {
+        Self {
+            changes_percent: 60,
+            history_expanded: history::HistoryState::default().expanded(),
+        }
+    }
 }
 
 #[derive(Serialize, Deserialize)]
@@ -35,6 +52,7 @@ pub(super) struct Store {
     // A denied session cannot later overwrite a newer snapshot.
     leases: HashMap<PathBuf, Option<File>>,
     protected_files: HashSet<PathBuf>,
+    written: std::sync::Mutex<HashMap<PathBuf, [u8; 32]>>,
 }
 
 impl Drop for Store {
@@ -59,6 +77,7 @@ impl Store {
             directory,
             leases: HashMap::new(),
             protected_files: HashSet::new(),
+            written: Default::default(),
         }
     }
 
@@ -144,20 +163,37 @@ impl Store {
         root: &Path,
         layout: layout_state::LayoutSnapshot,
         files: files_state::FileNavigation,
+        git: GitSidebarSnapshot,
     ) -> Result<()> {
         let (root, path) = self.identity(root)?;
         self.require_writer(&root)?;
         self.require_valid_record(&path)?;
-        write_json(
+        self.write_changed(
             &path,
             &Snapshot {
                 version: VERSION,
                 root,
                 layout,
                 files,
+                git,
             },
             MAX_BYTES,
         )
+    }
+
+    fn write_changed(&self, path: &Path, value: &impl Serialize, max_bytes: u64) -> Result<()> {
+        let bytes = serde_json::to_vec(value)?;
+        anyhow::ensure!(bytes.len() as u64 <= max_bytes, "workspace state too large");
+        let digest: [u8; 32] = Sha256::digest(&bytes).into();
+        if self.written.lock().unwrap().get(path) == Some(&digest) && path.is_file() {
+            return Ok(());
+        }
+        write_bytes(path, &bytes)?;
+        self.written
+            .lock()
+            .unwrap()
+            .insert(path.to_path_buf(), digest);
+        Ok(())
     }
 
     fn load_tabs(&self, root: &Path) -> Result<terminal_sessions::RestorableGroup> {
@@ -171,7 +207,6 @@ impl Store {
             state.version == VERSION && state.root == identity,
             "terminal state identity/version mismatch"
         );
-        anyhow::ensure!(state.group.tabs.len() <= 8, "too many saved terminal tabs");
         Ok(state.group)
     }
 
@@ -180,7 +215,7 @@ impl Store {
         self.require_writer(&root)?;
         let path = path.with_file_name("terminals.json");
         self.require_valid_record(&path)?;
-        write_json(
+        self.write_changed(
             &path,
             &TerminalSnapshot {
                 version: VERSION,
@@ -204,13 +239,11 @@ fn read_json<T: serde::de::DeserializeOwned>(path: &Path, max_bytes: u64) -> Res
     Ok(Some(serde_json::from_slice(&bytes)?))
 }
 
-fn write_json(path: &Path, value: &impl Serialize, max_bytes: u64) -> Result<()> {
-    let bytes = serde_json::to_vec(value)?;
-    anyhow::ensure!(bytes.len() as u64 <= max_bytes, "workspace state too large");
+fn write_bytes(path: &Path, bytes: &[u8]) -> Result<()> {
     let parent = path.parent().expect("workspace file parent");
     std::fs::create_dir_all(parent)?;
     let mut temp = tempfile::NamedTempFile::new_in(parent)?;
-    temp.write_all(&bytes)?;
+    temp.write_all(bytes)?;
     temp.as_file().sync_all()?;
     temp.persist(path)?;
     Ok(())
@@ -221,14 +254,19 @@ impl App {
         let Some(store) = &mut self.workspace_storage else {
             return;
         };
+        let mut errors = Vec::new();
         if let Err(error) = store.claim(self.files.root()).and_then(|()| {
             store.save(
                 self.files.root(),
                 self.layout_state.snapshot(),
                 self.files.navigation_snapshot(),
+                GitSidebarSnapshot {
+                    changes_percent: self.scm.changes_percent,
+                    history_expanded: self.history.expanded(),
+                },
             )
         }) {
-            self.session.status = format!("Workspace save: {error}");
+            errors.push(format!("Workspace save: {error}"));
         }
         // Independently persist all visited PTY groups, never move a live
         // terminal to the currently visible project's identity.
@@ -238,9 +276,10 @@ impl App {
                 .claim(&root)
                 .and_then(|()| store.save_tabs(&root, group))
             {
-                self.session.status = format!("Terminal state save: {error}");
+                errors.push(format!("Terminal state save {}: {error}", root.display()));
             }
         }
+        self.session.persistence_error = (!errors.is_empty()).then(|| errors.join("; "));
     }
 
     pub(super) fn restore_workspace_state(&mut self) {
@@ -268,6 +307,11 @@ impl App {
         match layout {
             Ok(Some(snapshot)) => {
                 self.layout_state.restore(snapshot.layout);
+                self.scm.changes_percent = snapshot.git.changes_percent.clamp(10, 90);
+                self.history.set_expanded(snapshot.git.history_expanded);
+                if self.in_git_sidebar() && self.history.expanded() {
+                    self.request_history();
+                }
                 let navigation = FilesState::validate_navigation(&root, snapshot.files);
                 self.files
                     .restore_workspace(root.clone(), Some(&navigation));
@@ -295,6 +339,15 @@ impl App {
                     format!("Terminal state restore: {error}; original preserved");
             }
             None => {}
+        }
+        #[cfg(unix)]
+        {
+            match embedded_terminal::EmbeddedTerminal::persistent_sessions() {
+                Ok(sessions) => self.terminals.merge_runtime_descriptors(&root, sessions),
+                Err(error) => {
+                    self.session.status = format!("Cannot discover live runtime sessions: {error}")
+                }
+            }
         }
     }
 }
@@ -420,6 +473,8 @@ mod tests {
         app.layout_state.geometry.footer = ratatui::layout::Rect::new(0, 37, 120, 3);
         app.layout_state.resize_terminal_at(13);
         let custom = app.layout_state.custom();
+        app.scm.changes_percent = 73;
+        app.history.set_expanded(false);
         app.save_workspace_state();
         drop(app);
 
@@ -427,6 +482,8 @@ mod tests {
         other.workspace_storage = Some(Store::new(dir.clone()));
         other.restore_workspace_state();
         assert_eq!(other.layout_state.sidebar_width(), 30);
+        assert_eq!(other.scm.changes_percent, 60);
+        assert!(other.history.expanded());
         assert!(other.layout_state.sidebar_visible());
         assert_eq!(
             other.layout_state.terminal_position(),
@@ -444,6 +501,8 @@ mod tests {
         restored.restore_workspace_state();
         finish_lists(&mut restored).await;
         assert_eq!(restored.layout_state.sidebar_width(), 42);
+        assert_eq!(restored.scm.changes_percent, 73);
+        assert!(!restored.history.expanded());
         assert!(!restored.layout_state.sidebar_visible());
         assert_eq!(
             restored.layout_state.terminal_position(),
@@ -481,6 +540,65 @@ mod tests {
     }
 
     #[cfg(unix)]
+    #[test]
+    fn agent_unchanged_snapshot_skips_disk_replacement() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("repo");
+        std::fs::create_dir(&root).unwrap();
+        let mut store = Store::new(temp.path().join("state"));
+        store.claim(&root).unwrap();
+        let group = terminal_sessions::RestorableGroup::default();
+        store.save_tabs(&root, group.clone()).unwrap();
+        let (_, file) = store.identity(&root).unwrap();
+        let file = file.with_file_name("terminals.json");
+        let before = std::fs::metadata(&file).unwrap().modified().unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(30));
+        store.save_tabs(&root, group.clone()).unwrap();
+        assert_eq!(
+            std::fs::metadata(&file).unwrap().modified().unwrap(),
+            before
+        );
+        std::fs::remove_file(&file).unwrap();
+        store.save_tabs(&root, group).unwrap();
+        assert!(file.is_file());
+    }
+
+    #[test]
+    fn agent_snapshot_round_trips_more_than_eight_sessions_and_selected_rank() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("repo");
+        std::fs::create_dir(&root).unwrap();
+        let mut store = Store::new(temp.path().join("state"));
+        store.claim(&root).unwrap();
+        let tabs = (0..12)
+            .map(|i| embedded_terminal::RestorableTab {
+                runtime_id: None,
+                profile_id: None,
+                sidebar_rank: Some(i * 2),
+                sidebar_group: None,
+                session_alias: None,
+                label: format!("shell-{i}"),
+                initial_cwd: root.clone(),
+                reported_cwd: None,
+                process_cwd: None,
+                history: None,
+            })
+            .collect();
+        let group = terminal_sessions::RestorableGroup {
+            tabs,
+            selected_rank: Some(18),
+            named_groups: vec!["Empty".into()],
+            ..Default::default()
+        };
+        store.save_tabs(&root, group).unwrap();
+        let loaded = store.load_tabs(&root).unwrap();
+        assert_eq!(loaded.tabs.len(), 12);
+        let mut sessions = terminal_sessions::TerminalSessions::default();
+        sessions.restore_descriptors(&root, loaded);
+        assert_eq!(sessions.preferred_rank(&root), Some(9));
+        assert_eq!(sessions.empty_group_names(&root), ["Empty"]);
+    }
+
     #[tokio::test]
     async fn terminal_metadata_restore_is_explicit_and_preserves_project_identity() {
         let temp = tempfile::tempdir().unwrap();
@@ -495,7 +613,8 @@ mod tests {
         app.workspace_storage = Some(Store::new(directory.clone()));
         app.restore_workspace_state();
         app.open_terminal_here(&child);
-        assert!(app.terminals.active.is_some());
+        let id = app.terminals.active.as_ref().unwrap().id;
+        assert!(app.rename_agent_session(id, "Nested work"));
         app.save_workspace_state();
         let tabs = app
             .workspace_storage
@@ -506,6 +625,7 @@ mod tests {
             .tabs;
         assert_eq!(tabs.len(), 1);
         assert_eq!(tabs[0].directory(), child);
+        assert_eq!(tabs[0].session_alias.as_deref(), Some("Nested work"));
         drop(app);
         let mut app = create_workspace_at(ColorMode::Ansi16, b.clone());
         app.config.terminal = forge_config::TerminalConfig::default();
@@ -531,6 +651,8 @@ mod tests {
         assert!(app.terminals.saved_tabs(&a).is_empty());
         let term = app.terminals.active.as_mut().expect("explicitly restored");
         assert_eq!(term.workspace_origin(), Some(a.as_path()));
+        assert_eq!(term.display_title(), "Nested work");
+        assert!(term.set_session_alias(""));
         term.paste(r#"printf '\033]2;%s\007' "$PWD""#).unwrap();
         term.send(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE))
             .unwrap();
@@ -569,7 +691,11 @@ mod tests {
         std::fs::create_dir(&root).unwrap();
         let mut app = create_workspace_at(ColorMode::Ansi16, root.clone());
         let missing_profile = embedded_terminal::RestorableTab {
+            runtime_id: None,
             profile_id: Some("forge-missing-profile".into()),
+            sidebar_rank: None,
+            sidebar_group: None,
+            session_alias: None,
             label: "missing profile".into(),
             initial_cwd: root.clone(),
             reported_cwd: None,
@@ -577,7 +703,11 @@ mod tests {
             history: None,
         };
         let missing_dir = embedded_terminal::RestorableTab {
+            runtime_id: None,
             profile_id: None,
+            sidebar_rank: None,
+            sidebar_group: None,
+            session_alias: None,
             label: "missing cwd".into(),
             initial_cwd: root.join("missing"),
             reported_cwd: None,

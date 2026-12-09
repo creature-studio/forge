@@ -8,7 +8,7 @@
 
 Git 变更文件可以按 `o`、双击，或在 Git/Diff 右键菜单选择 **Open file in Files**，跳转到 Files 文件树并加载工作区版本；单击仍显示 Diff，缺失文件不会创建。Git CHANGES 目录或 Files 目录的 **Discard changes…** 只覆盖范围内的已跟踪未暂存改动，并列出文件等待确认；未跟踪、冲突以及已暂存内容保留。
 
-顶部 **Files / Agent** 是同一项目内的桌面切换（`Alt+Shift+Left/Right`，支持时也可用 `Alt+Shift+1/2`）。Files 只显示文件、Git、文档 Tab 和搜索，不展示 Terminal；Agent 使用专注会话的终端视图，列出当前项目拥有的实时 PTY 会话。切换不会创建进程、改变项目根目录或中断后台任务；+ 可显式新建会话；F8 从 Files 跳转 Agent（没有会话时按恢复策略打开），在有活动会话的 Agent 中返回 Files，▾ 可选择配置的 Shell profile（包括用户配置的 Agent 启动命令）。Agent 中 Ctrl+右键打开有效项目文件位置时返回 Files。编辑器、模态对话框和进行中的写入暂时阻止桌面切换。关闭 Terminal Tab 仍会结束对应会话。桌面选择和每项目最近 Agent 会话目前仅在本次运行中保存，重启默认进入 Files；已保存的终端启动时保持休眠，在显式打开会话时按恢复策略处理。Agent 桌面在宽度至少 80 列时显示会话侧栏，按明确启动的 CLI 可执行文件区分 AGENTS / SHELLS，不根据 OSC 标题或输出猜测。+ New agent / profile 打开现有启动配置选择器，自动发现 PATH 中的 Codex、Claude Code、OpenCode（Windows 脚本包装器可通过配置启动）；+ New shell 启动默认 Shell。普通 Shell 内手工执行 Agent 不会被自动重新分类。Review changes 显示项目 Git 变更数量并跳转 Files 的 Git 审查，不将修改归因于特定 Agent。已识别的 Agent 配置即使在 Auto 恢复模式也需要明确选择恢复；恢复是新进程，不是恢复模型上下文。暂无独立 Agent 协议状态、任务完成检测、上下文传递或用户自定义桌面。
+顶部 **Files / Agent** 是同一项目内的桌面切换（`Alt+Shift+Left/Right`，支持时也可用 `Alt+Shift+1/2`）。Files 只显示文件、Git、文档 Tab 和搜索，不展示 Terminal；Agent 使用专注会话的终端视图，列出当前项目拥有的实时 PTY 会话。切换不会创建进程、改变项目根目录或中断后台任务；+ 可显式新建会话；F8 从 Files 跳转 Agent（没有会话时按恢复策略打开），在有活动会话的 Agent 中返回 Files，▾ 可选择配置的 Shell profile（包括用户配置的 Agent 启动命令）。Agent 中 Ctrl+右键打开有效项目文件位置时返回 Files。编辑器、模态对话框和进行中的写入暂时阻止桌面切换。关闭 Terminal Tab 仍会结束对应会话。桌面选择和每项目最近 Agent 会话目前仅在本次运行中保存，重启默认进入 Files；已保存的终端启动时保持休眠，在显式打开会话时按恢复策略处理。Agent 桌面在宽度至少 80 列时显示会话侧栏，默认以创建顺序展示会话，不自动按 Agent/Shell、标题或状态重排。会话第一行展示 OSC 0/2 动态标题（无标题回退启动名称），第二行展示配置名称或类型；内部 ID 不展示。可拖动会话排序、拖入已有分组，右键会话 Move to group 创建/加入分组或移出分组，右键会话 Move to group 可直接选择已有分组或新建分组；右键组标题可重命名、组内新建会话、整组上移/下移、折叠/展开、解散分组（保留所有会话和 PTY）；组标题显示会话数量，单击组标题折叠/展开。按项目保存顺序、分组和折叠状态；恢复仍须遵守原有显式启动策略。+ New agent / profile 打开现有启动配置选择器，自动发现 PATH 中的 Codex、Claude Code、OpenCode、Antigravity（agy）、Gemini CLI、Grok、Grok Build（Windows 脚本包装器可通过配置启动）；+ New shell 启动默认 Shell。用户可在 Settings → Configure Agent / Shell profiles… 或启动菜单 Configure Profiles… 编辑配置，保存后重新发现启动项。自定义 Agent 使用 [terminal.profiles.<id>]，设置 agent = true、title（或 name）、command、args、cwd、env；未显式设置 agent 时保留内置可执行文件识别规则。普通 Shell 内手工执行 Agent 不会被自动重新分类。Review changes 显示项目 Git 变更数量并跳转 Files 的 Git 审查，不将修改归因于特定 Agent。已识别的 Agent 配置即使在 Auto 恢复模式也需要明确选择恢复；恢复是新进程，不是恢复模型上下文。暂无独立 Agent 协议状态、任务完成检测、上下文传递或用户自定义桌面。
 
 左侧 Activity Bar 的 Files / Git 图标可点击切换，也支持 `F1` / `F2`。Files 负责浏览、搜索和文件操作，Stage / Unstage 的菜单、快捷键及命令入口仅出现在 Git 页。两页切换时保留各自的选中位置，并清空多选标记。
 
@@ -58,6 +58,10 @@ Files 右键文件或文件夹提供 New file / New folder / Rename / Copy / Mov
 | 16. Worktree 管理 | `Alt+W` 列表中 Enter 切换当前工作区，`A` 输入路径创建 Worktree（Git 默认按目录名创建分支），`X` 确认删除。当前 Worktree 需先切走；Git 拒绝删除脏或锁定的 Worktree。 |
 | 17. 侧栏提交历史 | Git 侧栏底部的 HISTORY 手风琴：`Alt+G` 切到 Git 并展开、选中最新提交；Enter 在 HISTORY 上折叠/展开整段，在提交上列出改动文件（按目录分组），在文件上把该提交的 Diff 载入右侧预览（只读）；`←` 折叠或跳到父行。lane 图覆盖全部 ref（HEAD、本地分支、远程分支、标签）并显示分支/标签徽标，`Ctrl+R` 重新加载。历史 Diff 不会进入暂存区。数据由 gix 的结构化 rev walk 读取，不解析 `git log --graph` 文本。 |
 
+### 工作区路径选择
+
+`Alt+O` → `Open Folder…`：Enter 进入文件夹，Alt+↑ 返回上级，直接输入名称筛选，Ctrl+H 切换隐藏目录，Ctrl+L 手动输入路径，Ctrl+R 刷新。`Open this folder` 或 Ctrl+Enter 确认打开；Esc 返回最近工作区列表。目录按层级异步加载，不递归扫描。
+
 ## 范围与边界
 
 - 搜索在后台执行，快速输入会取消旧搜索；遵守 `.gitignore` / `.ignore`。内容搜索跳过二进制、非 UTF-8 和超过 2 MiB 的文件，每次最多展示 2,000 条命中；文件名搜索在有上限的路径索引内评分，保留最佳 2,000 项，索引大小和截断行为见 [工作区搜索](workspace-search.md)。
@@ -94,3 +98,88 @@ Files 右键文件或文件夹提供 New file / New folder / Rename / Copy / Mov
 ### Stash 全键盘操作
 
 `Alt+Z` 进入 Stash 列表；`j/k` 或方向键选择，`Enter` 打开只读 Diff，`PgUp/PgDn` 翻页，`Esc` 返回列表。`A` 输入备注并保存（包括 untracked，不包括 ignored）；`a` 应用且保留记录；`X` 删除。保存、应用和删除需要确认；`Esc` 从确认框返回 Stash 列表或消息输入框，不改变 Git 数据。即使列表为空，`A` 也可使用。底层以 Stash 对象 ID 引用选中项，删除时重新解析当前 reflog 序号。真实终端键盘回归见 scripts/smoke-stash-keyboard.py。
+
+
+### Git Diff → Agent
+
+- Diff 顶部常驻 Explain；鼠标悬停在可见 Hunk 上时，其标题行显示局部 Explain。右键菜单仍可用。顶部入口解释当前选中的 Hunk，局部入口解释鼠标所在的 Hunk。
+- 第一次使用可选择默认 Agent 并继续解释；选择持久化。Settings 中的 Default Agent 与默认 Shell 独立。
+- Settings 的 Agent UI language 当前仅翻译 Agent 联动入口及相关配置；Agent reply language 独立控制回答语言，Auto 跟随界面语言（Auto 界面根据进程 locale 解析）。支持 English、简体中文、日本語、Français。其他 Forge UI 暂未全面国际化。
+- 初始提示词只带仓库相对路径、Diff 来源和 Hunk 定位信息；不将原始补丁直接放入 argv。Agent 自行读取仓库，可能把代码发给其配置的服务；提示词要求不修改文件，但不是强制只读沙箱。
+
+### Background terminal sessions
+
+In Settings (F9), **Keep sessions in background** selects the backend for
+newly opened sessions: Off (local PTYs), Agents (Agent profiles only), or All
+(all shells and Agents). Existing processes are not migrated or terminated
+when this preference changes. Closing Forge detaches background sessions;
+explicitly closing a session terminates it. The exit confirmation reports
+how many attached sessions will be kept or stopped. Terminal restore controls
+reattachment on entering Agent; a retained session is never silently replaced
+by a new command. Terminal history controls the separate on-disk display
+history, not live scrollback retained by the daemon.
+
+The preference is saved as `terminal_persistence = "off" | "agents" | "all"`
+in config.toml. The old FORGE_PERSISTENT_TERMINALS=1 opt-in is only a default
+when this key is absent. Unix/WSL is supported; Windows persistence is not yet
+available. Restarting the daemon or OS does not guarantee process survival.
+
+### Agent awareness and session picker
+
+Agent sidebar states are advisory: Working, Blocked, Idle, Done (an observed
+working turn ended while hidden), Unknown, and Exited. Built-in screen rules
+cover the explicitly launched Codex and Claude Code profiles. Unsupported
+profiles remain Unknown; no automatic input or permission actions use these
+states. Detection samples only committed live screens (last 12 rows), caches
+by parser revision, and does not poll on a timer. It cannot observe sessions
+detached from this UI or guarantee detection of every CLI version or transient
+state. Optional local JSON rules in `FORGE_HOME/agent-detection.json` (or
+`~/.forge/agent-detection.json`) replace the named profile's rules, using
+`crates/forge-app/src/agent_detection.json` as the schema/example. Restart Forge
+to reload rules. Rules are ordered, with the first matching rule winning;
+each rule requires all regexes to match.
+
+The Agent sidebar's / button and Go > Go to Agent session open a searchable
+picker of attached sessions across projects. Search by title, profile,
+workspace path, group or status, then Enter to switch without restarting
+the session. Ordering is stable; no cross-project session is moved.
+
+Session context menu: Rename session (up to 80 characters), Use automatic title, Move to group, Remove from group, and Close session. Manual names are UI metadata, independent of OSC titles and launch profile, and are saved with the workspace session descriptor. Reset reveals the most recent OSC title. The Go to session picker matches both manual and child-reported titles. Closing uses the existing confirmation and termination policy.
+
+Antigravity CLI (AGY): Forge handles the OSC 7501 root status record and capability query, including Working, Blocked, Done, Idle, and Failed. The daemon owns query replies for persistent PTYs and checkpoints carry status across reattachment. Native reports take priority over screen rules. The AGY sign-in screen is a conservative fallback; unknown screens stay Unknown. Child records and optional message/progress metadata are not yet exposed. An old runtime daemon may require a restart after its live sessions have ended to negotiate the new protocol. No existing sessions are terminated automatically.
+
+### Agent 会话生命周期
+
+Agent 侧栏在已有会话下方显示可折叠的 SAVED 区域。Reattach 尝试连接原 Runtime PTY；Relaunch 明确启动新进程，不代表恢复模型上下文。有 Runtime ID 不保证进程仍存活，连接失败保留记录并在底栏显示错误。右键持久化且尚未退出的会话可 Detach (keep running)，原有进程不退出，手动分离标记随工作区保存，Auto 恢复不自动重新连接该会话。普通本地 PTY 不允许分离。Forget saved launch records 仅清除无 Runtime ID 的历史启动记录，不删除持久化会话引用。
+
+Agent 菜单新增 Duplicate session、Restart session（先创建替代进程，再确认结束原进程；取消保留两个会话）、Session details；右侧会话头部提供同一操作菜单。+ Group 可创建独立空分组，组内可新建任意 Agent Profile，已有会话可拖入空组，非空组标题可整体拖动。Find 支持按状态、名称、Profile、分组和当前项目保存记录查询。自动恢复按保存的活动会话位置选择。详情显示 Native OSC / Screen inference / Unknown 与观察时间（非真实任务耗时）。
+
+已退出但仍保留的 Runtime 归档可显式打开查看，关闭归档才释放该记录；已结束的会话不计入新版 Runtime 的 16 个活动会话限制，总保留记录仍限制为 80。保存记录右键可确认 Forget saved record，但必须先验证 Runtime 中不存在相应会话，不能借删除记录终止或隐藏存活进程。Find 可输入 attention 查看已检测到等待输入、失败和完成的 Agent。
+
+### Embedded terminal dynamic colors
+
+Each terminal owns its OSC 4/10/11 color overrides and OSC 104/110/111
+resets. Original SGR indices and RGB values remain in the VT grid; indexed
+and default colors are resolved against the committed palette when rendering.
+This recolors existing cells without replaying or mutating scrollback, and
+does not change Forge chrome or another terminal. Native and persistent PTY
+callbacks share the implementation; only the owner sends query replies.
+Checkpoints and archived runtime screens preserve the palette, including
+through reattachment. Synchronized frames hold the old palette with the
+old screen. Selection snapshots hold their committed palette.
+
+Unmodified colors render using the outer terminal defaults/indices. For
+queries of unmodified colors, Forge uses the COLORFGBG hint (if available)
+and the conventional xterm palette as a fallback; it does not yet query
+the actual outer emulator's custom RGB palette. OSC 12/112 cursor colors
+are not implemented. Existing child processes retain their launch environment;
+Forge no longer invents FORCE_COLOR=1 for new processes, so CLI color-depth
+detection can use the actual TERM/COLORTERM environment.
+
+Runtime 断连独立显示 Disconnected，不覆盖自定义标题，不继续报告旧任务状态。右键 Reconnect original session 尝试重新连接原 Runtime ID；失败保留 SAVED 记录。新建会话的 Settings 容量检查统计当前前端本地 PTY 与共享 Runtime 中的存活进程（含分离会话），重新连接不新建进程。Runtime 自身硬上限仍独立生效。持久化错误保留在底栏直到成功保存，相同快照不重复写磁盘。
+
+Agent 分组现在具有独立的持久化 ID、排序位置、名称与折叠状态。关闭或分离成员不改变组位置，空组和非空组可共同排序、拖拽，重命名保留身份，删除后重建不会复用旧 ID。组内启动菜单使用工作区和组 ID 定位，旧版按名称保存的分组记录加载时迁移。保存会话仍在 SAVED 区域显示；组标题的数量统计已附加成员。
+
+### Outer clipboard relay
+
+With focused Agent input, Forge enables DEC private mode 5522. An outer terminal may send a MIME paste offer with a one-time password. Forge requests the chosen PNG/JPEG or text MIME with a unique id, validates the response, binds it to the original active session, and either uses normal text paste or grants one image read through the inner clipboard bridge. No image file or session checkpoint is created. Focus changes, other input, stale IDs, and an 8-second deadline invalidate the operation. Maximum payload is 4 MiB, individual decoded data chunks at most 4096 bytes. Native terminals lacking paste events retain ordinary bracketed paste. The read-only subset does not advertise complete rich clipboard write support. Current integration requires an outer terminal implementing MIME paste offers and an inner Agent that uses OSC 5522 for image reads; OS-only clipboard clients still need a separate compatibility provider.

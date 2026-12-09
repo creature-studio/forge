@@ -123,6 +123,31 @@ impl App {
                     }
                 }
             }
+            CycleTerminalPersistence => {
+                if !cfg!(unix) {
+                    self.session.status = "Background persistence is not available on this platform".into();
+                    if let Some(p) = &mut self.tools.panel { p.message = self.session.status.clone(); }
+                    return;
+                }
+                let mut next = self.config.clone();
+                next.terminal_persistence = next.terminal_persistence.next();
+                match next.save() {
+                    Ok(()) => {
+                        self.config = next;
+                        self.session.status = format!("Keep sessions: {} · saved (new sessions only)", self.config.terminal_persistence.label());
+                        let selected = self.tools.panel.as_ref().map_or(0, |p| p.selected);
+                        self.reload_tools();
+                        if let Some(p) = &mut self.tools.panel {
+                            p.selected = selected.min(p.rows.len().saturating_sub(1));
+                            p.message = self.session.status.clone();
+                        }
+                    }
+                    Err(err) => {
+                        self.session.status = format!("Setting not saved: {err}");
+                        if let Some(p) = &mut self.tools.panel { p.message = self.session.status.clone(); }
+                    }
+                }
+            }
             CycleTerminalRestore => {
                 let mut next = self.config.clone();
                 next.terminal_restore = next.terminal_restore.next();
@@ -234,6 +259,27 @@ impl App {
                 }
             }
             Settings => self.open_tools(PanelKind::Settings),
+            ConfigureProfiles => self.configure_shell_profiles(),
+            SelectDefaultAgent => { self.close_tools(); self.open_default_agent_menu(); }
+            CycleAgentUiLanguage | CycleAgentReplyLanguage => {
+                let mut next = self.config.clone();
+                if matches!(command, CycleAgentUiLanguage) {
+                    next.ui_language = next.ui_language.next();
+                } else {
+                    next.terminal.agent_response_language = next.terminal.agent_response_language.next();
+                }
+                match next.save() {
+                    Ok(()) => {
+                        self.config = next;
+                        let selected = self.tools.panel.as_ref().map_or(0, |p| p.selected);
+                        self.reload_tools();
+                        if let Some(p) = &mut self.tools.panel {
+                            p.selected = selected.min(p.rows.len().saturating_sub(1));
+                        }
+                    }
+                    Err(error) => self.session.status = format!("Cannot save language: {error}"),
+                }
+            }
             ShortcutSettings => {
                 self.close_tools();
                 self.keys.open = true;
@@ -423,6 +469,13 @@ impl App {
             Sync => self.open_tools(PanelKind::Git(GitQuery::Sync)), Fetch => self.start_tool_operation(Operation::Git(GitAction::Fetch),Some(PanelKind::Git(GitQuery::Sync))),
             Worktrees => self.open_tools(PanelKind::Git(GitQuery::Worktrees)),
             Workspaces => self.open_tools(PanelKind::Workspaces),
+            Sessions => self.open_tools(PanelKind::Sessions),
+            PasteImageFile => {
+                if let Some(id) = self.terminals.active.as_ref().map(|t| t.id) {
+                    self.prompt(PromptAction::PasteImageFile(id), "Paste image file", String::new(),
+                        "PNG or JPEG up to 4 MiB. Sends an authorized clipboard paste to this session.");
+                }
+            },
             AbortMerge | AbortCherryPick | AbortRevert | ContinueCherryPick | ContinueRevert => {
                 let action = match command { AbortMerge=>GitAction::AbortMerge, AbortCherryPick=>GitAction::AbortCherryPick, AbortRevert=>GitAction::AbortRevert, ContinueCherryPick=>GitAction::ContinueCherryPick, _=>GitAction::ContinueRevert };
                 self.confirm(Operation::Git(action),"Apply the selected recovery command to this repository? Abort restores the pre-operation state.".into(),Some(PanelKind::Git(GitQuery::Conflicts)));
@@ -433,6 +486,46 @@ impl App {
 
     pub(crate) fn submit_prompt(&mut self, action: PromptAction, value: String) {
         use PromptAction::*;
+        if let PasteImageFile(id) = &action {
+            let id = *id;
+            let path = self.files.root().join(value.trim());
+            if self.terminals.active.as_ref().is_none_or(|t| t.id != id) {
+                if let Some(panel) = &mut self.tools.panel {
+                    panel.message = "Session changed".into();
+                }
+                return;
+            }
+            self.close_tools();
+            self.focus_terminal_input();
+            if let Some(term) = self.terminals.get_mut(id) {
+                if let Err(error) = term.paste_image_file(&path) {
+                    self.session.status = format!("Image paste failed: {error}");
+                }
+            }
+            return;
+        }
+        if let RenameSession(id) = &action {
+            if self.rename_agent_session(*id, &value) {
+                self.close_tools();
+            } else if let Some(panel) = &mut self.tools.panel {
+                panel.message = "Title must be at most 80 characters without control characters; session must exist".into();
+            }
+            return;
+        }
+        let grouping = match &action {
+            SessionGroup(id) => Some(self.set_session_group(*id, &value)),
+            RenameSessionGroup { root, id } => Some(self.rename_group_by_id(root, *id, &value)),
+            CreateSessionGroup => Some(self.create_agent_group(&value)),
+            _ => None,
+        };
+        if let Some(ok) = grouping {
+            if ok {
+                self.close_tools();
+            } else if let Some(panel) = &mut self.tools.panel {
+                panel.message = "Invalid or duplicate group name, or session unavailable".into();
+            }
+            return;
+        }
         if matches!(action, OpenWorkspace) {
             let input = value.trim();
             if input.is_empty() {
@@ -831,6 +924,30 @@ impl App {
             self.session.should_quit = true;
             return;
         }
+        if let Operation::ForgetSavedSession {
+            root,
+            index,
+            expected,
+        } = operation
+        {
+            self.close_tools();
+            self.forget_saved_terminal(root, index, &expected);
+            return;
+        }
+        if let Operation::FinishRestart {
+            original,
+            replacement,
+        } = operation
+        {
+            self.close_tools();
+            self.finish_agent_restart(original, replacement);
+            return;
+        }
+        if let Operation::RestartSession(id) = operation {
+            self.close_tools();
+            self.relaunch_agent_session(id, true);
+            return;
+        }
         if let Operation::CloseSession(id) = operation {
             self.close_tools();
             self.close_terminal_tab_now(id);
@@ -857,7 +974,11 @@ impl App {
             Some("tools:write".into()),
             async move {
                 let message = match operation {
-                    Operation::Quit | Operation::CloseSession(_) => {
+                    Operation::Quit
+                    | Operation::CloseSession(_)
+                    | Operation::RestartSession(_)
+                    | Operation::FinishRestart { .. }
+                    | Operation::ForgetSavedSession { .. } => {
                         unreachable!("session lifecycle is handled synchronously")
                     }
                     Operation::Files(op) => {

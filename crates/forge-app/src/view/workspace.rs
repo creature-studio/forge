@@ -310,6 +310,8 @@ pub(super) fn draw_preview_heading(
     model.layout_state.geometry.markdown_preview_tab = Rect::default();
     model.layout_state.geometry.markdown_code_tab = Rect::default();
     model.layout_state.geometry.open_file_tab = Rect::default();
+    model.layout_state.geometry.explain_diff_tab = Rect::default();
+    model.layout_state.geometry.explain_hunk_tab = Rect::default();
     let open_file_chip = if area.width >= 34
         && matches!(model.preview_state.preview_mode, PreviewMode::Diff)
         && model.preview_state.file_diff.as_ref().is_some_and(|diff| {
@@ -337,11 +339,49 @@ pub(super) fn draw_preview_heading(
     if model.inline_diff_hint() {
         detail = format!("F7 Peek · {detail}");
     }
+    let language = model.config.ui_language;
+    let explain_label = language.pick("✦ Explain", "✦ 解释改动", "✦ 変更を解説", "✦ Expliquer");
+    let explain_full_width = unicode_width::UnicodeWidthStr::width(explain_label) as u16 + 2;
+    let remaining = area
+        .width
+        .saturating_sub(tabs_width + open_file_chip + pin_width);
+    let explain_width = if model.diff_explanation_prompt().is_ok() && area.height > 0 {
+        if remaining >= explain_full_width + 12 {
+            explain_full_width
+        } else if remaining >= 8 {
+            3
+        } else {
+            0
+        }
+    } else {
+        0
+    };
+    let explain_rect = Rect::new(
+        area.right()
+            .saturating_sub(tabs_width + open_file_chip + pin_width + explain_width),
+        area.y,
+        explain_width,
+        1,
+    );
+    let explain_hover = explain_width > 0
+        && model
+            .scrollbar_pointer
+            .is_some_and(|point| explain_rect.contains(point));
+    if explain_hover && explain_width == 3 {
+        detail = language
+            .pick(
+                "Explain change with Agent",
+                "让 Agent 解释改动",
+                "Agent で変更を解説",
+                "Expliquer avec Agent",
+            )
+            .into();
+    }
     let heading = Rect::new(
         area.x,
         area.y,
         area.width
-            .saturating_sub(tabs_width + open_file_chip + pin_width),
+            .saturating_sub(tabs_width + open_file_chip + pin_width + explain_width),
         area.height,
     );
     let body = if matches!(model.preview_state.preview_mode, PreviewMode::File)
@@ -389,6 +429,20 @@ pub(super) fn draw_preview_heading(
             model.session.focus == PaneFocus::Preview,
         )
     };
+    if explain_width > 0 {
+        draw_explain_chip(
+            frame,
+            explain_rect,
+            if explain_width == 3 {
+                " ✦ "
+            } else {
+                explain_label
+            },
+            explain_hover,
+            p,
+        );
+        model.layout_state.geometry.explain_diff_tab = explain_rect;
+    }
     if open_file_chip > 0 {
         let rect = Rect::new(area.right() - open_file_chip, area.y, open_file_chip, 1);
         let hovered = model.activity_hits.is_hovered(rect);
@@ -446,6 +500,52 @@ pub(super) fn draw_preview_heading(
         area.width,
         body.height + u16::from(reuse_gap),
     )
+}
+
+fn draw_explain_chip(frame: &mut Frame<'_>, rect: Rect, label: &str, hovered: bool, p: Palette) {
+    frame.render_widget(
+        Paragraph::new(label)
+            .alignment(ratatui::layout::Alignment::Center)
+            .style(
+                Style::default()
+                    .fg(if hovered { p.on_accent } else { p.accent })
+                    .bg(if hovered { p.accent } else { p.bg })
+                    .add_modifier(Modifier::BOLD),
+            ),
+        rect,
+    );
+}
+
+pub(super) fn draw_hunk_explain(frame: &mut Frame<'_>, area: Rect, model: &mut App, p: Palette) {
+    model.layout_state.geometry.explain_hunk_tab = Rect::default();
+    if area.width < 40
+        || model.modal_open()
+        || model.preview_state.find.open
+        || model.pointer_capture().is_some()
+    {
+        return;
+    }
+    let Some(point) = model.scrollbar_pointer else {
+        return;
+    };
+    let Some(diff) = model.preview_state.file_diff.as_ref() else {
+        return;
+    };
+    if !model.diff_matches_selection(diff) {
+        return;
+    }
+    let Some(y) = model.preview_state.hovered_hunk_header(area, point) else {
+        return;
+    };
+    let label =
+        model
+            .config
+            .ui_language
+            .pick("✦ Explain", "✦ 解释改动", "✦ 変更を解説", "✦ Expliquer");
+    let width = unicode_width::UnicodeWidthStr::width(label) as u16 + 2;
+    let rect = Rect::new(area.right() - width, y, width, 1);
+    draw_explain_chip(frame, rect, label, rect.contains(point), p);
+    model.layout_state.geometry.explain_hunk_tab = rect;
 }
 
 pub(super) fn draw_markdown_tabs(frame: &mut Frame<'_>, area: Rect, model: &mut App, p: Palette) {

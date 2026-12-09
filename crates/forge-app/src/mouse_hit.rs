@@ -11,8 +11,11 @@ pub(super) enum PaneHit {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum HeaderHit {
+    Branches,
     Sync,
     OpenFile,
+    ExplainDiff,
+    ExplainHunk,
     MarkdownPreview,
     MarkdownCode,
 }
@@ -89,8 +92,11 @@ impl<'a> HitGeometry<'a> {
 
     pub(super) fn header(&self, point: Position) -> Option<HeaderHit> {
         [
+            (self.layout.git_branch_status, HeaderHit::Branches),
             (self.layout.git_sync_status, HeaderHit::Sync),
             (self.layout.open_file_tab, HeaderHit::OpenFile),
+            (self.layout.explain_diff_tab, HeaderHit::ExplainDiff),
+            (self.layout.explain_hunk_tab, HeaderHit::ExplainHunk),
             (self.layout.markdown_preview_tab, HeaderHit::MarkdownPreview),
             (self.layout.markdown_code_tab, HeaderHit::MarkdownCode),
         ]
@@ -109,6 +115,10 @@ impl<'a> HitGeometry<'a> {
             ),
             (self.layout.preview_scrollbar, ScrollbarTarget::Preview),
             (self.layout.sidebar_scrollbar, ScrollbarTarget::Sidebar),
+            (
+                self.layout.git_history_scrollbar,
+                ScrollbarTarget::GitHistory,
+            ),
         ]
         .into_iter()
         .filter_map(move |(rect, target)| rect.contains(point).then_some(target))
@@ -239,6 +249,7 @@ mod tests {
     #[test]
     fn header_and_activity_use_painted_rectangles() {
         let layout = PaneLayout {
+            git_branch_status: Rect::new(0, 30, 4, 1),
             git_sync_status: Rect::new(4, 30, 8, 1),
             open_file_tab: Rect::new(35, 1, 12, 1),
             markdown_preview_tab: Rect::new(50, 1, 7, 1),
@@ -248,6 +259,7 @@ mod tests {
             ..Default::default()
         };
         let hit = HitGeometry::new(&layout);
+        assert_eq!(hit.header(Position::new(3, 30)), Some(HeaderHit::Branches));
         assert_eq!(hit.header(Position::new(4, 30)), Some(HeaderHit::Sync));
         assert_eq!(hit.header(Position::new(46, 1)), Some(HeaderHit::OpenFile));
         assert_eq!(

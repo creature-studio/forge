@@ -23,7 +23,17 @@ struct Pending {
 enum Phase {
     Escape,
     Bracket,
-    Mouse { bytes: usize },
+    Mouse {
+        bytes: usize,
+    },
+    OscPrefix {
+        matched: usize,
+    },
+    OscBody {
+        bytes: String,
+        escape: bool,
+        invalid: bool,
+    },
 }
 
 impl OuterInput {
@@ -35,7 +45,7 @@ impl OuterInput {
     /// mouse prefix, even if its remaining bytes are malformed or missing.
     fn finish(&mut self) -> Vec<Event> {
         match self.pending.take() {
-            Some(p) if !matches!(p.phase, Phase::Mouse { .. }) => p.prefix,
+            Some(p) if !matches!(p.phase, Phase::Mouse { .. } | Phase::OscBody { .. }) => p.prefix,
             _ => Vec::new(),
         }
     }
@@ -70,6 +80,66 @@ impl OuterInput {
         });
         if let Some(p) = &mut self.pending {
             match (&mut p.phase, ch) {
+                (Phase::Escape, Some(']')) => {
+                    p.prefix.push(event);
+                    p.phase = Phase::OscPrefix { matched: 0 };
+                    p.deadline = now + ESC_GRACE;
+                    return out;
+                }
+                (Phase::OscPrefix { matched }, Some(c))
+                    if b"5522;".get(*matched) == Some(&(c as u8)) && c.is_ascii() =>
+                {
+                    *matched += 1;
+                    p.prefix.push(event);
+                    p.deadline = now + ESC_GRACE;
+                    if *matched == 5 {
+                        p.prefix.clear();
+                        p.phase = Phase::OscBody {
+                            bytes: String::new(),
+                            escape: false,
+                            invalid: false,
+                        };
+                        p.deadline = now + Duration::from_secs(2);
+                    }
+                    return out;
+                }
+                (
+                    Phase::OscBody {
+                        bytes,
+                        escape,
+                        invalid,
+                    },
+                    _,
+                ) => {
+                    let end = key.is_some_and(|k| {
+                        (k.code == KeyCode::Char('g') && k.modifiers == KeyModifiers::CONTROL)
+                            || (k.code == KeyCode::Char('\\') && k.modifiers == KeyModifiers::ALT)
+                            || (*escape && k.code == KeyCode::Char('\\') && k.modifiers.is_empty())
+                    });
+                    if end {
+                        out.push(Event::ClipboardResponse(if *invalid {
+                            String::new()
+                        } else {
+                            std::mem::take(bytes)
+                        }));
+                        self.pending = None;
+                        return out;
+                    }
+                    if key.is_some_and(|k| k.code == KeyCode::Esc) {
+                        *escape = true;
+                    } else if let Some(c) = ch.filter(|c| c.is_ascii_graphic()) {
+                        if *escape || bytes.len() >= 8180 {
+                            *invalid = true;
+                        } else if !*invalid {
+                            bytes.push(c);
+                        }
+                        *escape = false;
+                    } else {
+                        *invalid = true;
+                    }
+                    p.deadline = now + Duration::from_secs(2);
+                    return out;
+                }
                 (Phase::Escape, Some('[')) => {
                     p.prefix.push(event);
                     p.phase = Phase::Bracket;
@@ -106,6 +176,11 @@ impl OuterInput {
                 modifiers: KeyModifiers::NONE,
                 ..
             }) => Some(Phase::Escape),
+            Some(KeyEvent {
+                code: KeyCode::Char(']'),
+                modifiers: KeyModifiers::ALT,
+                ..
+            }) => Some(Phase::OscPrefix { matched: 0 }),
             Some(KeyEvent {
                 code: KeyCode::Char('['),
                 modifiers: KeyModifiers::ALT,

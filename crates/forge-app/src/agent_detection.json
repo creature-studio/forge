@@ -1,0 +1,79 @@
+{
+  "agent:codex": [
+    {
+      "id": "approval",
+      "state": "blocked",
+      "all": [
+        "(?im)^\\s*Would you like to (?:run|approve).*$",
+        "(?im)^\\s*[›»>]?\\s*1\\.\\s*Yes,.*$",
+        "(?im)^\\s*(?:Press )?enter to confirm.*esc to cancel\\s*$"
+      ]
+    },
+    {
+      "id": "folder_trust",
+      "state": "blocked",
+      "all": [
+        "(?im)^\\s*Trust this folder\\?.*$",
+        "(?im)^\\s*[›»>]?\\s*1\\.\\s*Trust and continue\\s*$",
+        "(?im)^\\s*(?:enter continue|Press enter to continue).*esc.*(?:back|quit)\\s*$"
+      ]
+    },
+    {
+      "id": "live_interrupt",
+      "state": "working",
+      "all": [
+        "(?im)^\\s*[•◦·✳✻⠋-⣿]\\s*.+\\([^()\\n]*\\besc to interrupt\\)\\s*$"
+      ]
+    },
+    {
+      "id": "empty_composer",
+      "state": "idle",
+      "all": [
+        "(?im)^\\s*[›»]\\s*(?:Ask Codex to do anything|Ask anything)\\s*$"
+      ]
+    }
+  ],
+  "agent:claude": [
+    {
+      "id": "question_picker",
+      "state": "blocked",
+      "all": [
+        "(?im)^\\s*[❯›>]\\s*\\d+\\.\\s+\\S.*$",
+        "(?im)^\\s*Enter to select.*(?:navigate|switch).*Esc to cancel\\s*$"
+      ]
+    },
+    {
+      "id": "permission_picker",
+      "state": "blocked",
+      "all": [
+        "(?im)^\\s*(?:Do you want to proceed\\?|Do you want to allow.*)\\s*$",
+        "(?im)^\\s*[❯›>]\\s*1\\.\\s*Yes.*$",
+        "(?im)^\\s*.*Esc to cancel\\s*$"
+      ]
+    },
+    {
+      "id": "live_interrupt",
+      "state": "working",
+      "all": [
+        "(?im)^\\s*[✻✶✳✽·•⠋-⣿]\\s*.+\\([^()\\n]*\\besc to interrupt\\)\\s*$"
+      ]
+    },
+    {
+      "id": "empty_prompt",
+      "state": "idle",
+      "all": [
+        "(?m)^\\s*❯\\s*$",
+        "(?im)^\\s*\\? for shortcuts\\s*$"
+      ]
+    }
+  ],
+  "agent:agy": [
+    {
+      "id": "sign_in",
+      "state": "blocked",
+      "all": [
+        "(?im)^\\s*Welcome to the Antigravity CLI\\. You are currently not signed in\\.\\s*$"
+      ]
+    }
+  ]
+}

@@ -107,8 +107,10 @@ fn default_compact() -> bool {
 #[serde(default)]
 pub struct Config {
     pub terminal: TerminalConfig,
+    pub ui_language: Language,
     pub terminal_restore: TerminalRestoreMode,
     pub terminal_history: bool,
+    pub terminal_persistence: TerminalPersistence,
     /// Require explicit confirmation before quitting Forge.
     pub confirm_exit: bool,
     pub confirm_session_close: bool,
@@ -139,8 +141,10 @@ impl Default for Config {
     fn default() -> Self {
         Self {
             terminal: TerminalConfig::default(),
+            ui_language: Language::Auto,
             terminal_restore: TerminalRestoreMode::default(),
             terminal_history: true,
+            terminal_persistence: TerminalPersistence::default(),
             confirm_exit: true,
             confirm_session_close: true,
             max_live_sessions: 16,
@@ -154,6 +158,36 @@ impl Default for Config {
             show_overview_ruler: true,
             recent_workspaces: Vec::new(),
         }
+    }
+}
+
+/// Select the backend for newly launched terminals. Existing processes
+/// never migrate or terminate merely because a setting changes.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TerminalPersistence {
+    #[default]
+    Off,
+    Agents,
+    All,
+}
+impl TerminalPersistence {
+    pub fn next(self) -> Self {
+        match self {
+            Self::Off => Self::Agents,
+            Self::Agents => Self::All,
+            Self::All => Self::Off,
+        }
+    }
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Off => "Off",
+            Self::Agents => "Agents",
+            Self::All => "All",
+        }
+    }
+    pub fn retains(self, is_agent: bool) -> bool {
+        matches!(self, Self::All) || (self == Self::Agents && is_agent)
     }
 }
 
@@ -184,19 +218,109 @@ impl TerminalRestoreMode {
     }
 }
 
+/// Locale preference for interface strings and contextual agent replies.
+/// Auto UI follows the process locale; Auto agent replies follow the UI.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Language {
+    #[default]
+    Auto,
+    En,
+    Zh,
+    Ja,
+    Fr,
+}
+impl Language {
+    pub fn from_locale(locale: &str) -> Self {
+        match locale
+            .split(['_', '-', '.', '@'])
+            .next()
+            .unwrap_or("")
+            .to_ascii_lowercase()
+            .as_str()
+        {
+            "zh" => Self::Zh,
+            "ja" => Self::Ja,
+            "fr" => Self::Fr,
+            _ => Self::En,
+        }
+    }
+    pub fn resolved(self) -> Self {
+        if self != Self::Auto {
+            return self;
+        }
+        let locale = ["LC_ALL", "LC_MESSAGES", "LANG"]
+            .into_iter()
+            .find_map(|key| std::env::var(key).ok().filter(|v| !v.is_empty()));
+        Self::from_locale(locale.as_deref().unwrap_or("en"))
+    }
+    pub fn pick(
+        self,
+        en: &'static str,
+        zh: &'static str,
+        ja: &'static str,
+        fr: &'static str,
+    ) -> &'static str {
+        match self.resolved() {
+            Self::Zh => zh,
+            Self::Ja => ja,
+            Self::Fr => fr,
+            _ => en,
+        }
+    }
+    pub fn next(self) -> Self {
+        match self {
+            Self::Auto => Self::En,
+            Self::En => Self::Zh,
+            Self::Zh => Self::Ja,
+            Self::Ja => Self::Fr,
+            Self::Fr => Self::Auto,
+        }
+    }
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Auto => "Auto",
+            Self::En => "English",
+            Self::Zh => "简体中文",
+            Self::Ja => "日本語",
+            Self::Fr => "Français",
+        }
+    }
+    pub fn prompt_name(self) -> &'static str {
+        self.pick("English", "Simplified Chinese", "Japanese", "French")
+    }
+}
+impl Config {
+    pub fn agent_reply_language(&self) -> Language {
+        if self.terminal.agent_response_language == Language::Auto {
+            self.ui_language.resolved()
+        } else {
+            self.terminal.agent_response_language
+        }
+    }
+}
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(default)]
 pub struct TerminalConfig {
     pub default_profile: Option<String>,
+    /// Explicit default for context-driven agent sessions; never a shell fallback.
+    pub default_agent_profile: Option<String>,
+    pub agent_response_language: Language,
     pub profiles: std::collections::BTreeMap<String, ShellProfileConfig>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(default)]
 pub struct ShellProfileConfig {
+    #[serde(alias = "title")]
     pub name: Option<String>,
+    /// Explicit classification; absent retains executable-name discovery.
+    pub agent: Option<bool>,
     pub command: PathBuf,
     pub args: Vec<String>,
+    /// Optional initial prompt arguments. A single literal {prompt} token is replaced.
+    pub prompt_args: Option<Vec<String>>,
     pub env: std::collections::BTreeMap<String, String>,
     pub cwd: Option<PathBuf>,
 }
@@ -247,11 +371,31 @@ impl Config {
         toml::from_str(content).map_err(|e| e.to_string())
     }
 
+    // The old environment opt-in is a migration default only. Once the
+    // user saves a preference, Settings wins even in the same shell.
+    fn parse_with_legacy_persistence(content: &str, legacy_opt_in: bool) -> Result<Self, String> {
+        let mut table: toml::Table = toml::from_str(content).map_err(|e| e.to_string())?;
+        if legacy_opt_in && !table.contains_key("terminal_persistence") {
+            table.insert(
+                "terminal_persistence".into(),
+                toml::Value::String("all".into()),
+            );
+        }
+        toml::Value::Table(table)
+            .try_into()
+            .map_err(|e: toml::de::Error| e.to_string())
+    }
+
     pub fn load_checked() -> Result<Self, String> {
         let path = Self::path().ok_or("Forge home directory is unavailable")?;
+        let legacy_opt_in =
+            std::env::var_os("FORGE_PERSISTENT_TERMINALS").is_some_and(|v| v == "1");
         match std::fs::read_to_string(&path) {
-            Ok(content) => toml::from_str(&content).map_err(|e| format!("{}: {e}", path.display())),
-            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(Self::default()),
+            Ok(content) => Self::parse_with_legacy_persistence(&content, legacy_opt_in)
+                .map_err(|e| format!("{}: {e}", path.display())),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                Self::parse_with_legacy_persistence("", legacy_opt_in)
+            }
             Err(e) => Err(format!("{}: {e}", path.display())),
         }
     }
@@ -275,6 +419,10 @@ impl Config {
             Err(e) if e.kind() == io::ErrorKind::NotFound => toml::Table::new(),
             Err(e) => return Err(e.to_string()),
         };
+        table.insert(
+            "ui_language".into(),
+            toml::Value::try_from(self.ui_language).map_err(|e| e.to_string())?,
+        );
         table.insert(
             "tree_sticky_scroll".into(),
             toml::Value::Boolean(self.tree_sticky_scroll),
@@ -312,6 +460,10 @@ impl Config {
         table.insert(
             "terminal_history".into(),
             toml::Value::Boolean(self.terminal_history),
+        );
+        table.insert(
+            "terminal_persistence".into(),
+            toml::Value::String(self.terminal_persistence.label().to_ascii_lowercase()),
         );
         table.insert(
             "terminal_restore".into(),
@@ -360,6 +512,19 @@ impl Config {
         } else {
             terminal.remove("default_profile");
         }
+        if let Some(profile) = &self.terminal.default_agent_profile {
+            terminal.insert(
+                "default_agent_profile".into(),
+                toml::Value::String(profile.clone()),
+            );
+        } else {
+            terminal.remove("default_agent_profile");
+        }
+        terminal.insert(
+            "agent_response_language".into(),
+            toml::Value::try_from(self.terminal.agent_response_language)
+                .map_err(|e| e.to_string())?,
+        );
         let text = toml::to_string_pretty(&table).map_err(|e| e.to_string())?;
         let parent = path.parent().ok_or("Invalid configuration path")?;
         std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
@@ -376,6 +541,26 @@ impl Config {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn agent_language_preferences_are_independent_and_backward_compatible() {
+        let defaults = Config::parse("").unwrap();
+        assert_eq!(defaults.ui_language, Language::Auto);
+        assert_eq!(defaults.terminal.agent_response_language, Language::Auto);
+        assert_eq!(Language::from_locale("zh_CN.UTF-8"), Language::Zh);
+        assert_eq!(Language::from_locale("ja-JP"), Language::Ja);
+        assert_eq!(Language::from_locale("fr_FR@euro"), Language::Fr);
+        assert_eq!(Language::from_locale("C.UTF-8"), Language::En);
+        let mut config =
+            Config::parse("ui_language = \"zh\"\n[terminal]\nagent_response_language = \"fr\"")
+                .unwrap();
+        assert_eq!(config.agent_reply_language(), Language::Fr);
+        let again = Config::parse(&toml::to_string(&config).unwrap()).unwrap();
+        assert_eq!(again.ui_language, Language::Zh);
+        assert_eq!(again.agent_reply_language(), Language::Fr);
+        config.terminal.agent_response_language = Language::Auto;
+        assert_eq!(config.agent_reply_language(), Language::Zh);
+    }
+
     #[test]
     fn session_preferences_are_compatible_with_old_configs() {
         let defaults = Config::parse("").unwrap();
@@ -397,6 +582,64 @@ mod tests {
             !Config::parse(&toml::to_string(&config).unwrap())
                 .unwrap()
                 .confirm_exit
+        );
+    }
+
+    #[test]
+    fn saved_persistence_wins_over_legacy_environment_opt_in() {
+        assert_eq!(
+            Config::parse_with_legacy_persistence("", true)
+                .unwrap()
+                .terminal_persistence,
+            TerminalPersistence::All
+        );
+        for mode in [
+            TerminalPersistence::Off,
+            TerminalPersistence::Agents,
+            TerminalPersistence::All,
+        ] {
+            let text = format!(
+                "terminal_persistence = \"{}\"",
+                mode.label().to_ascii_lowercase()
+            );
+            assert_eq!(
+                Config::parse_with_legacy_persistence(&text, true)
+                    .unwrap()
+                    .terminal_persistence,
+                mode
+            );
+        }
+    }
+
+    #[test]
+    fn terminal_persistence_roundtrips_and_matches_launch_kind() {
+        assert_eq!(
+            Config::parse("").unwrap().terminal_persistence,
+            TerminalPersistence::Off
+        );
+        for (mode, shell, agent) in [
+            (TerminalPersistence::Off, false, false),
+            (TerminalPersistence::Agents, false, true),
+            (TerminalPersistence::All, true, true),
+        ] {
+            let config = Config::parse(&format!(
+                "terminal_persistence = \"{}\"",
+                mode.label().to_ascii_lowercase()
+            ))
+            .unwrap();
+            assert_eq!(config.terminal_persistence, mode);
+            assert_eq!(mode.retains(false), shell);
+            assert_eq!(mode.retains(true), agent);
+            assert_eq!(
+                Config::parse(&toml::to_string(&config).unwrap())
+                    .unwrap()
+                    .terminal_persistence,
+                mode
+            );
+        }
+        assert_eq!(
+            TerminalPersistence::Off.next().next().next(),
+            TerminalPersistence::Off
         );
     }
 
@@ -444,15 +687,25 @@ args = ["-i"]
 cwd = "/tmp"
 [terminal.profiles.work.env]
 FORGE_TEST = "yes"
+[terminal.profiles.custom]
+title = "My Agent"
+command = "custom-cli"
+agent = true
+args = ["--model", "custom"]
 "#,
         )
         .unwrap();
         let p = &config.terminal.profiles["work"];
         assert_eq!(p.args, ["-i"]);
+        assert_eq!(p.agent, None);
+        let custom = &config.terminal.profiles["custom"];
+        assert_eq!(custom.name.as_deref(), Some("My Agent"));
+        assert_eq!(custom.agent, Some(true));
         assert_eq!(p.env["FORGE_TEST"], "yes");
         assert_eq!(p.cwd.as_deref(), Some(std::path::Path::new("/tmp")));
         let again: Config = toml::from_str(&toml::to_string(&config).unwrap()).unwrap();
         assert_eq!(again.terminal.default_profile.as_deref(), Some("work"));
+        assert_eq!(again.terminal.profiles["custom"].agent, Some(true));
         assert_eq!(
             again.terminal.profiles["work"].command,
             PathBuf::from("/bin/bash")

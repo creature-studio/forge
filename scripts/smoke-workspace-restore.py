@@ -93,7 +93,7 @@ with tempfile.TemporaryDirectory(prefix="forge-restore-") as tmp:
         wait(lambda: "source.rs" in screen(), "project A listing")
         assert "RESTORE_READY_yes" not in screen()
         send("F8")
-        wait(lambda: "Restore " in screen() and "process cwd" in screen(), "saved tab menu")
+        wait(lambda: "Relaunch " in screen() and "process cwd" in screen(), "saved tab menu")
         send("Escape")
         assert "Restore " not in screen()
         send("F8")

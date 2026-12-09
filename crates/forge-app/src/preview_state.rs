@@ -492,6 +492,47 @@ impl PreviewState {
         )
     }
 
+    pub(super) fn diff_hunk_at(
+        &mut self,
+        area: Rect,
+        point: ratatui::layout::Position,
+    ) -> Option<usize> {
+        if !area.contains(point)
+            || self.preview_loading
+            || self.pending_diff.is_some()
+            || !matches!(self.preview_mode, PreviewMode::Diff)
+        {
+            return None;
+        }
+        let diff = self.file_diff.as_ref()?;
+        let index = self.presentation.split_cache.patch_index_at(
+            &diff.lines,
+            self.presentation.preview_scroll + usize::from(point.y - area.y),
+        )?;
+        diff.hunks()
+            .iter()
+            .position(|h| (h.start..h.end).contains(&index))
+    }
+
+    /// Only return the actual visible header of the hovered hunk. Never
+    /// overwrite a source row to expose an action.
+    pub(super) fn hovered_hunk_header(
+        &mut self,
+        area: Rect,
+        point: ratatui::layout::Position,
+    ) -> Option<u16> {
+        let index = self.diff_hunk_at(area, point)?;
+        let diff = self.file_diff.as_ref()?;
+        let hunks = diff.hunks();
+        let start = diff_render_hunk_start(
+            &diff.lines,
+            hunks.get(index)?.start,
+            &mut self.presentation.split_cache,
+        );
+        let offset = start.checked_sub(self.presentation.preview_scroll)?;
+        (offset < usize::from(area.height)).then(|| area.y + offset as u16)
+    }
+
     pub(super) fn max_horizontal_offset(&mut self, width: u16) -> usize {
         if matches!(self.preview_mode, PreviewMode::Diff) {
             let visible = (width as usize / 2).saturating_sub(7);

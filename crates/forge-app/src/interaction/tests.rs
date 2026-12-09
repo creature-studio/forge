@@ -126,6 +126,104 @@ async fn finish_write(app: &mut App) {
     .unwrap();
 }
 
+#[cfg(unix)]
+#[tokio::test]
+async fn explain_diff_launches_one_new_agent_with_targeted_context() {
+    let (dir, mut app) = fixture();
+    show_diff(&mut app, DiffSide::Unstaged).await;
+    app.preview_state.hunk_index = Some(1);
+    let root = dir.path();
+    let before = git(root, &["diff"]);
+    let before_index = git(root, &["diff", "--cached"]);
+    app.config.ui_language = forge_config::Language::En;
+    app.config.terminal.agent_response_language = forge_config::Language::Zh;
+    let prompt = app.diff_explanation_prompt().unwrap().1;
+    assert!(prompt.ends_with("Respond in Simplified Chinese."));
+    assert!(prompt.contains("a.txt") && prompt.contains("Hunk 2 of 2"));
+    assert!(prompt.contains("unstaged"));
+    assert!(!prompt.contains("changed second"));
+    let area = ratatui::layout::Rect::new(0, 0, 100, 60);
+    assert!((0..60).any(|y| app
+        .preview_state
+        .diff_hunk_at(area, ratatui::layout::Position::new(4, y))
+        == Some(1)));
+    assert!(app.terminals.active.is_none());
+    app.config.terminal.default_agent_profile = None;
+    app.open_diff_context_menu(0, 0);
+    app.apply_context_action(ContextAction::ExplainHunk);
+    assert!(matches!(
+        app.session.context_menu.as_ref().map(|m| &m.target),
+        Some(ContextTarget::DefaultAgent { .. })
+    ));
+    assert!(app.terminals.active.is_none());
+    app.dismiss_menu();
+
+    let helper = tempfile::tempdir().unwrap();
+    let script = helper.path().join("agent.sh");
+    let received = helper.path().join("received");
+    std::fs::write(
+        &script,
+        r#"printf '%s' "$1" > "$FORGE_TEST_RECEIVED"
+pwd > "$FORGE_TEST_RECEIVED.cwd"
+sleep 3
+"#,
+    )
+    .unwrap();
+    let mut profile = forge_config::ShellProfileConfig {
+        name: Some("Fixture agent".into()),
+        agent: Some(true),
+        command: "/bin/sh".into(),
+        args: vec![script.to_string_lossy().into_owned()],
+        prompt_args: Some(vec!["{prompt}".into()]),
+        ..Default::default()
+    };
+    profile.env.insert(
+        "FORGE_TEST_RECEIVED".into(),
+        received.to_string_lossy().into_owned(),
+    );
+    app.config
+        .terminal
+        .profiles
+        .insert("fixture".into(), profile);
+    app.config.terminal.default_agent_profile = Some("fixture".into());
+    let default_shell = app.config.terminal.default_profile.clone();
+    app.open_diff_context_menu(0, 0);
+    app.preview_state.hunk_index = Some(0);
+    app.apply_context_action(ContextAction::ExplainHunk);
+    assert!(app.terminals.active.is_none());
+    assert!(app.session.status.contains("Diff changed"));
+    app.preview_state.hunk_index = Some(1);
+    app.open_diff_context_menu(0, 0);
+    assert!(app
+        .session
+        .context_menu
+        .as_ref()
+        .unwrap()
+        .items
+        .iter()
+        .any(|i| i.action == ContextAction::ExplainHunk && i.enabled));
+    app.apply_context_action(ContextAction::ExplainHunk);
+    assert!(app.agent_desktop(), "{}", app.session.status);
+    assert_eq!(app.agent_session_ids().len(), 1);
+    assert_eq!(app.config.terminal.default_profile, default_shell);
+    tokio::time::timeout(Duration::from_secs(3), async {
+        while !received.exists() || !helper.path().join("received.cwd").exists() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(std::fs::read_to_string(&received).unwrap(), prompt);
+    assert_eq!(
+        std::fs::read_to_string(helper.path().join("received.cwd"))
+            .unwrap()
+            .trim(),
+        root.to_str().unwrap()
+    );
+    assert_eq!(git(root, &["diff"]), before);
+    assert_eq!(git(root, &["diff", "--cached"]), before_index);
+}
+
 #[tokio::test]
 async fn whole_file_and_hunk_stage_unstage_follow_focus() {
     for (activity, focus) in [

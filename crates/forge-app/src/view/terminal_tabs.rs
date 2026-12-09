@@ -43,11 +43,16 @@ pub(super) fn draw_agent_session_header(
         .as_ref()
         .filter(|t| model.agent_session_ids().contains(&t.id) && t.is_visible())
         .map(|t| {
+            let title = t.draw_tab_title();
             (
                 t.id,
-                t.agent_name()
-                    .map(str::to_owned)
-                    .unwrap_or_else(|| t.draw_tab_title()),
+                if t.disconnected() {
+                    format!("{title} · Disconnected")
+                } else if t.is_agent() {
+                    format!("{title} · {}", t.agent_status().label())
+                } else {
+                    title
+                },
             )
         });
     let right = model
@@ -58,8 +63,18 @@ pub(super) fn draw_agent_session_header(
         .unwrap_or(area.right());
     let width = right.saturating_sub(area.x);
     if let Some((id, title)) = title {
-        let title = format!("#{id} {title}");
-        let label_width = width.saturating_sub(3);
+        let menu_width = if width >= 12 { 3 } else { 0 };
+        let label_width = width.saturating_sub(3 + menu_width);
+        if menu_width > 0 {
+            model.terminal_tab_hits.draw_text(
+                frame,
+                Rect::new(area.x + label_width + 3, area.y, 3, 1),
+                TerminalTabAction::SessionMenu(id),
+                " ⋯ ",
+                Style::default().fg(palette.fg_dim),
+                Style::default().fg(palette.accent).bg(palette.selection),
+            );
+        }
         if label_width > 0 {
             frame.render_widget(
                 Paragraph::new(shorten(&format!(" {title}"), label_width as usize))
@@ -449,6 +464,7 @@ fn tab_action_hint(model: &App, action: TerminalTabAction) -> (String, Option<St
         ),
         TerminalTabAction::Search => ("Find terminal output".into(), Some("Ctrl+Shift+F".into())),
         TerminalTabAction::Help => ("Terminal help".into(), Some("F4".into())),
+        TerminalTabAction::SessionMenu(_) => ("Session actions".into(), None),
         TerminalTabAction::Hide => ("Hide terminal".into(), Some("F8".into())),
     }
 }

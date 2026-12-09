@@ -60,7 +60,18 @@ impl DialogSize {
                     !panel.message.is_empty(),
                 )
             }
-            PanelKind::Workspaces => (90, compact),
+            PanelKind::Workspaces => {
+                let empty_filter = !panel.input.value().is_empty()
+                    && !panel
+                        .rows
+                        .iter()
+                        .any(|row| matches!(row.value, tools::RowValue::Workspace(_)));
+                let rows = (panel.rows.len().min(12) as u16) + u16::from(empty_filter);
+                // Borders (2) + filter (1) + divider (1) + list + bottom breathing row (1).
+                (76, (rows + 5).clamp(7, 18))
+            }
+            PanelKind::Sessions => (90, compact),
+            PanelKind::PathPicker(_) => (82, (row_count + 9).clamp(16, 24)),
             PanelKind::Git(_) | PanelKind::Filters => (86, compact),
         };
         Self::bounded(screen, (w, h))
@@ -301,6 +312,12 @@ impl FormMode {
             (Self::Confirm, tools::PanelKind::Confirm(tools::Operation::Quit)) => "Exit",
             (Self::Confirm, tools::PanelKind::Confirm(tools::Operation::CloseSession(_))) => {
                 "Close"
+            }
+            (Self::Confirm, tools::PanelKind::Confirm(tools::Operation::FinishRestart { .. })) => {
+                "Replace"
+            }
+            (Self::Confirm, tools::PanelKind::Confirm(tools::Operation::RestartSession(_))) => {
+                "Restart"
             }
             (Self::Confirm, _) => "Confirm",
             (

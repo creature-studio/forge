@@ -213,6 +213,20 @@ pub(super) fn draw_workspace_tooltip(frame: &mut Frame<'_>, model: &App, p: Pale
             .shortcut((!shortcut.is_empty()).then_some(shortcut.as_str()))
             .placement(forge_ui::TooltipPlacement::Right)
             .draw(frame, anchor, bounds, style, border);
+    } else if let Some((anchor, label)) = [
+        (
+            model.layout_state.geometry.git_branch_status,
+            "Switch branch",
+        ),
+        (
+            model.layout_state.geometry.git_sync_status,
+            "Remote synchronization",
+        ),
+    ]
+    .into_iter()
+    .find(|(rect, _)| model.activity_hits.is_hovered(*rect))
+    {
+        forge_ui::Tooltip::new(label).draw(frame, anchor, bounds, style, border);
     } else if model.layout_state.geometry.open_file_tab.width > 0
         && model
             .activity_hits

@@ -383,6 +383,11 @@ impl SplitRowsCache {
         self.rows_for(lines).get(row)?.new_num
     }
 
+    /// Map a rendered diff row back to its authoritative unified patch index.
+    pub fn patch_index_at(&mut self, lines: &[DiffLine], row: usize) -> Option<usize> {
+        self.rows_for(lines).get(row)?.src_indices.first().copied()
+    }
+
     /// Ensure cache is warm; returns split-row count (0 if `lines` empty).
     pub fn ensure(&mut self, lines: &[DiffLine]) -> usize {
         self.rows_for(lines).len()

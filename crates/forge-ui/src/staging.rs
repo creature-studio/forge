@@ -643,7 +643,7 @@ pub struct StagingState<'a> {
     pub expanded_staged: &'a HashSet<String>,
     /// Commit graph accordion below the staging trees.
     pub history: &'a HistoryView<'a>,
-    /// Flat index into [`build_scm_rows`].
+    /// Index into the supplied rows; usize::MAX means another view owns selection.
     pub selected: usize,
     pub scroll: &'a mut usize,
     pub focused: bool,
@@ -684,7 +684,11 @@ pub fn draw_scm_sidebar_rows(
     }
     let body = area;
     let count = rows.len();
-    let selected = state.selected.min(count.saturating_sub(1));
+    let selected = if state.selected == usize::MAX {
+        usize::MAX
+    } else {
+        state.selected.min(count.saturating_sub(1))
+    };
 
     style::fill_panel(frame, body, theme);
     let viewport = ListViewport::calculate(
@@ -693,7 +697,7 @@ pub fn draw_scm_sidebar_rows(
         state.scroll,
         body.height as usize,
         state.sticky_scroll,
-        state.follow_selection,
+        state.follow_selection && selected != usize::MAX,
         |i| find_scm_parent_row(rows, i),
     );
     *state.sticky_headers = viewport.pinned.clone();

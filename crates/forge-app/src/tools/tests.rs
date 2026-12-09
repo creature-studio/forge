@@ -415,6 +415,7 @@ async fn finish(app: &mut App) {
             app.try_reveal();
             if app.tools.pending_task.is_none()
                 && app.tools.pending_read.is_none()
+                && app.tools.pending_picker.is_none()
                 && app.tools.pending_index.is_none()
                 && app.tools.pending_context.is_none()
                 && app.files.pending_lists.is_empty()
@@ -3284,6 +3285,11 @@ async fn workspace_switcher_opens_non_git_directory_and_restores_recent_roots() 
     app.handle_tools_key(KeyEvent::new(KeyCode::Char('O'), KeyModifiers::NONE));
     assert!(matches!(
         app.tools.panel.as_ref().unwrap().kind,
+        PanelKind::PathPicker(_)
+    ));
+    app.handle_tools_key(KeyEvent::new(KeyCode::Char('l'), KeyModifiers::CONTROL));
+    assert!(matches!(
+        app.tools.panel.as_ref().unwrap().kind,
         PanelKind::Prompt(PromptAction::OpenWorkspace)
     ));
     app.tools.panel.as_mut().unwrap().input =
@@ -3322,11 +3328,127 @@ async fn workspace_switcher_opens_non_git_directory_and_restores_recent_roots() 
 }
 
 #[tokio::test]
+async fn session_picker_filters_and_jumps_across_workspaces() {
+    let (dir, mut app) = fixture();
+    app.workspace_storage = None;
+    let original = dir.path().canonicalize().unwrap();
+    let other = tempfile::tempdir().unwrap();
+    let other_root = other.path().canonicalize().unwrap();
+    app.open_terminal_tab();
+    let first = app.terminals.active.as_ref().unwrap().id;
+    app.terminals.get_mut(first).unwrap().name = "unique-first-session".into();
+    assert!(app.rename_agent_session(first, "My runtime task"));
+    app.switch_workspace(other_root.clone());
+    app.open_terminal_tab();
+    let second = app.terminals.active.as_ref().unwrap().id;
+    assert_ne!(first, second);
+
+    app.open_tools(PanelKind::Sessions);
+    assert_eq!(app.tools.panel.as_ref().unwrap().rows.len(), 2);
+    app.tools.panel.as_mut().unwrap().input = tui_input::Input::new("unique-first-session".into());
+    app.reload_tools();
+    let rows = &app.tools.panel.as_ref().unwrap().rows;
+    assert_eq!(rows.len(), 1);
+    assert!(matches!(rows[0].value, RowValue::Session(id) if id == first));
+    app.tools.panel.as_mut().unwrap().input = tui_input::Input::new("my runtime task".into());
+    app.reload_tools();
+    let rows = &app.tools.panel.as_ref().unwrap().rows;
+    assert_eq!(rows.len(), 1);
+    assert!(rows[0].label.contains("My runtime task"));
+    assert!(matches!(rows[0].value, RowValue::Session(id) if id == first));
+    app.handle_tools_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+    assert_eq!(app.files.root(), original);
+    assert!(app.agent_desktop());
+    assert_eq!(app.terminals.active.as_ref().unwrap().id, first);
+    assert!(app.terminals.get(second).is_some());
+}
+
+#[tokio::test]
+async fn workspace_picker_browses_filters_and_opens_without_typing_paths() {
+    let (dir, mut app) = fixture();
+    let original = dir.path().to_path_buf();
+    std::fs::create_dir(original.join(".hidden-test")).unwrap();
+    app.open_tools(PanelKind::Workspaces);
+    app.handle_tools_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+    finish(&mut app).await;
+    assert!(matches!(
+        app.tools.panel.as_ref().unwrap().kind,
+        PanelKind::PathPicker(_)
+    ));
+    assert!(app.tools.panel.as_ref().unwrap().rows.iter().any(
+        |row| matches!(&row.value, RowValue::BrowsePath(path) if path == &original.join("folder"))
+    ));
+    assert!(!app
+        .tools
+        .panel
+        .as_ref()
+        .unwrap()
+        .rows
+        .iter()
+        .any(|row| row.label.contains(".hidden-test")));
+    app.handle_tools_key(KeyEvent::new(KeyCode::Char('h'), KeyModifiers::CONTROL));
+    assert!(app
+        .tools
+        .panel
+        .as_ref()
+        .unwrap()
+        .rows
+        .iter()
+        .any(|row| row.label.contains(".hidden-test")));
+    assert!(
+        app.tools.pending_picker.is_none(),
+        "hidden toggle uses cached entries"
+    );
+    for ch in "fold".chars() {
+        app.handle_tools_key(KeyEvent::new(KeyCode::Char(ch), KeyModifiers::NONE));
+    }
+    assert!(
+        app.tools.pending_picker.is_none(),
+        "filter must not start another directory scan"
+    );
+    assert_eq!(app.tools.panel.as_ref().unwrap().rows.len(), 1);
+    app.handle_tools_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+    finish(&mut app).await;
+    assert!(
+        matches!(&app.tools.panel.as_ref().unwrap().kind, PanelKind::PathPicker(picker) if picker.directory() == original.join("folder"))
+    );
+    assert_eq!(
+        app.files.root(),
+        original,
+        "browsing must not switch workspace"
+    );
+    app.handle_tools_key(KeyEvent::new(KeyCode::Up, KeyModifiers::ALT));
+    // Open a path prompt while the directory load is pending, then cancel.
+    app.handle_tools_key(KeyEvent::new(KeyCode::Char('l'), KeyModifiers::CONTROL));
+    app.handle_tools_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+    finish(&mut app).await;
+    assert!(app.tools.panel.as_ref().unwrap().rows.iter().any(
+        |row| matches!(&row.value, RowValue::BrowsePath(path) if path == &original.join("folder"))
+    ));
+    app.handle_tools_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+    assert!(matches!(
+        app.tools.panel.as_ref().unwrap().kind,
+        PanelKind::Workspaces
+    ));
+    app.handle_tools_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+    app.navigate_path_picker(original.join("folder/nested"));
+    finish(&mut app).await;
+    app.handle_tools_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::CONTROL));
+    finish(&mut app).await;
+    assert_eq!(
+        app.files.root(),
+        original.join("folder/nested").canonicalize().unwrap()
+    );
+    assert!(app.tools.panel.is_none());
+}
+
+#[tokio::test]
 async fn workspace_prompt_rejects_missing_directory_without_switching() {
     let (dir, mut app) = fixture();
     let original = dir.path().to_path_buf();
     app.open_tools(PanelKind::Workspaces);
     app.handle_tools_key(KeyEvent::new(KeyCode::Char('O'), KeyModifiers::NONE));
+    app.handle_tools_key(KeyEvent::new(KeyCode::Char('l'), KeyModifiers::CONTROL));
     app.tools.panel.as_mut().unwrap().input =
         tui_input::Input::new(original.join("not-a-directory").to_string_lossy().into());
     app.handle_tools_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));

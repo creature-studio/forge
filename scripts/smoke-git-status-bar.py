@@ -62,14 +62,23 @@ with tempfile.TemporaryDirectory(prefix="forge-git-status-") as temp:
         assert y >= 24, f"Git status must be in the footer, y={y}: {line}"
         print("PASS: footer shows ⎇ dev ↓0 ↑1 ↻ from real local Git upstream metadata")
 
-        # Click the status chip and ensure Sync opens instead of triggering
-        # a push to the temporary remote.
+        # Branch and sync are separate hit targets, and neither writes to Git.
         x = cell_width(line[:line.index("dev")]) + 2
+        tm("send-keys", "-l", "-t", "ui", f"\x1b[<0;{x+1};{y+1}M")
+        tm("send-keys", "-l", "-t", "ui", f"\x1b[<0;{x+1};{y+1}m")
+        wait_for("Branches")
+        wait_for("dev")
+        print("PASS: clicking branch opens existing Branches panel")
+        print("\n".join(screen()))
+        assert run("git", "branch", "--show-current").strip() == "dev"
+        tm("send-keys", "-t", "ui", "Escape")
+        _, y, line = wait_for("↓0 ↑1")
+        x = cell_width(line[:line.index("↻")])
         tm("send-keys", "-l", "-t", "ui", f"\x1b[<0;{x+1};{y+1}M")
         tm("send-keys", "-l", "-t", "ui", f"\x1b[<0;{x+1};{y+1}m")
         wait_for("Remote synchronization")
         assert run("git", "rev-list", "--count", "origin/dev..dev").strip() == "1"
-        print("PASS: clicking branch indicator opens Remote synchronization; no implicit Push")
+        print("PASS: clicking sync opens Remote synchronization; no implicit Push")
         tm("send-keys", "-t", "ui", "Escape")
         tm("send-keys", "-t", "ui", "q")
     finally:

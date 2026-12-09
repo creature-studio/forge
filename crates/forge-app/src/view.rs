@@ -17,9 +17,13 @@ use ratatui::{
 use ratatui_kit::{Component, ComponentDrawer, ComponentUpdater, Context};
 use tui_input::backend::crossterm::EventHandler;
 mod activity_bar;
+mod agent_sidebar;
 pub(crate) mod commit_detail;
 mod dialog;
 mod terminal_tabs;
+#[cfg(test)]
+use agent_sidebar::agent_hover_surface;
+use agent_sidebar::draw_agent_sidebar;
 
 // Keep the terminal's own foreground and background. Accent belongs to small
 // focus marks; selection is a quiet neutral surface, like NSH's TUI controls.
@@ -32,6 +36,43 @@ pub(crate) fn workspace_palette() -> Palette {
     palette.selection = Color::DarkGray;
     palette.on_accent = Color::White;
     palette
+}
+
+/// The history title is not part of either scrollable viewport. A one-row
+/// divider uses the same pointer-capturing component as other workspace panes.
+fn git_sidebar_regions(
+    area: Rect,
+    has_history: bool,
+    expanded: bool,
+    changes_percent: u16,
+) -> (Rect, Rect, Rect, Rect) {
+    if !has_history || area.height == 0 || area.width == 0 {
+        return (area, Rect::default(), Rect::default(), Rect::default());
+    }
+    let divider = expanded && area.height >= 6;
+    let available = area.height.saturating_sub(1 + u16::from(divider));
+    let top_height = if divider {
+        ((u32::from(available) * u32::from(changes_percent) / 100) as u16).clamp(2, available - 2)
+    } else if expanded {
+        // Even a very small terminal keeps the history title visible.
+        available / 2
+    } else {
+        available
+    };
+    let top = Rect::new(area.x, area.y, area.width, top_height);
+    let separator = if divider {
+        Rect::new(area.x, top.bottom(), area.width, 1)
+    } else {
+        Rect::default()
+    };
+    let header = Rect::new(area.x, top.bottom() + u16::from(divider), area.width, 1);
+    let bottom = Rect::new(
+        area.x,
+        header.bottom(),
+        area.width,
+        area.bottom().saturating_sub(header.bottom()),
+    );
+    (top, separator, header, bottom)
 }
 
 fn scrollbar_thumb(model: &App, palette: Palette, area: Rect, target: ScrollbarTarget) -> Color {
@@ -94,6 +135,54 @@ pub struct WorkspaceProps {
 }
 
 fn dispatch_outer_event(model: &mut App, event: Event) -> bool {
+    if let Event::ClipboardResponse(body) = &event {
+        use crate::outer_clipboard::Action;
+        let owner = if model.typing_owner() == input_router::KeyOwner::Terminal {
+            model.terminals.active.as_ref().map(|t| t.id)
+        } else {
+            None
+        };
+        match model.outer_clipboard.receive(owner, body) {
+            Action::None => {}
+            Action::Query(query) => {
+                use std::io::Write;
+                let mut out = std::io::stdout().lock();
+                if out
+                    .write_all(query.as_bytes())
+                    .and_then(|_| out.flush())
+                    .is_err()
+                {
+                    model.outer_clipboard.cancel();
+                }
+            }
+            Action::Paste { owner, mime, data } => {
+                if let Some(term) = model
+                    .terminals
+                    .active
+                    .as_mut()
+                    .filter(|t| t.id == owner && t.is_focused())
+                {
+                    let result = if mime == "text/plain" {
+                        String::from_utf8(data)
+                            .map_err(std::io::Error::other)
+                            .and_then(|s| term.paste(&s))
+                    } else {
+                        term.paste_external_image(mime, data)
+                    };
+                    if let Err(error) = result {
+                        model.session.status = format!("Clipboard paste failed: {error}");
+                    }
+                }
+            }
+        }
+        return true;
+    }
+    if matches!(
+        event,
+        Event::Key(_) | Event::Mouse(_) | Event::Paste(_) | Event::FocusLost
+    ) {
+        model.outer_clipboard.cancel();
+    }
     let nav_before = input_trace::nav_state(model);
     let input_event = event.clone();
     match event {
@@ -149,6 +238,9 @@ pub fn Workspace(props: &mut WorkspaceProps, mut hooks: Hooks) -> impl Into<AnyE
     hooks.use_future(async move {
         loop {
             tokio::time::sleep(Duration::from_secs(1)).await;
+            if notice_app.read().outer_clipboard.expired() {
+                notice_app.write().outer_clipboard.cancel();
+            }
             if notice_app.read().write_notice_needs_tick() {
                 notice_app.write().expire_write_notice();
             }
@@ -200,6 +292,27 @@ pub fn Workspace(props: &mut WorkspaceProps, mut hooks: Hooks) -> impl Into<AnyE
             if profiles_ready {
                 terminal_app.write().poll_shell_discovery();
             }
+            let clipboard_read_ids: Vec<_> = {
+                let model = terminal_app.read();
+                model
+                    .terminals
+                    .inactive()
+                    .iter()
+                    .chain(model.terminals.active.iter())
+                    .filter(|t| t.clipboard_reads_pending())
+                    .map(|t| t.id)
+                    .collect()
+            };
+            if !clipboard_read_ids.is_empty() {
+                let mut model = terminal_app.write();
+                let allowed = model.typing_owner() == input_router::KeyOwner::Terminal;
+                let active = model.terminals.active.as_ref().map(|t| t.id);
+                for id in clipboard_read_ids {
+                    if let Some(term) = model.terminals.get_mut(id) {
+                        term.service_clipboard_reads(allowed && active == Some(id));
+                    }
+                }
+            }
             // A child TUI can request clipboard transfer over OSC 52 after
             // handling its own Ctrl+C. vt100's callback gives us the already
             // validated base64 bytes; forward them to the *outer* terminal,
@@ -242,6 +355,16 @@ pub fn Workspace(props: &mut WorkspaceProps, mut hooks: Hooks) -> impl Into<AnyE
             }
             let changed = {
                 let model = terminal_app.read();
+                // Observe every attached session, including those in Files
+                // or another workspace, before coalescing UI frames.
+                for term in model
+                    .terminals
+                    .inactive()
+                    .iter()
+                    .chain(model.terminals.active.iter())
+                {
+                    term.agent_status();
+                }
                 let detached = model.detached_terminal_id();
                 let main = model.main_terminal_id();
                 let active = model.terminals.active.as_ref();
@@ -258,6 +381,7 @@ pub fn Workspace(props: &mut WorkspaceProps, mut hooks: Hooks) -> impl Into<AnyE
                         .flatten()
                         .filter_map(|id| model.terminals.get(id))
                         .any(changed)
+                        || model.agent_badges_changed()
                 } else {
                     active.is_some_and(|t| t.is_visible() && changed(t))
                         || model.agent_badges_changed()
@@ -507,6 +631,10 @@ pub fn Workspace(props: &mut WorkspaceProps, mut hooks: Hooks) -> impl Into<AnyE
     hooks.use_event_handler(EventScope::Global, EventPriority::High, move |event| {
         let mut model = app.write_no_update();
         if model.modal_owner() == Some(input_router::KeyOwner::Commit) {
+            if matches!(event, Event::ClipboardResponse(_)) {
+                model.outer_clipboard.cancel();
+                return EventResult::Consumed;
+            }
             return EventResult::Ignored;
         }
         let before = model.outer_input.deadline();
@@ -559,6 +687,7 @@ pub fn Workspace(props: &mut WorkspaceProps, mut hooks: Hooks) -> impl Into<AnyE
             keyboard.disable();
         } else {
             keyboard.enable();
+            keyboard.set_clipboard_mode(model.typing_owner() == input_router::KeyOwner::Terminal);
         }
     }
     input_trace::render(&model);
@@ -614,6 +743,7 @@ pub fn Workspace(props: &mut WorkspaceProps, mut hooks: Hooks) -> impl Into<AnyE
         terminal_maximized,
         activity_bar::activity_bar_width(),
     );
+    let agent_sidebar_width = model.layout_state.agent_sidebar_width(width);
     let screen = (width, height);
     let tools_size = model
         .tools
@@ -647,7 +777,7 @@ pub fn Workspace(props: &mut WorkspaceProps, mut hooks: Hooks) -> impl Into<AnyE
                     }
                     View(height: Constraint::Min(0), flex_direction: Direction::Horizontal) {
                         if width >= 80 && height >= 20 {
-                            View(width: Constraint::Length(25)) {
+                            View(width: Constraint::Length(agent_sidebar_width)) {
                                 NativePane(kind: PaneKind::AgentSidebar)
                             }
                         }
@@ -823,160 +953,6 @@ struct NativePaneProps {
 /// area; drawing only updates viewport caches without scheduling another frame.
 /// A compact 2-column file overview: markers next to the existing position thumb.
 /// Only project known rows; no I/O or scanning occurs during drawing.
-fn draw_agent_sidebar(frame: &mut Frame<'_>, area: Rect, model: &mut App, p: Palette) {
-    use desktop::AgentAction;
-    if area.width < 2 || area.height == 0 {
-        return;
-    }
-    let body = Rect::new(area.x, area.y, area.width - 1, area.height);
-    for y in area.y..area.bottom() {
-        frame.render_widget(
-            Paragraph::new("│").style(Style::default().fg(p.border)),
-            Rect::new(body.right(), y, 1, 1),
-        );
-    }
-    let normal = Style::default().fg(p.fg_dim).bg(p.bg);
-    let hover = Style::default().fg(p.on_accent).bg(p.accent);
-    let row = |y: u16| Rect::new(body.x, body.y + y, body.width, 1);
-    let mut y = 0u16;
-    frame.render_widget(
-        Paragraph::new(" AGENT SESSIONS")
-            .style(Style::default().fg(p.fg).add_modifier(Modifier::BOLD)),
-        row(y),
-    );
-    y += 1;
-    for (action, label) in [
-        (AgentAction::NewAgent, " + New agent / profile"),
-        (AgentAction::NewShell, " + New shell"),
-    ] {
-        if y >= body.height {
-            return;
-        }
-        model
-            .agent_hits
-            .draw_text(frame, row(y), action, label, normal.fg(p.accent), hover);
-        y += 1;
-    }
-    let active = model.terminals.active.as_ref().map(|t| t.id);
-    model.acknowledge_agent_badges();
-    // Flat presentation rows with group headers. Keep the viewport bounded
-    // and make all sessions reachable even when the sidebar is short.
-    let sessions: Vec<_> = model
-        .agent_session_ids()
-        .into_iter()
-        .filter_map(|id| {
-            let term = model.terminals.get(id)?;
-            let (ended, unread) = App::agent_session_badge(term);
-            Some((id, term.agent_name(), term.draw_tab_title(), ended, unread))
-        })
-        .collect();
-    let mut rows: Vec<(Option<u64>, String, bool, bool)> = Vec::new();
-    for agent in [true, false] {
-        let group = sessions
-            .iter()
-            .filter(|(_, name, _, _, _)| name.is_some() == agent);
-        if group.clone().next().is_none() {
-            continue;
-        }
-        rows.push((
-            None,
-            if agent { " AGENTS" } else { " SHELLS" }.into(),
-            false,
-            false,
-        ));
-        for (id, name, title, ended, unread) in group {
-            let label = format!(
-                " {} #{} {}",
-                if *ended {
-                    "×"
-                } else if *unread {
-                    "*"
-                } else {
-                    "•"
-                },
-                id,
-                name.unwrap_or(title)
-            );
-            rows.push((Some(*id), label, *ended, *unread));
-        }
-    }
-    let limit = body.height.saturating_sub(3);
-    let capacity = usize::from(limit.saturating_sub(y));
-    let max_offset = rows.len().saturating_sub(capacity);
-    model.desktop.agent_list_max_offset = max_offset;
-    model.desktop.agent_list_offset = model.desktop.agent_list_offset.min(max_offset);
-    if model.desktop.agent_reveal_selection && capacity > 0 {
-        if let Some(index) = rows
-            .iter()
-            .position(|(id, _, _, _)| id.is_some() && *id == active)
-        {
-            let offset = model.desktop.agent_list_offset;
-            model.desktop.agent_list_offset = if index < offset {
-                index
-            } else if index >= offset + capacity {
-                index + 1 - capacity
-            } else {
-                offset
-            };
-        }
-        model.desktop.agent_reveal_selection = false;
-    }
-    model.desktop.agent_list_area =
-        Rect::new(body.x, body.y + y, body.width, limit.saturating_sub(y));
-    let offset = model.desktop.agent_list_offset;
-    for (id, label, ended, unread) in rows.iter().skip(offset).take(capacity) {
-        if let Some(id) = id {
-            let style = if active == Some(*id) {
-                Style::default()
-                    .fg(p.accent)
-                    .bg(p.selection)
-                    .add_modifier(Modifier::BOLD)
-            } else if *unread && !ended {
-                normal.fg(p.accent)
-            } else {
-                normal
-            };
-            model.agent_hits.draw_text(
-                frame,
-                row(y),
-                AgentAction::Select(*id),
-                &fit_label(label, body.width as usize, false),
-                style,
-                hover,
-            );
-        } else {
-            frame.render_widget(Paragraph::new(label.as_str()).style(normal), row(y));
-        }
-        y += 1;
-    }
-    if max_offset > 0 && body.height >= 4 {
-        let end = (offset + capacity).min(rows.len());
-        frame.render_widget(
-            Paragraph::new(format!(" {}-{} / {}  ↕", offset + 1, end, rows.len())).style(normal),
-            row(body.height - 3),
-        );
-    }
-    if body.height >= 4 {
-        let status = model
-            .scm
-            .status()
-            .as_ref()
-            .map(|s| (s.unstaged.len(), s.staged.len()));
-        let label = status.map_or_else(
-            || " Review changes >".into(),
-            |(u, s)| format!(" Review changes ({u}/{s}) >"),
-        );
-        model.agent_hits.draw_text(
-            frame,
-            row(body.height - 2),
-            AgentAction::Review,
-            &fit_label(&label, body.width as usize, true),
-            normal.fg(p.accent),
-            hover,
-        );
-    }
-}
-
 fn overview_marker_y(row: usize, total: usize, height: usize) -> usize {
     if height <= 1 || total <= 1 {
         return 0;
@@ -1140,36 +1116,126 @@ impl Component for NativePane {
                 model.layout_state.geometry.list = area;
                 if model.in_git_sidebar() {
                     let mut scroll = model.scm.scroll_scm;
+                    let mut history_scroll = model.scm.history_scroll;
                     let mut sticky_headers = std::mem::take(&mut model.scm.sticky_headers);
-                    let sticky_scroll = model.config.tree_sticky_scroll;
+                    let mut history_sticky = std::mem::take(&mut model.scm.history_sticky);
+                    let rows = model.scm_rows();
+                    let split = rows
+                        .iter()
+                        .position(|row| matches!(row, ScmRow::HistorySection { .. }))
+                        .unwrap_or(rows.len());
+                    let expanded = matches!(
+                        rows.get(split),
+                        Some(ScmRow::HistorySection { expanded: true, .. })
+                    );
+                    let (top, separator, header, bottom) = git_sidebar_regions(
+                        area,
+                        split < rows.len(),
+                        expanded,
+                        model.scm.changes_percent,
+                    );
+                    let has_history = header.height > 0;
                     let (unstaged, staged) = model.scm_slices();
                     let focused = model.sidebar_focused();
                     let history = model.history_view();
-                    let rows = model.scm_rows();
-                    let layout = draw_scm_sidebar_rows(
-                        drawer.frame,
-                        area,
-                        &theme,
-                        &mut StagingState {
-                            unstaged,
-                            staged,
-                            expanded_unstaged: model.scm.expanded(StagingColumn::Unstaged),
-                            expanded_staged: model.scm.expanded(StagingColumn::Staged),
-                            history: &history,
-                            selected: model.scm.scm_selected,
-                            scroll: &mut scroll,
-                            focused,
-                            sticky_scroll,
-                            compact_folders: model.config.compact_folders,
-                            follow_selection: model.scm.follow_selection,
-                            sticky_headers: &mut sticky_headers,
-                        },
-                        &rows,
-                    );
+                    let selected = model.scm.scm_selected;
+                    let follow = model.scm.follow_selection;
+                    let mut draw = |rect: Rect,
+                                    slice: &[ScmRow],
+                                    base: usize,
+                                    scroll: &mut usize,
+                                    sticky: &mut Vec<usize>| {
+                        let local = selected
+                            .checked_sub(base)
+                            .filter(|i| *i < slice.len())
+                            .unwrap_or(usize::MAX);
+                        draw_scm_sidebar_rows(
+                            drawer.frame,
+                            rect,
+                            &theme,
+                            &mut StagingState {
+                                unstaged,
+                                staged,
+                                expanded_unstaged: model.scm.expanded(StagingColumn::Unstaged),
+                                expanded_staged: model.scm.expanded(StagingColumn::Staged),
+                                history: &history,
+                                selected: local,
+                                scroll,
+                                focused,
+                                sticky_scroll: model.config.tree_sticky_scroll,
+                                compact_folders: model.config.compact_folders,
+                                follow_selection: follow && local != usize::MAX,
+                                sticky_headers: sticky,
+                            },
+                            slice,
+                        )
+                    };
+                    let mut layout = draw(top, &rows[..split], 0, &mut scroll, &mut sticky_headers);
+                    if has_history {
+                        draw(
+                            header,
+                            &rows[split..split + 1],
+                            split,
+                            &mut 0,
+                            &mut Vec::new(),
+                        );
+                        if expanded && bottom.height > 0 {
+                            draw(
+                                bottom,
+                                &rows[split + 1..],
+                                split + 1,
+                                &mut history_scroll,
+                                &mut history_sticky,
+                            );
+                        } else {
+                            history_sticky.clear();
+                        }
+                    }
+                    layout.area = area;
+                    layout.inner = top;
                     model.scm.sticky_headers = sticky_headers;
-                    model.layout_state.geometry.staging = layout;
-                    model.layout_state.geometry.list_inner = layout.inner;
+                    model.scm.history_sticky = history_sticky;
                     model.scm.scroll_scm = scroll;
+                    model.scm.history_scroll = history_scroll;
+                    model.layout_state.geometry.staging = layout;
+                    model.layout_state.geometry.list_inner = top;
+                    model.layout_state.geometry.git_history_header = header;
+                    model.layout_state.geometry.git_history_body = bottom;
+                    model.layout_state.geometry.git_history_divider = separator;
+                    Splitter::draw(
+                        drawer.frame,
+                        separator,
+                        SplitterAxis::GitHistory,
+                        model
+                            .layout_state
+                            .splitter
+                            .highlighted(SplitterAxis::GitHistory),
+                        self.palette.border,
+                        self.palette.accent,
+                    );
+                    let lane = Rect::new(
+                        bottom.right().saturating_sub(1),
+                        bottom.y,
+                        u16::from(bottom.width > 0),
+                        bottom.height,
+                    );
+                    let bar = VerticalScrollbar::new(
+                        lane,
+                        history_scroll,
+                        rows.len().saturating_sub(split + 1),
+                    );
+                    model.layout_state.geometry.git_history_scrollbar = if bar.geometry().is_some()
+                    {
+                        lane
+                    } else {
+                        Rect::default()
+                    };
+                    bar.draw(
+                        drawer.frame,
+                        self.palette.bg,
+                        self.palette.border,
+                        scrollbar_thumb(&model, self.palette, lane, ScrollbarTarget::GitHistory),
+                    );
                 } else {
                     let mut scroll = model.files.scroll;
                     let mut sticky_headers = std::mem::take(&mut model.files.sticky_headers);
@@ -1195,11 +1261,24 @@ impl Component for NativePane {
                 }
                 draw_marks(drawer.frame, &model, self.palette);
                 let (first, total) = if model.in_git_sidebar() {
-                    (model.scm.scroll_scm, model.scm_rows().len())
+                    (
+                        model.scm.scroll_scm,
+                        model
+                            .scm_rows()
+                            .iter()
+                            .position(|r| matches!(r, ScmRow::HistorySection { .. }))
+                            .unwrap_or_else(|| model.scm_rows().len()),
+                    )
                 } else {
                     (model.files.scroll, model.files.visible.len())
                 };
-                let lane = Rect::new(area.right().saturating_sub(1), area.y, 1, area.height);
+                let body = model.layout_state.geometry.list_inner;
+                let lane = Rect::new(
+                    body.right().saturating_sub(1),
+                    body.y,
+                    u16::from(body.width > 0),
+                    body.height,
+                );
                 let bar = VerticalScrollbar::new(lane, first, total);
                 model.layout_state.geometry.sidebar_scrollbar = if bar.geometry().is_some() {
                     lane
@@ -1338,6 +1417,7 @@ impl Component for NativePane {
                     if let Some(bar) = blame_bar {
                         draw_inline_blame(drawer.frame, inner, bar, &model, self.palette);
                     }
+                    workspace::draw_hunk_explain(drawer.frame, inner, &mut model, self.palette);
                     model.draw_inline_diff(drawer.frame, inner);
                     model.layout_state.geometry.file_find_rect = Rect::default();
                     if model.preview_state.find.open {
@@ -1627,18 +1707,72 @@ impl Component for NativePane {
             }
             PaneKind::Footer => {
                 if model.agent_desktop() {
+                    let status = model
+                        .session
+                        .persistence_error
+                        .as_ref()
+                        .unwrap_or(&model.session.status);
+                    let failure = model.session.persistence_error.is_some()
+                        || status.starts_with("Cannot launch ")
+                        || status.starts_with("Terminal:")
+                        || status.starts_with("Global live session limit:")
+                        || status.starts_with("Cannot restore terminal:")
+                        || status.starts_with("Cannot detach:")
+                        || status.starts_with("Cannot reattach")
+                        || status.starts_with("Cannot discover runtime")
+                        || status.starts_with("Cannot terminate runtime")
+                        || status.starts_with("Cannot forget saved record");
+                    let lifecycle_notice = status.starts_with("Session detached")
+                        || status.starts_with("Session restarted")
+                        || status.starts_with("Session duplicated")
+                        || status.starts_with("Saved record forgotten")
+                        || status.starts_with("Opened retained terminal archive")
+                        || status.starts_with("Reattached original terminal")
+                        || status.starts_with("Replacement created");
+                    let footer = if failure || lifecycle_notice {
+                        fit_label(&format!(" {status}"), area.width as usize, false)
+                    } else {
+                        " Alt+Shift+Left / F8: Files  |  + New  |  Alt+1..8: Switch".into()
+                    };
                     drawer.frame.render_widget(
-                        Paragraph::new(
-                            " Alt+Shift+Left / F8: Files  |  + New  |  Alt+1..8: Switch",
-                        )
-                        .style(Style::default().fg(self.palette.fg_dim)),
+                        Paragraph::new(footer).style(Style::default().fg(if failure {
+                            self.palette.warning
+                        } else {
+                            self.palette.fg_dim
+                        })),
                         area,
                     );
                     model.layout_state.geometry.footer = area;
+                    if !model.modal_open() {
+                        if let Some((anchor, desktop::AgentAction::Select(id))) =
+                            model.agent_hits.hovered()
+                        {
+                            if let Some(term) = model.terminals.get(id) {
+                                let title = term.display_title();
+                                if unicode_width::UnicodeWidthStr::width(title.as_str()) + 7
+                                    > anchor.width as usize
+                                {
+                                    forge_ui::Tooltip::new(&title)
+                                        .placement(forge_ui::TooltipPlacement::Right)
+                                        .draw(
+                                            drawer.frame,
+                                            anchor,
+                                            drawer.frame.area(),
+                                            Style::default()
+                                                .fg(self.palette.fg)
+                                                .bg(self.palette.bg),
+                                            Style::default().fg(self.palette.border),
+                                        );
+                                }
+                            }
+                        }
+                    }
                     return;
                 }
-                model.layout_state.geometry.git_sync_status =
+                let (branch, sync) =
                     draw_workspace_footer(drawer.frame, area, &model, self.palette);
+                model.layout_state.geometry.git_branch_status = branch;
+                model.layout_state.geometry.git_sync_status = sync;
                 model.layout_state.geometry.footer = area;
                 model.layout_state.geometry.hotkeys = Rect::new(
                     area.x,
@@ -1716,6 +1850,7 @@ fn copy_pane_cells(
 mod decorations;
 mod footer;
 mod help_guide;
+mod path_picker;
 mod preview_content;
 mod tools_panel;
 mod workspace;

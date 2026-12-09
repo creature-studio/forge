@@ -4,7 +4,15 @@ use std::path::{Path, PathBuf};
 /// Dormant metadata, never a serialized command line or live process.
 #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub(crate) struct RestorableTab {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) runtime_id: Option<String>,
     pub(crate) profile_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) sidebar_rank: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) sidebar_group: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) session_alias: Option<String>,
     pub(crate) label: String,
     pub(crate) initial_cwd: PathBuf,
     pub(crate) reported_cwd: Option<PathBuf>,
@@ -36,7 +44,12 @@ impl RestorableTab {
             .filter(|c| !c.is_control())
             .collect();
         format!(
-            "Restore {label} · {}: {directory}",
+            "{} {label} · {}: {directory}",
+            if self.runtime_id.is_some() {
+                "Reattach"
+            } else {
+                "Relaunch"
+            },
             if self.process_cwd.is_some() {
                 "process cwd"
             } else if self.reported_cwd.is_some() {

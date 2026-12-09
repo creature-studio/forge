@@ -26,6 +26,12 @@ with tempfile.TemporaryDirectory(prefix='forge-settings-') as folder:
     def screen():
         time.sleep(.18)
         return tm('capture-pane','-pt','ux')
+    def select(label):
+        send('Home')
+        for _ in range(25):
+            if '› '+label in screen(): return
+            send('Down')
+        raise AssertionError(f'Cannot select {label}: {screen()}')
     try:
         tm('-f','/dev/null','new-session','-d','-s','ux','-x','105','-y','31',
            '-c',str(root),str(BINARY))
@@ -50,12 +56,12 @@ with tempfile.TemporaryDirectory(prefix='forge-settings-') as folder:
 
         send('F9')  # Settings shortcut
         assert 'Code auto wrap' in screen()
-        for _ in range(4): send('Down')
+        select('Code auto wrap')
         send('Enter')  # auto wrap Off
         assert 'wrap_code = false' in path.read_text()
         send('Enter')  # auto wrap On
         assert 'wrap_code = true' in path.read_text()
-        send('Down');send('Down')
+        select('Git Gutter: staged')
         send('Enter')  # staged gutter Off
         assert 'show_staged_gutter = false' in path.read_text()
         send('Down');send('Enter')  # unstaged gutter Off
@@ -64,11 +70,11 @@ with tempfile.TemporaryDirectory(prefix='forge-settings-') as folder:
         send('Up');send('Enter')  # staged gutter On
         assert 'show_staged_gutter = true' in path.read_text()
         assert 'show_unstaged_gutter = true' in path.read_text()
-        for _ in range(6): send('Up')
+        select('Tree Sticky Scroll')
         send('Enter') # sticky toggle
         assert 'Tree Sticky Scroll' in screen()
         assert 'tree_sticky_scroll = false' in path.read_text()
-        for _ in range(10): send('Down')
+        select('Keyboard shortcuts')
         send('Enter')
         assert 'Keyboard shortcuts' in screen() and 'CONTEXT' in screen()
         send('Escape')
@@ -77,19 +83,25 @@ with tempfile.TemporaryDirectory(prefix='forge-settings-') as folder:
         tm('resize-window','-t','ux','-x','100','-y','16')
         send('F9')
         assert 'Terminal history' not in screen(), screen()
-        for _ in range(9): send('Down')
+        select('Terminal history')
         assert '› Terminal history' in screen(), screen()
         send('Enter')
         assert 'terminal_history = false' in path.read_text()
         assert '› Terminal history' in screen(), screen()
         send('Enter')
         assert 'terminal_history = true' in path.read_text()
-        send('Down')
+        select('Keyboard shortcuts')
         assert '› Keyboard shortcuts' in screen(), screen()
-        send('Up')
+        select('Terminal history')
         assert '› Terminal history' in screen(), screen()
+        select('Confirm exit')
+        send('Enter')
+        assert 'confirm_exit = false' in path.read_text()
+        select('Configure Agent / Shell profiles')
+        send('Enter')
+        assert 'config.toml' in screen(), screen()
         send('Escape')
-        send('q')
+        send('C-q')
         assert sp.run(['tmux','-L',sock,'has-session','-t','ux'],capture_output=True).returncode != 0
         print('PASS: separate Settings UI, hidden-files toggle, sticky-scroll toggle, F4 navigation, unknown TOML preserved, narrow Settings scrolling and toggles')
     finally:

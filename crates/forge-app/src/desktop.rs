@@ -1,5 +1,6 @@
 //! A desktop changes presentation, not project or process ownership.
 use super::*;
+mod agent_actions;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(super) enum Desktop {
@@ -11,8 +12,14 @@ pub(super) enum Desktop {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum AgentAction {
     Select(u64),
+    Group(u64),
+    Menu(u64, bool),
     NewAgent,
     NewShell,
+    NewGroup,
+    Goto,
+    SavedHeader,
+    Saved(usize),
     Review,
 }
 
@@ -32,7 +39,9 @@ pub(super) struct DesktopState {
     pub(super) agent_list_offset: usize,
     pub(super) agent_list_max_offset: usize,
     pub(super) agent_reveal_selection: bool,
-    agent_badges: HashMap<u64, (bool, bool)>,
+    pub(super) saved_collapsed: bool,
+    agent_badges: HashMap<u64, (bool, bool, crate::agent_awareness::Status, bool)>,
+    pub(super) agent_titles: HashMap<u64, String>,
 }
 
 impl App {
@@ -52,25 +61,18 @@ impl App {
             fallback = terminal_sessions::TerminalSessions::root_key(self.files.root());
             fallback.as_path()
         };
-        let mut ids: Vec<_> = self
-            .terminals
-            .inactive()
-            .iter()
-            .chain(self.terminals.active.iter())
-            .filter(|t| t.workspace_origin() == Some(root))
-            .map(|t| t.id)
-            .collect();
-        ids.sort_unstable();
-        ids
+        self.terminals.agent_ids(root)
     }
 
-    pub(super) fn agent_session_badge(term: &embedded_terminal::EmbeddedTerminal) -> (bool, bool) {
+    pub(super) fn agent_session_badge(
+        term: &embedded_terminal::EmbeddedTerminal,
+    ) -> (bool, bool, crate::agent_awareness::Status, bool) {
         use std::sync::atomic::Ordering;
         let ended = term.ended.load(Ordering::Acquire);
         let unread = !ended
             && !term.is_visible()
             && term.revision.load(Ordering::Acquire) != term.drawn_revision;
-        (ended, unread)
+        (ended, unread, term.agent_status(), term.disconnected())
     }
 
     pub(super) fn agent_badges_changed(&self) -> bool {
@@ -87,6 +89,7 @@ impl App {
             .filter(|t| t.workspace_origin() == Some(root))
             .any(|t| {
                 self.desktop.agent_badges.get(&t.id).copied() != Some(Self::agent_session_badge(t))
+                    || self.desktop.agent_titles.get(&t.id) != Some(&t.display_title())
                     || t.tab_title_changed()
             })
     }
@@ -96,6 +99,14 @@ impl App {
             return;
         }
         let ids = self.agent_session_ids();
+        // Capture the exact titles the sidebar will paint. Header rendering
+        // or descriptor persistence may acknowledge the terminal's shared
+        // dirty bit before the next sidebar frame, so that bit alone cannot
+        // tell us whether the sidebar has displayed the latest title.
+        self.desktop.agent_titles = ids
+            .iter()
+            .filter_map(|id| Some((*id, self.terminals.get(*id)?.draw_tab_title())))
+            .collect();
         self.desktop.agent_badges = ids
             .into_iter()
             .filter_map(|id| {
@@ -150,8 +161,59 @@ impl App {
         }
         match action {
             AgentAction::Select(id) => self.activate_terminal_tab(id),
-            AgentAction::NewAgent => self.open_shell_profiles(false),
+            AgentAction::Group(id) => {
+                let root = terminal_sessions::TerminalSessions::root_key(self.files.root());
+                if self.terminals.group_members(&root, id).is_empty() {
+                    let anchor = self
+                        .agent_hits
+                        .iter()
+                        .find(|(_, a)| *a == action)
+                        .map(|(r, _)| (r.x, r.y))
+                        .unwrap_or((1, 3));
+                    self.open_agent_context(action, anchor.0, anchor.1);
+                } else {
+                    self.terminals.toggle_group(&root, id);
+                    self.desktop.agent_reveal_selection = false;
+                    self.save_workspace_state();
+                }
+            }
+            AgentAction::Menu(id, group) => {
+                let anchor = self
+                    .agent_hits
+                    .iter()
+                    .find(|(_, action)| *action == AgentAction::Menu(id, group))
+                    .copied();
+                if let Some((rect, _)) = anchor {
+                    self.open_agent_context(
+                        if group {
+                            AgentAction::Group(id)
+                        } else {
+                            AgentAction::Select(id)
+                        },
+                        rect.x,
+                        rect.y,
+                    );
+                }
+            }
+            AgentAction::NewAgent => self.open_agent_profiles(),
             AgentAction::NewShell => self.open_terminal_tab(),
+            AgentAction::NewGroup => self.prompt(
+                tools::PromptAction::CreateSessionGroup,
+                "New group",
+                String::new(),
+                "Create an empty group; move sessions or launch an Agent into it.",
+            ),
+            AgentAction::Goto => self.open_tools(tools::PanelKind::Sessions),
+            AgentAction::SavedHeader => {
+                self.desktop.saved_collapsed = !self.desktop.saved_collapsed
+            }
+            AgentAction::Saved(index) => {
+                let root = self.files.root().to_path_buf();
+                self.apply_saved_terminal_action(
+                    root,
+                    forge_ui::ContextAction::RestoreTerminal(index),
+                );
+            }
             AgentAction::Review => {
                 if self.write_busy() {
                     return;
@@ -181,7 +243,11 @@ impl App {
         }
         self.cancel_pointer_capture();
         self.cancel_tab_drag();
-        self.layout_state.geometry = PaneLayout::default();
+        let window = self.layout_state.geometry.window;
+        self.layout_state.geometry = PaneLayout {
+            window,
+            ..Default::default()
+        };
         self.terminal_tab_bar = ratatui::layout::Rect::default();
         self.terminal_tab_hits.clear();
         self.workspace_tab_hits.clear();
@@ -193,6 +259,7 @@ impl App {
         self.desktop.agent_list_max_offset = 0;
         self.desktop.agent_reveal_selection = true;
         self.desktop.agent_badges.clear();
+        self.desktop.agent_titles.clear();
         self.activity_hits.clear();
         self.tab_interaction.clear_rendered();
         if desktop == Desktop::Agent {
@@ -247,7 +314,11 @@ mod tests {
             app.workspace_storage = None;
             let mut group = terminal_sessions::RestorableGroup::default();
             group.tabs.push(embedded_terminal::RestorableTab {
+                runtime_id: None,
                 profile_id: None,
+                sidebar_rank: None,
+                sidebar_group: None,
+                session_alias: None,
                 label: "saved shell".into(),
                 initial_cwd: dir.path().to_path_buf(),
                 reported_cwd: None,
@@ -305,6 +376,27 @@ mod tests {
         app.switch_workspace(other.path().to_path_buf());
         app.switch_desktop(Desktop::Agent);
         assert!(!app.agent_badges_changed());
+    }
+
+    #[tokio::test]
+    async fn agent_sidebar_detects_title_change_even_after_header_acknowledgement() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut app = create_workspace_at(ColorMode::Ansi16, dir.path().to_path_buf());
+        app.workspace_storage = None;
+        app.open_terminal_tab();
+        let id = app.terminals.active.as_ref().unwrap().id;
+        app.acknowledge_agent_badges();
+        let before = app.desktop.agent_titles.get(&id).cloned().unwrap();
+        let term = app.terminals.get_mut(id).unwrap();
+        term.set_session_alias("Changed title");
+        assert_ne!(before, term.draw_tab_title());
+        assert!(!term.tab_title_changed());
+        assert!(app.agent_badges_changed());
+        app.acknowledge_agent_badges();
+        assert_eq!(
+            app.desktop.agent_titles.get(&id).map(String::as_str),
+            Some("Changed title")
+        );
     }
 
     fn background_title_ack(app: &App) {

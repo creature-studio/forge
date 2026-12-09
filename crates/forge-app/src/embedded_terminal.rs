@@ -7,6 +7,8 @@ use ratatui::{
     style::{Color, Modifier, Style},
     Frame,
 };
+#[cfg(test)]
+use std::time::Duration;
 use std::{
     io::Read,
     num::NonZeroU16,
@@ -15,21 +17,29 @@ use std::{
         atomic::{AtomicBool, AtomicU64, Ordering},
         Arc, Condvar, Mutex,
     },
-    time::{Duration, Instant},
+    time::Instant,
 };
 use vt100::{MouseProtocolEncoding, MouseProtocolMode};
+type MouseTracking = (
+    Option<i32>,
+    Option<(MouseProtocolMode, MouseProtocolEncoding)>,
+);
 
 mod cwd;
 mod input;
 mod location;
 mod recovery;
+#[cfg(unix)]
+mod remote;
 mod retained_history;
 pub(super) use recovery::RestorableTab;
 pub(super) use retained_history::HistorySnapshot;
+mod clipboard_bridge;
 mod protocol;
 mod search;
 mod selection;
 pub(crate) mod shell;
+mod snapshot;
 use input::InputWriter;
 use protocol::InputProtocol;
 
@@ -71,11 +81,29 @@ struct TerminalCallbacks {
     title: Arc<Mutex<TabTitle>>,
     discarded_rows: i64,
     reported_cwd: Option<PathBuf>,
+    program_status: forge_runtime::program_status::ProgramStatus,
+    colors: forge_runtime::terminal_colors::TerminalColors,
+    clipboard: clipboard_bridge::Bridge,
 }
 
 impl vt100::Callbacks for TerminalCallbacks {
     fn unhandled_osc(&mut self, _: &mut vt100::Screen, params: &[&[u8]]) {
-        if params.first() == Some(&&b"7"[..]) {
+        if self.clipboard.osc(params) {
+            return;
+        }
+        if let Some(reply) = self.colors.osc(params) {
+            if !reply.is_empty() {
+                if let Some(writer) = self.reply_writer.upgrade() {
+                    let _ = writer.send(&reply);
+                }
+            }
+        } else if self.program_status.osc(params) {
+            // Attached persistent frontends have no reply writer: the runtime
+            // owns query replies, avoiding duplicate input into the child.
+            if let Some(writer) = self.reply_writer.upgrade() {
+                let _ = writer.send(forge_runtime::program_status::QUERY_REPLY);
+            }
+        } else if params.first() == Some(&&b"7"[..]) {
             // A report is a passive fact, not a request to navigate.
             self.reported_cwd = if params.len() == 2 {
                 cwd::parse_local_report(params[1])
@@ -138,6 +166,10 @@ impl vt100::Callbacks for TerminalCallbacks {
     }
 
     // Forward the application's clipboard request, not the Ctrl+C keystroke.
+    fn paste_from_clipboard(&mut self, _: &mut vt100::Screen, selection: &[u8]) {
+        self.clipboard.osc52(selection);
+    }
+
     fn copy_to_clipboard(&mut self, _: &mut vt100::Screen, selection: &[u8], data: &[u8]) {
         // Only expose the standard system clipboard (not the primary X11
         // selection); bound the payload to roughly 256 KiB of decoded text.
@@ -160,62 +192,7 @@ type TerminalParser = vt100::Parser<TerminalCallbacks>;
 // every chunk and immediately repainting exposes transient clear/repaint
 // frames while Codex scrolls. The parser still consumes bytes in order; only
 // the outer UI notification waits until the corresponding DECRST 2026.
-#[derive(Debug, Default)]
-struct FrameGate {
-    filled: usize,
-    active: bool,
-    started: Option<Instant>,
-}
-
-impl FrameGate {
-    const START: [u8; 8] = *b"\x1b[?2026h";
-    const END: [u8; 8] = *b"\x1b[?2026l";
-    const MAX_HOLD: Duration = Duration::from_millis(250);
-
-    fn expire_if_due(&mut self) -> bool {
-        if self.active && self.started.is_some_and(|t| t.elapsed() >= Self::MAX_HOLD) {
-            self.active = false;
-            self.started = None;
-            true
-        } else {
-            false
-        }
-    }
-
-    /// The parser must process the bytes regardless; returns whether the UI
-    /// may publish its updated screen after processing this chunk.
-    fn accept(&mut self, mut bytes: &[u8]) -> bool {
-        let mut committed = self.expire_if_due();
-        while !bytes.is_empty() {
-            // Plain output cannot change the gate. Only examine candidate
-            // escapes, retaining a partial prefix across PTY reads.
-            if self.filled == 0 {
-                let Some(start) = bytes.iter().position(|&byte| byte == b'\x1b') else {
-                    break;
-                };
-                bytes = &bytes[start..];
-            }
-            let byte = bytes[0];
-            bytes = &bytes[1..];
-            if self.filled == Self::START.len() - 1 {
-                if byte == Self::START[self.filled] {
-                    self.active = true;
-                    self.started = Some(Instant::now());
-                } else if byte == Self::END[self.filled] {
-                    self.active = false;
-                    self.started = None;
-                    committed = true;
-                }
-                self.filled = usize::from(byte == b'\x1b');
-            } else if byte == Self::START[self.filled] {
-                self.filled += 1;
-            } else {
-                self.filled = usize::from(byte == b'\x1b');
-            }
-        }
-        committed || !self.active
-    }
-}
+use forge_runtime::sync_gate::FrameGate;
 
 #[derive(Default)]
 struct SyncMonitor {
@@ -270,16 +247,7 @@ fn spawn_sync_watchdog(
         });
 }
 
-struct RenderSnapshot {
-    revision: u64,
-    parser_revision: u64,
-    size: (u16, u16),
-    cells: Vec<Option<vt100::Cell>>,
-    cursor: (u16, u16),
-    hide_cursor: bool,
-    scrolled_back: bool,
-    first_row: i64,
-}
+use snapshot::{Meta, RenderSnapshot};
 
 // A child TUI owns its negotiated mouse events by default. When no child
 // mouse tracking is negotiated, Forge selects its displayed text instead.
@@ -298,16 +266,49 @@ enum LeftGesture {
     ChildMouse,
 }
 
+enum TerminalMaster {
+    Native(Box<dyn MasterPty + Send>),
+    #[cfg(unix)]
+    Remote(remote::Handle),
+}
+impl TerminalMaster {
+    fn resize(&self, size: PtySize) -> anyhow::Result<()> {
+        match self {
+            Self::Native(m) => m.resize(size),
+            #[cfg(unix)]
+            Self::Remote(h) => h.resize(size),
+        }
+    }
+    #[cfg(unix)]
+    fn process_group_leader(&self) -> Option<i32> {
+        match self {
+            Self::Native(m) => m.process_group_leader(),
+            Self::Remote(_) => None,
+        }
+    }
+}
 #[cfg(unix)]
-fn foreground_owner(master: &dyn MasterPty) -> Option<i32> {
+fn foreground_owner(master: &TerminalMaster) -> Option<i32> {
     master.process_group_leader()
 }
-
 #[cfg(not(unix))]
-fn foreground_owner(_master: &dyn MasterPty) -> Option<i32> {
-    // portable-pty does not currently expose an equivalent Windows PTY
-    // foreground job identifier.
+fn foreground_owner(_: &TerminalMaster) -> Option<i32> {
     Some(0)
+}
+
+enum TerminalChild {
+    Native(Box<dyn portable_pty::Child + Send + Sync>),
+    #[cfg(unix)]
+    Remote(remote::Handle),
+}
+impl TerminalChild {
+    fn process_id(&self) -> Option<u32> {
+        match self {
+            Self::Native(c) => c.process_id(),
+            #[cfg(unix)]
+            Self::Remote(h) => h.pid(),
+        }
+    }
 }
 
 pub struct EmbeddedTerminal {
@@ -327,9 +328,9 @@ pub struct EmbeddedTerminal {
     parser: Arc<Mutex<TerminalParser>>,
     parser_revision: Arc<AtomicU64>,
     protocol: Arc<Mutex<InputProtocol>>,
-    master: Arc<Mutex<Box<dyn MasterPty + Send>>>,
-    writer: Arc<InputWriter>,
-    child: Box<dyn portable_pty::Child + Send + Sync>,
+    master: Arc<Mutex<TerminalMaster>>,
+    writer: Option<Arc<InputWriter>>,
+    child: TerminalChild,
     size: (u16, u16),
     pub area: Rect,
     // Logical buffer rows, not viewport rows.
@@ -348,15 +349,83 @@ pub struct EmbeddedTerminal {
     pub(super) mouse_routing: MouseRouting,
     /// Fallback tab title (initial working directory).
     pub name: String,
+    pub(super) sidebar_rank: Option<u64>,
+    pub(super) sidebar_group: Option<String>,
+    pub(super) session_alias: Option<String>,
     tab_title: Arc<Mutex<TabTitle>>,
     search: search::Search,
     workspace_origin: Option<PathBuf>,
     launch_directory: PathBuf,
     launch_profile: Option<String>,
-    agent_name: Option<&'static str>,
+    is_agent: bool,
+    agent_observation: Mutex<crate::agent_awareness::Observation>,
 }
 
 impl EmbeddedTerminal {
+    pub(super) fn persistent_enabled(
+        mode: forge_config::TerminalPersistence,
+        is_agent: bool,
+    ) -> bool {
+        // Configuration loading handles the legacy environment default.
+        cfg!(unix) && mode.retains(is_agent)
+    }
+    pub(super) fn persistent_id(&self) -> Option<&str> {
+        match &self.child {
+            TerminalChild::Native(_) => None,
+            #[cfg(unix)]
+            TerminalChild::Remote(h) => Some(h.id()),
+        }
+    }
+    /// Transport health is not process exit or Agent activity.
+    pub(super) fn disconnected(&self) -> bool {
+        #[cfg(unix)]
+        if let TerminalChild::Remote(handle) = &self.child {
+            return handle.disconnected();
+        }
+        false
+    }
+    pub(super) fn terminate_persistent(&self) -> anyhow::Result<()> {
+        #[cfg(unix)]
+        if let TerminalChild::Remote(h) = &self.child {
+            return h.terminate();
+        }
+        Ok(())
+    }
+    pub(super) fn start_persistent(
+        cwd: &Path,
+        width: u16,
+        height: u16,
+        notify: Arc<tokio::sync::Notify>,
+        profile: Option<&shell::ShellProfile>,
+        workspace: &Path,
+    ) -> anyhow::Result<Self> {
+        #[cfg(unix)]
+        {
+            remote::start(cwd, width, height, notify, profile, workspace)
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = (cwd, width, height, notify, profile, workspace);
+            anyhow::bail!("persistent terminal runtime is not supported on this platform")
+        }
+    }
+    #[cfg(unix)]
+    pub(super) fn persistent_sessions() -> anyhow::Result<Vec<forge_runtime::SessionInfo>> {
+        // Unit fixtures must not discover or count the real user runtime.
+        // Remote transport tests exercise isolated sockets directly.
+        if cfg!(test) {
+            return Ok(Vec::new());
+        }
+        remote::list()
+    }
+    #[cfg(unix)]
+    pub(super) fn attach_persistent(
+        info: forge_runtime::SessionInfo,
+        notify: Arc<tokio::sync::Notify>,
+    ) -> anyhow::Result<Self> {
+        remote::attach(info, notify)
+    }
+
     /// The workspace retains its last pane focus while the PTY owns input.
     /// Visibility and terminal focus are changed only through these methods.
     pub(super) fn is_visible(&self) -> bool {
@@ -364,12 +433,19 @@ impl EmbeddedTerminal {
     }
 
     pub(super) fn is_focused(&self) -> bool {
-        self.focused && (!self.ended.load(Ordering::Acquire) || self.search.open)
+        self.focused
+            && ((!self.ended.load(Ordering::Acquire) && !self.disconnected()) || self.search.open)
     }
 
     pub(super) fn set_focused(&mut self, focused: bool) {
-        self.focused =
-            focused && self.visible && (!self.ended.load(Ordering::Acquire) || self.search.open);
+        self.focused = focused
+            && self.visible
+            && ((!self.ended.load(Ordering::Acquire) && !self.disconnected()) || self.search.open);
+        if !self.focused {
+            if let Ok(mut parser) = self.parser.lock() {
+                parser.callbacks_mut().clipboard.revoke();
+            }
+        }
         if !self.focused && self.search.open {
             self.search.open = false;
             self.revision.fetch_add(1, Ordering::Release);
@@ -466,6 +542,11 @@ impl EmbeddedTerminal {
                 title: tab_title.clone(),
                 discarded_rows: 0,
                 reported_cwd: None,
+                program_status: Default::default(),
+                clipboard: Default::default(),
+                colors: forge_runtime::terminal_colors::TerminalColors::from_colorfgbg(
+                    std::env::var("COLORFGBG").ok().as_deref(),
+                ),
             },
         )));
         // Seed only the local display parser before the PTY reader starts.
@@ -478,7 +559,7 @@ impl EmbeddedTerminal {
         let parser_revision = Arc::new(AtomicU64::new(0));
         let read_parser_revision = parser_revision.clone();
         let protocol = Arc::new(Mutex::new(InputProtocol::with_shell_owner(shell_owner)));
-        let master = Arc::new(Mutex::new(pty.master));
+        let master = Arc::new(Mutex::new(TerminalMaster::Native(pty.master)));
         let read_master = master.clone();
         let read_protocol = protocol.clone();
         let read_parser = parser.clone();
@@ -510,7 +591,7 @@ impl EmbeddedTerminal {
                     let foreground = read_master
                         .lock()
                         .ok()
-                        .and_then(|master| foreground_owner(&**master));
+                        .and_then(|master| foreground_owner(&master));
                     // A new foreground program must not inherit a previous TUI's
                     // unfinished synchronized-update lease.
                     if let (Ok(mut protocol), Ok(mut parser)) =
@@ -548,7 +629,10 @@ impl EmbeddedTerminal {
                         read_sync_state.1.notify_one();
                         // Clipboard callbacks may happen while a synchronized
                         // frame is open. Wake the UI for OSC 52 even then.
-                        if commit || read_clipboard.lock().is_ok_and(|slot| slot.is_some()) {
+                        if commit
+                            || parser.callbacks().clipboard.pending()
+                            || read_clipboard.lock().is_ok_and(|slot| slot.is_some())
+                        {
                             read_revision.fetch_add(1, Ordering::Release);
                             read_notify.notify_one();
                         }
@@ -582,8 +666,8 @@ impl EmbeddedTerminal {
             parser_revision,
             protocol,
             master,
-            writer,
-            child,
+            writer: Some(writer),
+            child: TerminalChild::Native(child),
             size: (cols, rows),
             area: Rect::default(),
             selection: None,
@@ -609,7 +693,11 @@ impl EmbeddedTerminal {
                 .and_then(|p| p.cwd.clone())
                 .unwrap_or_else(|| cwd.to_path_buf()),
             launch_profile: profile.map(|p| p.id.clone()),
-            agent_name: profile.and_then(|p| shell::agent_name(&p.command)),
+            sidebar_rank: None,
+            sidebar_group: None,
+            session_alias: None,
+            is_agent: profile.is_some_and(|p| p.is_agent),
+            agent_observation: Mutex::default(),
         })
     }
 
@@ -617,8 +705,80 @@ impl EmbeddedTerminal {
         self.workspace_origin = Some(root);
     }
 
-    pub(super) fn agent_name(&self) -> Option<&'static str> {
-        self.agent_name
+    pub(super) fn is_agent(&self) -> bool {
+        self.is_agent
+    }
+
+    /// Sample only committed, live terminal screens, never scrolled history.
+    /// Cache by parser revision; neither timers nor subprocesses are needed.
+    pub(super) fn agent_status(&self) -> crate::agent_awareness::Status {
+        use crate::agent_awareness::{self, Status};
+        if !self.is_agent || self.disconnected() {
+            return Status::Unknown;
+        }
+        if self.ended.load(Ordering::Acquire) {
+            return Status::Exited;
+        }
+        let profile = self.launch_profile.as_deref().unwrap_or("");
+        let supports_screen = agent_awareness::supports(profile);
+        let mut observation = self.agent_observation.lock().unwrap();
+        let revision = self.parser_revision.load(Ordering::Acquire);
+        if observation.needs_sample(revision) && !self.sync_update.load(Ordering::Acquire) {
+            if let Ok(parser) = self.parser.lock() {
+                // Both revision and synchronized-update state are published
+                // under the parser lock by the output reader.
+                let revision = self.parser_revision.load(Ordering::Acquire);
+                let screen = parser.screen();
+                if observation.needs_sample(revision) && !self.sync_update.load(Ordering::Acquire) {
+                    if observation.sample_native(
+                        parser.callbacks().program_status,
+                        revision,
+                        self.is_visible(),
+                    ) {
+                        return observation.status(self.is_visible());
+                    }
+                    if !supports_screen {
+                        observation.sample(profile, revision, "", self.is_visible());
+                        return observation.status(self.is_visible());
+                    }
+                    if screen.scrollback() != 0 {
+                        return observation.status(self.is_visible());
+                    }
+                    let (rows, cols) = screen.size();
+                    let text = if profile == "agent:agy" {
+                        // The verified sign-in screen is drawn near the top
+                        // and can have many empty rows below it.
+                        screen.rows(0, cols.get()).collect::<Vec<_>>().join("\n")
+                    } else {
+                        screen
+                            .rows(0, cols.get())
+                            .skip(usize::from(rows.get().saturating_sub(12)))
+                            .collect::<Vec<_>>()
+                            .join("\n")
+                    };
+                    drop(parser);
+                    observation.sample(profile, revision, &text, self.is_visible());
+                }
+            }
+        }
+        observation.status(self.is_visible())
+    }
+
+    pub(super) fn agent_status_details(
+        &self,
+    ) -> (
+        &'static str,
+        Option<std::time::Duration>,
+        Option<std::time::Duration>,
+    ) {
+        if self.disconnected() {
+            return ("Disconnected", None, None);
+        }
+        let _ = self.agent_status();
+        self.agent_observation
+            .lock()
+            .map(|o| o.details())
+            .unwrap_or(("Unknown", None, None))
     }
 
     pub(super) fn workspace_origin(&self) -> Option<&Path> {
@@ -635,12 +795,17 @@ impl EmbeddedTerminal {
             .map(|parser| {
                 (
                     parser.callbacks().reported_cwd.clone(),
-                    save_history.then(|| parser.screen().clone()),
+                    (save_history && self.persistent_id().is_none())
+                        .then(|| parser.screen().clone()),
                 )
             })
             .unwrap_or_default();
         RestorableTab {
+            runtime_id: self.persistent_id().map(str::to_owned),
             profile_id: self.launch_profile.clone(),
+            sidebar_rank: self.sidebar_rank,
+            sidebar_group: self.sidebar_group.clone(),
+            session_alias: self.session_alias.clone(),
             label: self
                 .draw_tab_title()
                 .chars()
@@ -668,23 +833,43 @@ impl EmbeddedTerminal {
             .clone()
     }
 
-    pub fn display_title(&self) -> String {
+    pub(super) fn set_session_alias(&mut self, value: &str) -> bool {
+        if value.chars().any(char::is_control) || value.trim().chars().count() > 80 {
+            return false;
+        }
+        let value = value.trim();
+        self.session_alias = (!value.is_empty()).then(|| value.to_owned());
+        true
+    }
+
+    pub(super) fn reported_title(&self) -> Option<String> {
         self.tab_title
             .lock()
             .ok()
             .and_then(|state| state.value.clone())
+    }
+
+    pub fn display_title(&self) -> String {
+        self.session_alias
+            .clone()
+            .or_else(|| self.reported_title())
             .unwrap_or_else(|| self.name.clone())
     }
 
-    /// Read the title and acknowledge it atomically when drawing the tab bar.
+    /// Read the child-reported title and acknowledge it atomically on draw.
+    /// Keep a missing OSC title distinct from the profile's fallback name.
+    pub(super) fn draw_reported_title(&self) -> Option<String> {
+        self.tab_title.lock().ok().and_then(|mut state| {
+            state.dirty = false;
+            state.value.clone()
+        })
+    }
+
     pub fn draw_tab_title(&self) -> String {
-        self.tab_title
-            .lock()
-            .ok()
-            .and_then(|mut state| {
-                state.dirty = false;
-                state.value.clone()
-            })
+        let reported = self.draw_reported_title();
+        self.session_alias
+            .clone()
+            .or(reported)
             .unwrap_or_else(|| self.name.clone())
     }
 
@@ -728,12 +913,14 @@ impl EmbeddedTerminal {
             })
             .is_ok()
         {
-            if let Ok(mut parser) = self.parser.lock() {
-                parser.set_size(
-                    NonZeroU16::new(new_size.1).unwrap(),
-                    NonZeroU16::new(new_size.0).unwrap(),
-                );
-                self.parser_revision.fetch_add(1, Ordering::Release);
+            if self.persistent_id().is_none() {
+                if let Ok(mut parser) = self.parser.lock() {
+                    parser.set_size(
+                        NonZeroU16::new(new_size.1).unwrap(),
+                        NonZeroU16::new(new_size.0).unwrap(),
+                    );
+                    self.parser_revision.fetch_add(1, Ordering::Release);
+                }
             }
             self.size = new_size;
             self.revision.fetch_add(1, Ordering::Release);
@@ -747,7 +934,11 @@ impl EmbeddedTerminal {
                 "shell has exited",
             ));
         }
-        self.writer.send(bytes)
+        #[cfg(unix)]
+        if let TerminalChild::Remote(handle) = &self.child {
+            return handle.input(bytes);
+        }
+        self.writer.as_ref().expect("native writer").send(bytes)
     }
 
     // Mouse reports are speculative input for a particular foreground job.
@@ -756,24 +947,35 @@ impl EmbeddedTerminal {
         if self.ended.load(Ordering::Acquire) {
             return Ok(());
         }
+        #[cfg(unix)]
+        if let TerminalChild::Remote(handle) = &self.child {
+            return if let Some(owner) = owner {
+                handle.mouse(owner, bytes)
+            } else {
+                Ok(())
+            };
+        }
         let master = Arc::downgrade(&self.master);
         let protocol = Arc::downgrade(&self.protocol);
         let parser = Arc::downgrade(&self.parser);
-        self.writer.send_guarded(bytes, move || {
-            let (Some(master), Some(protocol), Some(parser)) =
-                (master.upgrade(), protocol.upgrade(), parser.upgrade())
-            else {
-                return false;
-            };
-            let current = master.lock().ok().and_then(|m| foreground_owner(&**m));
-            if current.is_none() || current != owner {
-                return false;
-            }
-            let (Ok(protocol), Ok(parser)) = (protocol.lock(), parser.lock()) else {
-                return false;
-            };
-            protocol.has_mouse_lease(&parser, current)
-        })
+        self.writer
+            .as_ref()
+            .expect("native writer")
+            .send_guarded(bytes, move || {
+                let (Some(master), Some(protocol), Some(parser)) =
+                    (master.upgrade(), protocol.upgrade(), parser.upgrade())
+                else {
+                    return false;
+                };
+                let current = master.lock().ok().and_then(|m| foreground_owner(&m));
+                if current.is_none() || current != owner {
+                    return false;
+                }
+                let (Ok(protocol), Ok(parser)) = (protocol.lock(), parser.lock()) else {
+                    return false;
+                };
+                protocol.has_mouse_lease(&parser, current)
+            })
     }
 
     /// Read only the exact committed frame the user clicked. Stale frames
@@ -789,11 +991,9 @@ impl EmbeddedTerminal {
         {
             return None;
         }
-        let width = usize::from(frame.size.0);
         let row = usize::from(y - self.area.y);
         let column = usize::from(x - self.area.x);
-        let (text, byte) =
-            location::row_offset(frame.cells.get(row * width..(row + 1) * width)?, column);
+        let (text, byte) = location::row_offset(frame.row(row), column);
         let loc = location::at(&text, byte?)?;
         Some((loc.path, loc.line, loc.column))
     }
@@ -919,7 +1119,85 @@ impl EmbeddedTerminal {
         }
     }
 
+    pub(super) fn clipboard_reads_pending(&self) -> bool {
+        self.parser
+            .lock()
+            .is_ok_and(|parser| parser.callbacks().clipboard.pending())
+    }
+
+    pub(super) fn service_clipboard_reads(&mut self, allowed: bool) {
+        let replies = match self.parser.lock() {
+            Ok(mut parser) => parser
+                .callbacks_mut()
+                .clipboard
+                .take_replies(allowed && self.is_focused()),
+            Err(_) => return,
+        };
+        for reply in replies {
+            if let Err(error) = self.write_input(&reply) {
+                tracing::warn!(%error, "Clipboard reply not delivered");
+                break;
+            }
+        }
+    }
+
+    pub(super) fn paste_image_file(&mut self, path: &Path) -> std::io::Result<()> {
+        let data = clipboard_bridge::Payload::file(path)?;
+        self.paste_image_payload(data)
+    }
+
+    pub(super) fn paste_external_image(
+        &mut self,
+        mime: &'static str,
+        data: Vec<u8>,
+    ) -> std::io::Result<()> {
+        self.paste_image_payload(clipboard_bridge::Payload::from_image(mime, data)?)
+    }
+
+    fn paste_image_payload(&mut self, data: clipboard_bridge::Payload) -> std::io::Result<()> {
+        if !self.is_focused() {
+            return Err(std::io::Error::other("Terminal is not focused"));
+        }
+        self.service_clipboard_reads(false);
+        self.parser
+            .lock()
+            .map_err(|_| std::io::Error::other("terminal parser poisoned"))?
+            .callbacks_mut()
+            .clipboard
+            .grant(data);
+        // Use the child's normal paste binding; no synthetic shell command.
+        let result = self.send_key(KeyEvent::new(KeyCode::Char('v'), KeyModifiers::CONTROL));
+        if result.is_err() {
+            if let Ok(mut parser) = self.parser.lock() {
+                parser.callbacks_mut().clipboard.revoke();
+            }
+        }
+        result
+    }
+
     pub fn send(&mut self, key: KeyEvent) -> std::io::Result<()> {
+        if key.code == KeyCode::Char('v')
+            && key.modifiers == KeyModifiers::CONTROL
+            && self.is_focused()
+        {
+            self.service_clipboard_reads(false);
+            let data = clipboard_bridge::Payload::native();
+            if let Ok(mut parser) = self.parser.lock() {
+                parser.callbacks_mut().clipboard.grant(data);
+            }
+        } else if let Ok(mut parser) = self.parser.lock() {
+            parser.callbacks_mut().clipboard.revoke();
+        }
+        let result = self.send_key(key);
+        if result.is_err() {
+            if let Ok(mut parser) = self.parser.lock() {
+                parser.callbacks_mut().clipboard.revoke();
+            }
+        }
+        result
+    }
+
+    fn send_key(&mut self, key: KeyEvent) -> std::io::Result<()> {
         let application = self.input_screen(|screen| screen.application_cursor())?;
         let Some(data) = encode_key(key, application) else {
             return Ok(());
@@ -1128,11 +1406,18 @@ impl EmbeddedTerminal {
     }
 
     fn input_screen<T>(&self, read: impl FnOnce(&vt100::Screen) -> T) -> std::io::Result<T> {
+        if self.persistent_id().is_some() {
+            let parser = self
+                .parser
+                .lock()
+                .map_err(|_| std::io::Error::other("terminal parser lock poisoned"))?;
+            return Ok(read(parser.screen()));
+        }
         let foreground = self
             .master
             .lock()
             .map_err(|_| std::io::Error::other("terminal master lock poisoned"))
-            .map(|master| foreground_owner(&**master))?;
+            .map(|master| foreground_owner(&master))?;
         let mut protocol = self
             .protocol
             .lock()
@@ -1203,6 +1488,45 @@ impl EmbeddedTerminal {
     /// Shift+left-drag explicitly overrides that mode for host text selection.
     /// A gesture retains its initial owner until release, including when the
     /// pointer leaves the viewport or the modifier keys change mid-drag.
+    fn mouse_tracking(&self) -> std::io::Result<MouseTracking> {
+        if self.persistent_id().is_some() {
+            let protocol = self
+                .protocol
+                .lock()
+                .map_err(|_| std::io::Error::other("terminal protocol lock poisoned"))?;
+            let parser = self
+                .parser
+                .lock()
+                .map_err(|_| std::io::Error::other("terminal parser lock poisoned"))?;
+            let owner = protocol.foreground();
+            let screen = parser.screen();
+            let mode = protocol.has_mouse_lease(&parser, owner).then(|| {
+                (
+                    screen.mouse_protocol_mode(),
+                    screen.mouse_protocol_encoding(),
+                )
+            });
+            return Ok((owner, mode));
+        }
+        let foreground = self
+            .master
+            .lock()
+            .map_err(|_| std::io::Error::other("terminal master lock poisoned"))
+            .map(|m| foreground_owner(&m))?;
+        let mut protocol = self
+            .protocol
+            .lock()
+            .map_err(|_| std::io::Error::other("terminal protocol lock poisoned"))?;
+        let mut parser = self
+            .parser
+            .lock()
+            .map_err(|_| std::io::Error::other("terminal parser lock poisoned"))?;
+        if protocol.sync(&mut parser, foreground) {
+            self.parser_revision.fetch_add(1, Ordering::Release);
+            self.revision.fetch_add(1, Ordering::Release);
+        }
+        Ok((foreground, protocol.mouse(&mut parser, foreground)))
+    }
     pub fn mouse(&mut self, event: MouseEvent) -> std::io::Result<Option<String>> {
         if self.area.width == 0 || self.area.height == 0 {
             return Ok(None);
@@ -1260,25 +1584,7 @@ impl EmbeddedTerminal {
                         return Ok(self.finish_selection());
                     }
                     // No movement: deliver a full click pair to the child.
-                    let foreground = self
-                        .master
-                        .lock()
-                        .map_err(|_| std::io::Error::other("terminal master lock poisoned"))
-                        .map(|master| foreground_owner(&**master))?;
-                    let tracking = {
-                        let mut protocol = self.protocol.lock().map_err(|_| {
-                            std::io::Error::other("terminal protocol lock poisoned")
-                        })?;
-                        let mut parser = self
-                            .parser
-                            .lock()
-                            .map_err(|_| std::io::Error::other("terminal parser lock poisoned"))?;
-                        if protocol.sync(&mut parser, foreground) {
-                            self.parser_revision.fetch_add(1, Ordering::Release);
-                            self.revision.fetch_add(1, Ordering::Release);
-                        }
-                        protocol.mouse(&mut parser, foreground)
-                    };
+                    let (foreground, tracking) = self.mouse_tracking()?;
                     if let Some((mode, encoding)) = tracking {
                         for click in [down, event] {
                             if let Some(bytes) = encode_mouse(click, self.area, mode, encoding) {
@@ -1348,26 +1654,7 @@ impl EmbeddedTerminal {
             return Ok(None);
         }
 
-        let foreground = self
-            .master
-            .lock()
-            .map_err(|_| std::io::Error::other("terminal master lock poisoned"))
-            .map(|master| foreground_owner(&**master))?;
-        let negotiated = {
-            let mut protocol = self
-                .protocol
-                .lock()
-                .map_err(|_| std::io::Error::other("terminal protocol lock poisoned"))?;
-            let mut parser = self
-                .parser
-                .lock()
-                .map_err(|_| std::io::Error::other("terminal parser lock poisoned"))?;
-            if protocol.sync(&mut parser, foreground) {
-                self.parser_revision.fetch_add(1, Ordering::Release);
-                self.revision.fetch_add(1, Ordering::Release);
-            }
-            protocol.mouse(&mut parser, foreground)
-        };
+        let (foreground, negotiated) = self.mouse_tracking()?;
         // Shift can override mouse tracking only when starting a new gesture.
         // Releasing Shift mid-drag must not steal it from the child or host.
         let child_mouse = if self.left_gesture != Some(LeftGesture::ChildMouse)
@@ -1535,18 +1822,28 @@ impl EmbeddedTerminal {
             });
             if !waiting_for_frame && need_snapshot {
                 let screen = parser.screen();
-                self.last_complete_frame = Some(RenderSnapshot {
-                    revision: self.revision.load(Ordering::Acquire),
-                    parser_revision,
+                // Only rows whose vt100 identity changed are copied from the
+                // parser; the rest keep their committed cells. Resize
+                // allocates only for the new geometry.
+                let previous = self
+                    .last_complete_frame
+                    .take()
+                    .filter(|snapshot| snapshot.size == size)
+                    .map(RenderSnapshot::into_rows)
+                    .unwrap_or_default();
+                self.last_complete_frame = Some(RenderSnapshot::from_rows(
+                    snapshot::capture(screen, size, previous),
                     size,
-                    cells: (0..area.height)
-                        .flat_map(|y| (0..area.width).map(move |x| screen.cell(y, x).cloned()))
-                        .collect(),
-                    cursor: screen.cursor_position(),
-                    hide_cursor: screen.hide_cursor(),
-                    scrolled_back: screen.scrollback() != 0,
-                    first_row: Self::first_buffer_row(&parser),
-                });
+                    Meta {
+                        revision: self.revision.load(Ordering::Acquire),
+                        parser_revision,
+                        cursor: screen.cursor_position(),
+                        hide_cursor: screen.hide_cursor(),
+                        scrolled_back: screen.scrollback() != 0,
+                        first_row: Self::first_buffer_row(&parser),
+                        colors: parser.callbacks().colors.clone(),
+                    },
+                ));
             } else if !waiting_for_frame {
                 self.last_complete_frame.as_mut().unwrap().revision =
                     self.revision.load(Ordering::Acquire);
@@ -1560,25 +1857,10 @@ impl EmbeddedTerminal {
             .is_none_or(|s| s.size != (area.width, area.height))
         {
             let previous = self.last_complete_frame.take();
-            let mut cells = vec![None; area.width as usize * area.height as usize];
-            if let Some(old) = &previous {
-                for y in 0..area.height.min(old.size.1) {
-                    for x in 0..area.width.min(old.size.0) {
-                        cells[y as usize * area.width as usize + x as usize] =
-                            old.cells[y as usize * old.size.0 as usize + x as usize].clone();
-                    }
-                }
-            }
-            self.last_complete_frame = Some(RenderSnapshot {
-                revision: previous.as_ref().map_or(0, |s| s.revision),
-                parser_revision: u64::MAX,
-                size: (area.width, area.height),
-                cells,
-                cursor: (0, 0),
-                hide_cursor: true,
-                scrolled_back: false,
-                first_row: previous.as_ref().map_or(0, |s| s.first_row),
-            });
+            self.last_complete_frame = Some(RenderSnapshot::resized_hold(
+                previous.as_ref(),
+                (area.width, area.height),
+            ));
         }
         if let Some(view) = self.selection_view.as_ref() {
             let size = (area.width, area.height);
@@ -1589,18 +1871,33 @@ impl EmbeddedTerminal {
                 .is_none_or(|frame| frame.size != size || frame.first_row != first_row)
             {
                 let screen = view.screen();
-                self.selection_frame = Some(RenderSnapshot {
-                    revision: self.revision.load(Ordering::Acquire),
-                    parser_revision: view.revision,
+                // The frozen screen is a clone, so its row identities match
+                // the previous frozen frame wherever scrolling merely moved rows.
+                let colors = self
+                    .selection_frame
+                    .as_ref()
+                    .or(self.last_complete_frame.as_ref())
+                    .map(|s| s.colors.clone())
+                    .unwrap_or_default();
+                let previous = self
+                    .selection_frame
+                    .take()
+                    .filter(|frame| frame.size == size)
+                    .map(RenderSnapshot::into_rows)
+                    .unwrap_or_default();
+                self.selection_frame = Some(RenderSnapshot::from_rows(
+                    snapshot::capture(screen, size, previous),
                     size,
-                    cells: (0..area.height)
-                        .flat_map(|y| (0..area.width).map(move |x| screen.cell(y, x).cloned()))
-                        .collect(),
-                    cursor: screen.cursor_position(),
-                    hide_cursor: true,
-                    scrolled_back: true,
-                    first_row,
-                });
+                    Meta {
+                        revision: self.revision.load(Ordering::Acquire),
+                        parser_revision: view.revision,
+                        cursor: screen.cursor_position(),
+                        hide_cursor: true,
+                        scrolled_back: true,
+                        first_row,
+                        colors,
+                    },
+                ));
             } else if let Some(frame) = self.selection_frame.as_mut() {
                 frame.revision = self.revision.load(Ordering::Acquire);
             }
@@ -1610,7 +1907,9 @@ impl EmbeddedTerminal {
             .as_ref()
             .or(self.last_complete_frame.as_ref())
             .expect("a snapshot was just built");
-        let cells = &snapshot.cells;
+        let colors = &snapshot.colors;
+        let fg = colors.foreground.map(rgb_color).unwrap_or(fg);
+        let bg = colors.background.map(rgb_color).unwrap_or(bg);
         let cursor = snapshot.cursor;
         // IMEs (including browser terminal IMEs) anchor composition to the
         // real outer cursor, not to an inverse-video cell in the PTY grid.
@@ -1648,9 +1947,13 @@ impl EmbeddedTerminal {
                 }
             });
         for y in 0..area.height {
+            let row_cells = snapshot.row(usize::from(y));
             for x in 0..area.width {
-                let Some(cell) = cells[(y as usize * area.width as usize) + x as usize].as_ref()
-                else {
+                let Some(cell) = row_cells[usize::from(x)].as_ref() else {
+                    let cell = &mut frame.buffer_mut()[(area.x + x, area.y + y)];
+                    cell.reset();
+                    cell.set_symbol(" ")
+                        .set_style(Style::default().fg(fg).bg(bg));
                     continue;
                 };
                 // Render all VT SGR attributes. Missing inverse/dim/italic/
@@ -1672,8 +1975,8 @@ impl EmbeddedTerminal {
                     attrs |= Modifier::REVERSED;
                 }
                 let mut style = Style::default()
-                    .fg(to_color(cell.fgcolor(), fg))
-                    .bg(to_color(cell.bgcolor(), bg))
+                    .fg(to_color(cell.fgcolor(), fg, colors))
+                    .bg(to_color(cell.bgcolor(), bg, colors))
                     .add_modifier(attrs);
                 if selection.is_some_and(|(start, end)| {
                     let row = snapshot.first_row + i64::from(y);
@@ -1934,11 +2237,22 @@ fn encode_mouse(
     Some(out)
 }
 
-fn to_color(color: vt100::Color, default: Color) -> Color {
+fn rgb_color([r, g, b]: forge_runtime::terminal_colors::Rgb) -> Color {
+    Color::Rgb(r, g, b)
+}
+
+fn to_color(
+    color: vt100::Color,
+    default: Color,
+    colors: &forge_runtime::terminal_colors::TerminalColors,
+) -> Color {
     match color {
         vt100::Color::Default => default,
         vt100::Color::Rgb(r, g, b) => Color::Rgb(r, g, b),
-        vt100::Color::Idx(index) => Color::Indexed(index),
+        vt100::Color::Idx(index) => colors
+            .index(index)
+            .map(rgb_color)
+            .unwrap_or(Color::Indexed(index)),
     }
 }
 
@@ -1949,11 +2263,14 @@ impl Drop for EmbeddedTerminal {
             sync.gate = FrameGate::default();
         }
         self.sync_state.1.notify_all();
-        // Never leave an orphan shell when Forge exits.
-        let _ = self.child.kill();
-        // Reap the child even if it has already exited, avoiding zombies when
-        // the user opens and closes several embedded terminals.
-        let _ = self.child.wait();
+        match &mut self.child {
+            TerminalChild::Native(child) => {
+                let _ = child.kill();
+                let _ = child.wait();
+            }
+            #[cfg(unix)]
+            TerminalChild::Remote(handle) => handle.detach(),
+        }
     }
 }
 
@@ -1978,6 +2295,9 @@ mod native_pty_tests {
                     title: title.clone(),
                     discarded_rows: 0,
                     reported_cwd: None,
+                    program_status: Default::default(),
+                    clipboard: Default::default(),
+                    colors: Default::default(),
                 },
             );
             (parser, title)
@@ -2054,6 +2374,26 @@ mod native_pty_tests {
         assert!(embedded.tab_title_changed());
         assert_eq!(embedded.draw_tab_title(), "Forge-OSC");
         assert!(!embedded.tab_title_changed());
+        assert!(embedded.set_session_alias("  Runtime review  "));
+        assert_eq!(embedded.display_title(), "Runtime review");
+        embedded
+            .parser
+            .lock()
+            .unwrap()
+            .process(b"\x1b]2;New-OSC\x07");
+        assert_eq!(embedded.reported_title().as_deref(), Some("New-OSC"));
+        assert!(embedded.tab_title_changed());
+        assert_eq!(embedded.draw_tab_title(), "Runtime review");
+        assert!(!embedded.tab_title_changed());
+        assert!(!embedded.set_session_alias("bad\nname"));
+        assert!(!embedded.set_session_alias(&"x".repeat(81)));
+        assert_eq!(embedded.display_title(), "Runtime review");
+        assert_eq!(
+            embedded.recovery_descriptor(false).session_alias.as_deref(),
+            Some("Runtime review")
+        );
+        assert!(embedded.set_session_alias(""));
+        assert_eq!(embedded.display_title(), "New-OSC");
     }
 
     #[test]
@@ -2081,12 +2421,27 @@ mod native_pty_tests {
                 title: Arc::new(Mutex::new(TabTitle::default())),
                 discarded_rows: 0,
                 reported_cwd: None,
+                program_status: Default::default(),
+                clipboard: Default::default(),
+                colors: Default::default(),
             },
         );
         parser.process(b"\x1b[3;7H\x1b[");
         assert!(bytes.lock().unwrap().is_empty());
         parser.process(b"6n\x1b[5n\x1b[?6n\x1b[9n");
         assert_eq!(&*bytes.lock().unwrap(), b"\x1b[3;7R\x1b[0n\x1b[?3;7R");
+        bytes.lock().unwrap().clear();
+        parser.process(b"\x1b]7501;");
+        parser.process(b"?\x07");
+        assert_eq!(
+            &*bytes.lock().unwrap(),
+            forge_runtime::program_status::QUERY_REPLY
+        );
+        parser.process(b"\x1b]7501;state=blocked:kind=auth\x1b\\");
+        assert_eq!(
+            parser.callbacks().program_status.phase,
+            Some(forge_runtime::program_status::Phase::Blocked)
+        );
     }
 
     #[test]
@@ -2223,7 +2578,9 @@ mod tests {
         let mut term =
             EmbeddedTerminal::start(&cwd, 80, 12, Arc::new(tokio::sync::Notify::new())).unwrap();
         let output = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
-        term.writer = Arc::new(InputWriter::capture(Box::new(Capture(output.clone()))));
+        term.writer = Some(Arc::new(InputWriter::capture(Box::new(Capture(
+            output.clone(),
+        )))));
         let fg = term.master.lock().unwrap().process_group_leader();
         child_output(&term, fg, b"\x1b[?2004h");
         term.paste("echo alpha\necho beta").unwrap();
@@ -2240,8 +2597,40 @@ mod tests {
     #[test]
     fn stale_sgr_mouse_mode_does_not_inject_events_into_shell() {
         let cwd = std::env::current_dir().unwrap();
-        let mut term =
-            EmbeddedTerminal::start(&cwd, 80, 20, Arc::new(tokio::sync::Notify::new())).unwrap();
+        // Use a shell builtin handshake and block on input, without asynchronous
+        // interactive prompt redraws that can invalidate the frozen selection.
+        let profile = shell::ShellProfile {
+            id: "fixture-sh".into(),
+            name: "fixture-sh".into(),
+            is_agent: false,
+            command: "/bin/sh".into(),
+            args: vec![
+                "-c".into(),
+                "printf '%s' 'FORGE_IDLE_PROMPT>'; read -r ignored".into(),
+            ],
+            env: Default::default(),
+            cwd: None,
+        };
+        let mut term = EmbeddedTerminal::start_with_profile(
+            &cwd,
+            80,
+            20,
+            Arc::new(tokio::sync::Notify::new()),
+            Some(&profile),
+        )
+        .unwrap();
+        let until = Instant::now() + Duration::from_secs(3);
+        while !term
+            .parser
+            .lock()
+            .unwrap()
+            .screen()
+            .contents()
+            .contains("FORGE_IDLE_PROMPT>")
+        {
+            assert!(Instant::now() < until, "fixture prompt not ready");
+            std::thread::sleep(Duration::from_millis(10));
+        }
         term.area = Rect::new(0, 0, 80, 20);
         let shell_pid = term.child.process_id().unwrap() as i32;
         for _ in 0..60 {
@@ -2257,7 +2646,9 @@ mod tests {
         );
 
         let recorded = Arc::new(Mutex::new(Vec::new()));
-        term.writer = Arc::new(InputWriter::capture(Box::new(Capture(recorded.clone()))));
+        term.writer = Some(Arc::new(InputWriter::capture(Box::new(Capture(
+            recorded.clone(),
+        )))));
         let movement = MouseEvent {
             kind: MouseEventKind::Moved,
             column: 12,
@@ -2286,6 +2677,7 @@ mod tests {
             MouseProtocolMode::None
         );
         term.mouse(movement).unwrap();
+        child_output(&term, Some(shell_pid), b"\x1b[6;13HSELECTION_FIXTURE");
         let click = MouseEvent {
             kind: MouseEventKind::Down(MouseButton::Left),
             ..movement
@@ -2308,14 +2700,30 @@ mod tests {
         })
         .unwrap();
         assert_eq!(term.selection, Some(((12, 5), (17, 5))));
-        term.mouse(MouseEvent {
-            kind: MouseEventKind::Up(MouseButton::Left),
-            column: 99,
-            row: 99,
-            ..click
-        })
-        .unwrap();
-        assert_eq!(term.selection, Some(((12, 5), (79, 19))));
+        let expected = term
+            .selection_view
+            .as_ref()
+            .expect("frozen selection")
+            .extract(((12, 5), (79, 19)), selection::Unit::Cell);
+        assert!(expected
+            .as_deref()
+            .is_some_and(|s| s.contains("SELECTION_FIXTURE")));
+        // The live shell redraws while the user is dragging. The released
+        // text must come from the frozen range, not the new screen.
+        child_output(&term, Some(shell_pid), b"\x1b[6;13HCHANGED__________");
+        let copied = term
+            .mouse(MouseEvent {
+                kind: MouseEventKind::Up(MouseButton::Left),
+                column: 99,
+                row: 99,
+                ..click
+            })
+            .unwrap();
+        assert_eq!(copied, expected);
+        assert!(
+            term.selection.is_none(),
+            "do not highlight a range from an obsolete screen"
+        );
         assert!(!term.captures_left_drag());
         assert!(recorded.lock().unwrap().is_empty());
     }
@@ -2339,7 +2747,9 @@ mod tests {
             Some(shell)
         );
         let recorded = Arc::new(Mutex::new(Vec::new()));
-        term.writer = Arc::new(InputWriter::capture(Box::new(Capture(recorded.clone()))));
+        term.writer = Some(Arc::new(InputWriter::capture(Box::new(Capture(
+            recorded.clone(),
+        )))));
         // Simulate unread output from a TUI after the shell regained control.
         child_output(&term, Some(shell), b"\x1b[?1003h\x1b[?1006h");
         for kind in [
@@ -2384,10 +2794,11 @@ mod tests {
         // Capture forwarded bytes instead of writing synthetic mouse traffic
         // into cat; the real child is only used to verify PTY ownership.
         let recorded = Arc::new(Mutex::new(Vec::new()));
-        let original_writer = std::mem::replace(
-            &mut term.writer,
-            Arc::new(InputWriter::capture(Box::new(Capture(recorded.clone())))),
-        );
+        let original_writer =
+            term.writer
+                .replace(Arc::new(InputWriter::capture(Box::new(Capture(
+                    recorded.clone(),
+                )))));
         child_output(&term, foreground, b"\x1b[?1003h\x1b[?1006h");
         term.mouse(MouseEvent {
             kind: MouseEventKind::Moved,
@@ -2690,6 +3101,9 @@ mod tests {
                 title: Arc::new(Mutex::new(TabTitle::default())),
                 discarded_rows: 0,
                 reported_cwd: None,
+                program_status: Default::default(),
+                clipboard: Default::default(),
+                colors: Default::default(),
             },
         );
         parser.process(b"\x1b]52;c;Rk9SR0VfTkFUSVZFX0NPUFk=");
@@ -2734,6 +3148,9 @@ mod tests {
                 title: term.tab_title.clone(),
                 discarded_rows: 0,
                 reported_cwd: None,
+                program_status: Default::default(),
+                clipboard: Default::default(),
+                colors: Default::default(),
             },
         )));
         term.parser
@@ -2744,10 +3161,11 @@ mod tests {
         let id = term.id;
         term.maximized = true;
         let recorded = Arc::new(Mutex::new(Vec::new()));
-        let original = std::mem::replace(
-            &mut term.writer,
-            Arc::new(InputWriter::capture(Box::new(Capture(recorded.clone())))),
-        );
+        let original = term
+            .writer
+            .replace(Arc::new(InputWriter::capture(Box::new(Capture(
+                recorded.clone(),
+            )))));
         let mut ui = Terminal::new(TestBackend::new(60, 20)).unwrap();
         ui.draw(|frame| {
             term.render(
@@ -2882,6 +3300,9 @@ mod tests {
                 title: term.tab_title.clone(),
                 discarded_rows: 0,
                 reported_cwd: None,
+                program_status: Default::default(),
+                clipboard: Default::default(),
+                colors: Default::default(),
             },
         )));
         term.parser
@@ -2890,10 +3311,11 @@ mod tests {
             .process(b"old error\r\none\r\ntwo\r\nthree\r\nnew error\r\nend");
         term.parser_revision.fetch_add(1, Ordering::Release);
         let recorded = Arc::new(Mutex::new(Vec::new()));
-        let original = std::mem::replace(
-            &mut term.writer,
-            Arc::new(InputWriter::capture(Box::new(Capture(recorded.clone())))),
-        );
+        let original = term
+            .writer
+            .replace(Arc::new(InputWriter::capture(Box::new(Capture(
+                recorded.clone(),
+            )))));
         app.change_desktop(crate::desktop::Desktop::Agent);
         term.assign_workspace(crate::terminal_sessions::TerminalSessions::root_key(
             dir.path(),
@@ -2994,10 +3416,11 @@ mod tests {
             .process(b"\x1b[1;1HSELECTED CODEX TEXT");
         term.selection = Some(((0, 0), (12, 0)));
         let recorded = Arc::new(Mutex::new(Vec::new()));
-        let original = std::mem::replace(
-            &mut term.writer,
-            Arc::new(InputWriter::capture(Box::new(Capture(recorded.clone())))),
-        );
+        let original = term
+            .writer
+            .replace(Arc::new(InputWriter::capture(Box::new(Capture(
+                recorded.clone(),
+            )))));
         app.change_desktop(crate::desktop::Desktop::Agent);
         term.assign_workspace(crate::terminal_sessions::TerminalSessions::root_key(
             dir.path(),
@@ -3196,6 +3619,9 @@ mod tests {
                 title: term.tab_title.clone(),
                 discarded_rows: 0,
                 reported_cwd: None,
+                program_status: Default::default(),
+                clipboard: Default::default(),
+                colors: Default::default(),
             },
         )));
         term.parser.lock().unwrap().process(b"alpha beta\r\nsecond");
@@ -3317,6 +3743,9 @@ mod tests {
                 title: term.tab_title.clone(),
                 discarded_rows: 0,
                 reported_cwd: None,
+                program_status: Default::default(),
+                clipboard: Default::default(),
+                colors: Default::default(),
             },
         )));
         {
@@ -3451,6 +3880,9 @@ mod tests {
                 title: embedded.tab_title.clone(),
                 discarded_rows: 0,
                 reported_cwd: None,
+                program_status: Default::default(),
+                clipboard: Default::default(),
+                colors: Default::default(),
             },
         );
         embedded.parser.lock().unwrap().process(b"\x1b[2J\x1b[HOLD");
@@ -3467,7 +3899,7 @@ mod tests {
             .last_complete_frame
             .as_ref()
             .unwrap()
-            .cells
+            .row(0)
             .as_ptr();
         embedded.selection = Some(((0, 0), (2, 0)));
         embedded.revision.fetch_add(1, Ordering::Release);
@@ -3478,7 +3910,7 @@ mod tests {
                 .last_complete_frame
                 .as_ref()
                 .unwrap()
-                .cells
+                .row(0)
                 .as_ptr()
         );
         assert_eq!(
@@ -3489,6 +3921,23 @@ mod tests {
             embedded.drawn_revision,
             embedded.revision.load(Ordering::Acquire)
         );
+
+        embedded.parser.lock().unwrap().process(b"\x1b[HOLD!");
+        embedded.parser_revision.fetch_add(1, Ordering::Release);
+        embedded.revision.fetch_add(1, Ordering::Release);
+        draw(&mut embedded, &mut terminal, Rect::new(0, 0, 30, 5));
+        let frame = embedded.last_complete_frame.as_ref().unwrap();
+        assert_eq!(cells, frame.row(0).as_ptr());
+        // One edited row is rebuilt in place; the other four are untouched.
+        assert_eq!(
+            frame.refresh,
+            snapshot::Refresh {
+                reused: 4,
+                moved: 0,
+                rebuilt: 1
+            }
+        );
+        assert_eq!(terminal.backend().buffer()[(3, 0)].symbol(), "!");
 
         let parser = embedded.parser.clone();
         let sync_update = embedded.sync_update.clone();
@@ -3632,6 +4081,71 @@ mod tests {
     }
 
     #[test]
+    fn terminal_dynamic_colors_recolor_existing_cells_and_respect_sync() {
+        use ratatui::{backend::TestBackend, Terminal};
+        let cwd = std::env::current_dir().unwrap();
+        let mut term =
+            EmbeddedTerminal::start(&cwd, 20, 4, Arc::new(tokio::sync::Notify::new())).unwrap();
+        term.parser = Arc::new(Mutex::new(TerminalParser::new_with_callbacks(
+            NonZeroU16::new(4).unwrap(),
+            NonZeroU16::new(20).unwrap(),
+            0,
+            TerminalCallbacks {
+                reply_writer: std::sync::Weak::new(),
+                pending: Arc::new(Mutex::new(None)),
+                title: Arc::new(Mutex::new(TabTitle::default())),
+                discarded_rows: 0,
+                reported_cwd: None,
+                program_status: Default::default(),
+                clipboard: Default::default(),
+                colors: Default::default(),
+            },
+        )));
+        // Isolate revisions and sync gate from the real child reader.
+        term.parser_revision = Arc::new(AtomicU64::new(1));
+        term.sync_update = Arc::new(AtomicBool::new(false));
+        let area = Rect::new(0, 0, 20, 4);
+        let mut ui = Terminal::new(TestBackend::new(20, 4)).unwrap();
+        let paint = |ui: &mut Terminal<TestBackend>, term: &mut EmbeddedTerminal| {
+            ui.draw(|f| term.render(f, area, Color::Reset, Color::Reset, false))
+                .unwrap();
+        };
+        let output = |term: &EmbeddedTerminal, data: &[u8]| {
+            term.parser.lock().unwrap().process(data);
+            term.parser_revision.fetch_add(1, Ordering::Release);
+        };
+        output(&term, b"\x1b[90mA\x1b[0mB\x1b[38;2;80;160;240mC\x1b[0m");
+        paint(&mut ui, &mut term);
+        assert_eq!(ui.backend().buffer()[(0, 0)].fg, Color::Indexed(8));
+        assert_eq!(ui.backend().buffer()[(1, 0)].fg, Color::Reset);
+        output(&term, b"\x1b]4;8;#82657b\x07\x1b]10;#eeeeee;#300a25\x07");
+        paint(&mut ui, &mut term);
+        let buf = ui.backend().buffer();
+        assert_eq!(buf[(0, 0)].symbol(), "A");
+        assert_eq!(buf[(0, 0)].fg, Color::Rgb(130, 101, 123));
+        assert_eq!(buf[(1, 0)].fg, Color::Rgb(238, 238, 238));
+        assert_eq!(buf[(2, 0)].fg, Color::Rgb(80, 160, 240));
+        assert_eq!(buf[(19, 3)].bg, Color::Rgb(48, 10, 37));
+        // A palette-only synchronized update must not leak into a held frame.
+        term.sync_update.store(true, Ordering::Release);
+        // Keep the frame gate genuinely active to prevent render expiry.
+        term.sync_state
+            .0
+            .lock()
+            .unwrap()
+            .gate
+            .accept(&FrameGate::START);
+        output(&term, b"\x1b]104\x07\x1b]110\x07\x1b]111\x07");
+        paint(&mut ui, &mut term);
+        assert_eq!(ui.backend().buffer()[(0, 0)].fg, Color::Rgb(130, 101, 123));
+        term.sync_update.store(false, Ordering::Release);
+        paint(&mut ui, &mut term);
+        assert_eq!(ui.backend().buffer()[(0, 0)].fg, Color::Indexed(8));
+        assert_eq!(ui.backend().buffer()[(1, 0)].fg, Color::Reset);
+        assert_eq!(ui.backend().buffer()[(19, 3)].bg, Color::Reset);
+    }
+
+    #[test]
     fn terminal_renderer_maps_real_cursor_and_respects_keyboard_ownership() {
         use ratatui::{backend::TestBackend, layout::Position, Terminal};
         let cwd = std::env::current_dir().unwrap();
@@ -3650,6 +4164,9 @@ mod tests {
                 title: embedded.tab_title.clone(),
                 discarded_rows: 0,
                 reported_cwd: None,
+                program_status: Default::default(),
+                clipboard: Default::default(),
+                colors: Default::default(),
             },
         )));
         embedded.visible = true;
@@ -3784,9 +4301,7 @@ mod tests {
         );
         let parser = terminal.parser.lock().unwrap();
         let screen = parser.screen();
-        let visible = screen
-            .rows_formatted(0, screen.size().1.get())
-            .collect::<String>();
+        let visible = screen.contents();
         assert!(
             visible.contains("19999") || visible.contains("exit"),
             "tail not rendered"

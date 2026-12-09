@@ -12,6 +12,7 @@ use tui_input::backend::crossterm::EventHandler;
 
 mod actions;
 mod controls;
+mod path_picker;
 #[cfg(test)]
 mod tests;
 
@@ -105,6 +106,7 @@ pub(super) struct ToolsState {
     history_parents: Vec<Panel>,
     search_sessions: HashMap<PathBuf, SearchSession>,
     pub pending_read: Option<JobHandle<Result<ReadReply>>>,
+    pending_picker: Option<JobHandle<Result<Vec<forge_ui::path_picker::PathEntry>>>>,
     pub pending_task: Option<JobHandle<Result<String>>>,
     pending_discard_path: Option<PathBuf>,
     pub pending_sync: Option<JobHandle<Result<String>>>,
@@ -137,6 +139,8 @@ impl ToolsState {
         }
         jobs.cancel_key("tools:read");
         self.pending_read = None;
+        jobs.cancel_key("tools:path-picker");
+        self.pending_picker = None;
     }
 
     fn cancel_file_index(&mut self, jobs: &JobScheduler) {
@@ -292,6 +296,8 @@ pub(super) enum PanelKind {
     Filters,
     Settings,
     Workspaces,
+    Sessions,
+    PathPicker(forge_ui::path_picker::PathPicker),
     Git(GitQuery),
     Lines(FileDiff),
     Prompt(PromptAction),
@@ -320,12 +326,30 @@ pub(super) enum PromptAction {
     Amend,
     Worktree,
     OpenWorkspace,
+    RenameSession(u64),
+    PasteImageFile(u64),
+    SessionGroup(u64),
+    RenameSessionGroup {
+        root: PathBuf,
+        id: u64,
+    },
+    CreateSessionGroup,
 }
 
 #[derive(Clone)]
 pub(super) enum Operation {
     Quit,
     CloseSession(u64),
+    RestartSession(u64),
+    FinishRestart {
+        original: u64,
+        replacement: u64,
+    },
+    ForgetSavedSession {
+        root: PathBuf,
+        index: usize,
+        expected: Box<embedded_terminal::RestorableTab>,
+    },
     Files(FileOperation),
     Git(GitAction),
     Stage {
@@ -353,6 +377,11 @@ pub(super) enum RowValue {
     File(PathBuf, usize),
     Git(GitItem),
     Workspace(PathBuf),
+    Session(u64),
+    SavedSession(PathBuf, usize),
+    BrowseWorkspace,
+    BrowsePath(PathBuf),
+    SelectPath(PathBuf),
     Line(usize),
 }
 #[derive(Clone)]
@@ -466,6 +495,8 @@ impl CommandMenu {
                     | Stashes
                     | Conflicts
                     | Workspaces
+                    | Sessions
+                    | PasteImageFile
                     | Worktrees
                     | Sync
             ),
@@ -475,6 +506,15 @@ impl CommandMenu {
     }
 }
 
+#[derive(Clone, Debug)]
+pub(super) enum PickerAction {
+    Browse(PathBuf),
+    EditPath,
+    ToggleHidden,
+    Open,
+    Cancel,
+}
+
 pub(super) struct Panel {
     pub(super) menu: Option<CommandMenu>,
     history_has_older: bool,
@@ -482,6 +522,9 @@ pub(super) struct Panel {
     pub title: String,
     pub input: tui_input::Input,
     pub rows: Vec<ToolRow>,
+    picker_entries: Option<Vec<forge_ui::path_picker::PathEntry>>,
+    pub picker_selected: bool,
+    pub picker_hits: Vec<(ratatui::layout::Rect, PickerAction)>,
     pub selected: usize,
     // A streamed search initially selects the first arriving hit, which may
     // later sort anywhere. Only preserve it across sorting if the user moved.
@@ -541,6 +584,11 @@ pub(super) enum Command {
     ToggleOverviewRuler,
     ToggleInlineBlame,
     CycleTerminalRestore,
+    CycleTerminalPersistence,
+    ConfigureProfiles,
+    SelectDefaultAgent,
+    CycleAgentUiLanguage,
+    CycleAgentReplyLanguage,
     ToggleTerminalHistory,
     ToggleConfirmExit,
     ToggleConfirmSessionClose,
@@ -555,6 +603,8 @@ pub(super) enum Command {
     Fetch,
     Worktrees,
     Workspaces,
+    Sessions,
+    PasteImageFile,
     AbortMerge,
     AbortCherryPick,
     AbortRevert,
@@ -659,6 +709,8 @@ const COMMANDS: &[(Command, &str)] = &[
         Command::Worktrees,
         "Worktrees: list / create / switch / remove    W",
     ),
+    (Command::Sessions, "Go to Agent session · all workspaces"),
+    (Command::PasteImageFile, "Paste image file into session…"),
     (Command::AbortMerge, "Abort merge…"),
     (Command::AbortCherryPick, "Abort cherry-pick…"),
     (Command::AbortRevert, "Abort revert…"),
@@ -726,6 +778,9 @@ impl Panel {
             title: title.into(),
             input: tui_input::Input::default(),
             rows: Vec::new(),
+            picker_entries: None,
+            picker_selected: false,
+            picker_hits: Vec::new(),
             selected: 0,
             search_selection_touched: false,
             scroll: 0,
@@ -748,6 +803,8 @@ impl Panel {
                 | PanelKind::Files
                 | PanelKind::Content
                 | PanelKind::Workspaces
+                | PanelKind::Sessions
+                | PanelKind::PathPicker(_)
                 | PanelKind::Prompt(_)
         )
     }
@@ -1184,7 +1241,9 @@ impl App {
             // The parent's read is cancelled when a child opens. If someone
             // opens a prompt while the list still says Loading, resume the
             // read on return instead of restoring a permanently empty panel.
-            let retry = parent.message == "Loading…" && parent.rows.is_empty();
+            let retry = (parent.message == "Loading…" && parent.rows.is_empty())
+                || (matches!(parent.kind, PanelKind::PathPicker(_))
+                    && parent.picker_entries.is_none());
             self.tools.panel = Some(parent);
             if retry {
                 self.reload_tools();
@@ -1220,7 +1279,9 @@ impl App {
             PanelKind::Content => "Search contents",
             PanelKind::Filters => "File filters",
             PanelKind::Settings => "Settings",
-            PanelKind::Workspaces => "Workspaces · O open folder",
+            PanelKind::Workspaces => "Workspaces",
+            PanelKind::Sessions => "Go to session",
+            PanelKind::PathPicker(_) => "Open Folder",
             PanelKind::Git(q) => match q {
                 GitQuery::History(Some(_)) | GitQuery::HistoryPage { path: Some(_), .. } => {
                     "File history"
@@ -1265,6 +1326,15 @@ impl App {
     }
 
     fn reload_tools(&mut self) {
+        if self
+            .tools
+            .panel
+            .as_ref()
+            .is_some_and(|p| matches!(p.kind, PanelKind::PathPicker(_)))
+        {
+            self.refresh_path_picker();
+            return;
+        }
         let has_git_repo = self.repo_root().is_some();
         let Some(panel) = &mut self.tools.panel else {
             return;
@@ -1292,6 +1362,101 @@ impl App {
         let kind = panel.kind.clone();
         let query = panel.input.value().to_owned();
         let regex = panel.regex;
+        if matches!(kind, PanelKind::Sessions) {
+            let query = query.to_lowercase();
+            let mut sessions: Vec<_> = self
+                .terminals
+                .inactive()
+                .iter()
+                .chain(self.terminals.active.iter())
+                .filter_map(|term| {
+                    let root = term.workspace_origin()?;
+                    let project = root
+                        .file_name()
+                        .unwrap_or(root.as_os_str())
+                        .to_string_lossy();
+                    let title = term.display_title();
+                    let status = if term.disconnected() {
+                        "Disconnected"
+                    } else if term.ended.load(Ordering::Acquire) {
+                        crate::agent_awareness::Status::Exited.label()
+                    } else if term.is_agent() {
+                        term.agent_status().label()
+                    } else {
+                        "Shell"
+                    };
+                    let group = term.sidebar_group.as_deref().unwrap_or("");
+                    let reported = term.reported_title().unwrap_or_default();
+                    let attention = if term.is_agent()
+                        && matches!(
+                            term.agent_status(),
+                            crate::agent_awareness::Status::Blocked
+                                | crate::agent_awareness::Status::Failed
+                                | crate::agent_awareness::Status::Done
+                        ) {
+                        "attention"
+                    } else {
+                        ""
+                    };
+                    let searchable = format!(
+                        "{title} {reported} {} {status} {group} {attention} {}",
+                        term.name,
+                        root.display()
+                    )
+                    .to_lowercase();
+                    if !query
+                        .split_whitespace()
+                        .all(|word| searchable.contains(word))
+                    {
+                        return None;
+                    }
+                    Some((
+                        root.to_path_buf(),
+                        term.sidebar_rank.unwrap_or(u64::MAX),
+                        term.id,
+                        ToolRow {
+                            label: format!("[{status}] {title} · {} · {project}", term.name),
+                            value: RowValue::Session(term.id),
+                        },
+                    ))
+                })
+                .collect();
+            // Stable ordering, independent of status changes and active tab.
+            sessions.sort_by(|a, b| (&a.0, a.1, a.2).cmp(&(&b.0, b.1, b.2)));
+            panel.rows = sessions.into_iter().map(|(_, _, _, row)| row).collect();
+            let root = self.files.root();
+            for (index, tab) in self.terminals.saved_tabs(root).iter().enumerate() {
+                let action = if tab.runtime_id.is_some() {
+                    "Reattach"
+                } else {
+                    "Relaunch"
+                };
+                let title = tab.session_alias.as_deref().unwrap_or(&tab.label);
+                let searchable = format!(
+                    "saved {action} {title} {} {} {}",
+                    tab.profile_id.as_deref().unwrap_or(""),
+                    tab.sidebar_group.as_deref().unwrap_or(""),
+                    root.display()
+                )
+                .to_lowercase();
+                if query
+                    .split_whitespace()
+                    .all(|word| searchable.contains(word))
+                {
+                    panel.rows.push(ToolRow {
+                        label: format!("[Saved · {action}] {title}"),
+                        value: RowValue::SavedSession(root.to_path_buf(), index),
+                    });
+                }
+            }
+            panel.message = if panel.rows.is_empty() {
+                "No matching sessions".into()
+            } else {
+                String::new()
+            };
+            panel.detail = "Search title, profile, group or status (including saved) · Enter open · Esc cancel".into();
+            return;
+        }
         if matches!(kind, PanelKind::Workspaces) {
             let mut recent = vec![self.files.root().to_path_buf()];
             recent.extend(self.config.recent_workspaces.iter().cloned());
@@ -1314,14 +1479,19 @@ impl App {
                     value: RowValue::Workspace(path),
                 })
                 .collect();
-            panel.message = if panel.rows.is_empty() {
-                "No matching recent directories · press O to open a folder".into()
-            } else {
-                String::new()
-            };
-            panel.detail = "Enter switch · O open any directory · type to filter
-Git Worktrees are managed separately with W."
-                .into();
+            panel.rows.insert(
+                0,
+                ToolRow {
+                    label: "+  Open Folder…".into(),
+                    value: RowValue::BrowseWorkspace,
+                },
+            );
+            // A typed recent-workspace query should still open its first match.
+            if !query.is_empty() && panel.rows.len() > 1 {
+                panel.select_row(1);
+            }
+            panel.message.clear();
+            panel.detail = "Enter open/switch · O browse folders · type to filter".into();
             return;
         }
         if matches!(kind, PanelKind::Settings) {
@@ -1416,6 +1586,64 @@ Git Worktrees are managed separately with W."
                         }
                     ),
                     value: RowValue::Command(Command::ToggleUnstagedGutter),
+                },
+                ToolRow {
+                    label: format!(
+                        "{} [{}]",
+                        self.config.ui_language.pick(
+                            "Agent UI language",
+                            "Agent 界面语言",
+                            "Agent 表示言語",
+                            "Langue de l’interface Agent"
+                        ),
+                        self.config.ui_language.label()
+                    ),
+                    value: RowValue::Command(Command::CycleAgentUiLanguage),
+                },
+                ToolRow {
+                    label: format!(
+                        "{} [{}]",
+                        self.config.ui_language.pick(
+                            "Agent reply language",
+                            "Agent 回答语言",
+                            "Agent の回答言語",
+                            "Langue des réponses Agent"
+                        ),
+                        self.config.terminal.agent_response_language.label()
+                    ),
+                    value: RowValue::Command(Command::CycleAgentReplyLanguage),
+                },
+                ToolRow {
+                    label: format!(
+                        "{} [{}]",
+                        self.config.ui_language.pick(
+                            "Default Agent",
+                            "默认 Agent",
+                            "既定 Agent",
+                            "Agent par défaut"
+                        ),
+                        self.config
+                            .terminal
+                            .default_agent_profile
+                            .as_deref()
+                            .unwrap_or("Not set")
+                    ),
+                    value: RowValue::Command(Command::SelectDefaultAgent),
+                },
+                ToolRow {
+                    label: "Configure Agent / Shell profiles… [Open]".into(),
+                    value: RowValue::Command(Command::ConfigureProfiles),
+                },
+                ToolRow {
+                    label: format!(
+                        "Keep sessions in background [{}]",
+                        if cfg!(unix) {
+                            self.config.terminal_persistence.label()
+                        } else {
+                            "Unavailable"
+                        }
+                    ),
+                    value: RowValue::Command(Command::CycleTerminalPersistence),
                 },
                 ToolRow {
                     label: format!(
@@ -1754,17 +1982,24 @@ Git Worktrees are managed separately with W."
         }
         self.cancel_pointer_capture();
         if self.config.confirm_exit {
-            let count = self
+            let (keep, stop) = self
                 .terminals
                 .active
                 .iter()
                 .chain(self.terminals.inactive().iter())
                 .filter(|t| !t.ended.load(std::sync::atomic::Ordering::Acquire))
-                .count();
-            let detail = if count == 0 {
-                "Close Forge?".into()
-            } else {
-                format!("Close Forge? {count} live terminal session(s) will be stopped. Running agents or commands may be interrupted.")
+                .fold((0usize, 0usize), |(keep, stop), t| {
+                    if t.persistent_id().is_some() {
+                        (keep + 1, stop)
+                    } else {
+                        (keep, stop + 1)
+                    }
+                });
+            let detail = match (keep, stop) {
+                (0,0) => "Close Forge?".into(),
+                (keep,0) => format!("Close Forge? {keep} live session(s) will keep running in the background. Reopen Agent to reconnect."),
+                (0,stop) => format!("Close Forge? {stop} live terminal session(s) will be stopped. Running agents or commands may be interrupted."),
+                (keep,stop) => format!("Close Forge? {keep} session(s) will keep running in the background; {stop} local session(s) will stop."),
             };
             self.confirm(Operation::Quit, detail, None);
         } else {
@@ -1782,6 +2017,10 @@ Git Worktrees are managed separately with W."
         // requested it. On Esc, restore that exact page and its draft.
         let title = if matches!(&operation, Operation::Quit) {
             "Exit Forge"
+        } else if matches!(&operation, Operation::FinishRestart { .. }) {
+            "Confirm replacement"
+        } else if matches!(&operation, Operation::RestartSession(_)) {
+            "Restart session"
         } else if matches!(&operation, Operation::CloseSession(_)) {
             "Close session"
         } else if matches!(&operation, Operation::Files(FileOperation::Trash(_))) {
@@ -1801,6 +2040,7 @@ Git Worktrees are managed separately with W."
     }
 
     pub(super) fn poll_tools(&mut self) {
+        self.poll_path_picker();
         self.request_search_context();
         if let Some((_, result)) =
             pending_request::take_ready(&mut self.tools.pending_context, JobHandle::try_join)
@@ -2049,6 +2289,9 @@ Git Worktrees are managed separately with W."
     }
 
     pub(super) fn handle_tools_mouse(&mut self, mouse: MouseEvent) {
+        if self.handle_path_picker_mouse(mouse) {
+            return;
+        }
         let Some(panel) = &mut self.tools.panel else {
             return;
         };

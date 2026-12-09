@@ -411,6 +411,9 @@ mod tests {
                 title: Arc::new(Mutex::new(TabTitle::default())),
                 discarded_rows: 0,
                 reported_cwd: None,
+                program_status: Default::default(),
+                clipboard: Default::default(),
+                colors: Default::default(),
             },
         )
     }
