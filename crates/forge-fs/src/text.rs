@@ -14,6 +14,7 @@ pub struct TextDocument {
     root: PathBuf,
     target: PathBuf,
     original: Vec<u8>,
+    new_file: bool,
     crlf: bool,
 }
 
@@ -60,7 +61,36 @@ pub fn load(root: &Path, path: &Path) -> Result<TextDocument> {
         root,
         target,
         original,
+        new_file: false,
         crlf,
+    })
+}
+
+impl TextDocument {
+    pub fn is_new(&self) -> bool {
+        self.new_file
+    }
+}
+
+/// Prepare a draft without creating anything until the first explicit save.
+pub fn new_document(root: &Path, path: &Path) -> Result<TextDocument> {
+    let root = root.canonicalize()?;
+    let path = super::workspace::checked_path(&root, path)?;
+    let parent = path.parent().context("File has no parent")?;
+    anyhow::ensure!(parent.is_dir(), "Parent directory does not exist");
+    match fs::symlink_metadata(&path) {
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => return Err(error.into()),
+        Ok(_) => bail!("File already exists; reopen it before editing"),
+    }
+    Ok(TextDocument {
+        root,
+        target: path.clone(),
+        path,
+        text: String::new(),
+        original: Vec::new(),
+        new_file: true,
+        crlf: false,
     })
 }
 
@@ -72,6 +102,28 @@ pub fn save(mut document: TextDocument, text: String) -> Result<TextDocument> {
     };
     if bytes.len() > MAX_TEXT_BYTES {
         bail!("Text exceeds the editor's 2 MiB limit");
+    }
+    if document.new_file {
+        let path = super::workspace::checked_path(&document.root, &document.path)?;
+        anyhow::ensure!(
+            path == document.target,
+            "File target changed on disk. Draft retained"
+        );
+        let parent = path.parent().context("File has no parent")?;
+        let mut temp = tempfile::NamedTempFile::new_in(parent)?;
+        temp.write_all(&bytes)?;
+        temp.as_file().sync_all()?;
+        anyhow::ensure!(
+            super::workspace::checked_path(&document.root, &document.path)? == path,
+            "File target changed on disk during save. Draft retained"
+        );
+        temp.persist_noclobber(&path)
+            .map_err(|e| e.error)
+            .context("Cannot create file without overwriting an existing file. Draft retained")?;
+        document.original = bytes;
+        document.text = text;
+        document.new_file = false;
+        return Ok(document);
     }
     if target(&document.root, &document.path)? != document.target {
         bail!("File target changed on disk. Draft retained; reopen the file before saving");
@@ -101,6 +153,24 @@ pub fn save(mut document: TextDocument, text: String) -> Result<TextDocument> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn new_document_is_deferred_and_saves_without_overwriting() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("new.json");
+        let draft = new_document(root.path(), &path).unwrap();
+        assert!(draft.is_new());
+        assert!(!path.exists());
+        fs::write(&path, "external").unwrap();
+        assert!(save(draft.clone(), "draft".into()).is_err());
+        assert_eq!(fs::read_to_string(&path).unwrap(), "external");
+        fs::remove_file(&path).unwrap();
+        let saved = save(draft, "draft".into()).unwrap();
+        assert!(!saved.is_new());
+        assert_eq!(fs::read_to_string(&path).unwrap(), "draft");
+        save(saved, "next".into()).unwrap();
+        assert_eq!(fs::read_to_string(&path).unwrap(), "next");
+    }
 
     #[test]
     fn saves_unicode_crlf_without_adding_final_newline_and_preserves_permissions() {

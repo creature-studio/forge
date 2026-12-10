@@ -10,6 +10,10 @@ struct Cli {
     #[command(subcommand)]
     command: Option<Command>,
 
+    /// Open a directory as a workspace or edit a text file (create on save if absent).
+    #[arg(value_name = "PATH", conflicts_with = "demo_colors")]
+    path: Option<std::path::PathBuf>,
+
     /// Force named 16-color VGA palette (default; works on basic GNOME Terminal).
     #[arg(long)]
     force_ansi16: bool,
@@ -59,10 +63,53 @@ fn main() -> anyhow::Result<()> {
             Command::RuntimeHost { directory } => forge_runtime::launcher::run_host(directory),
         };
     }
-    forge_app::run_with_options(forge_app::RunOptions {
+    let options = forge_app::RunOptions {
         force_truecolor: cli.force_truecolor,
         force_ansi256: cli.force_ansi256,
         force_ansi16: cli.force_ansi16,
         demo_colors: cli.demo_colors,
-    })
+    };
+    match cli.path {
+        Some(path) => forge_app::run_open_path(options, path),
+        None => forge_app::run_with_options(options),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::path::Path;
+
+    #[test]
+    fn file_argument_accepts_spaces_and_dash_prefixed_paths() {
+        let cli =
+            Cli::try_parse_from(["forge", "--force-ansi256", "settings dir/app.json"]).unwrap();
+        assert_eq!(
+            cli.path.as_deref(),
+            Some(Path::new("settings dir/app.json"))
+        );
+        assert!(cli.force_ansi256);
+        assert!(cli.command.is_none());
+
+        let cli = Cli::try_parse_from(["forge", "--", "-options.json"]).unwrap();
+        assert_eq!(cli.path.as_deref(), Some(Path::new("-options.json")));
+    }
+
+    #[test]
+    fn existing_commands_keep_precedence() {
+        let cli = Cli::try_parse_from(["forge", "update", "--check"]).unwrap();
+        assert!(matches!(
+            cli.command,
+            Some(Command::Update { check: true, .. })
+        ));
+        assert!(cli.path.is_none());
+        let cli = Cli::try_parse_from(["forge", "runtime", "status"]).unwrap();
+        assert!(matches!(
+            cli.command,
+            Some(Command::Runtime {
+                command: runtime::RuntimeCommand::Status
+            })
+        ));
+        assert!(Cli::try_parse_from(["forge", "a.json", "b.json"]).is_err());
+    }
 }

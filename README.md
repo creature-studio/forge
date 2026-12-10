@@ -10,6 +10,39 @@ Forge TUI by Creature Studio (`creature-studio/forge`) is an open-source termina
 
 *29-second recording of a real Forge terminal session: browse, search, review a diff, stage a change, and run tests. [View full-resolution screenshots](https://forge.runs-on.dev/en/#features).*
 
+Open a directory with `forge .` or `forge /path/to/project` (explicit paths
+are respected even inside a Git repository). With no argument, Forge keeps
+its usual current-directory/Git-root discovery.
+
+Run `forge settings.json` to open the full-screen standalone text editor;
+quote paths with spaces. A missing file with an existing parent directory
+is created only on save. **Ctrl+S** saves, **Ctrl+Q** or **Esc** closes,
+and **Ctrl+O** opens the parent workspace while preserving the editing buffer.
+Use `forge -- update` for a path that shares a name with a subcommand.
+
+## Terminal diagnostics
+
+For a terminal rendering bug, start a separate Forge instance with
+`FORGE_PTY_TRACE=agy forge /path/to/project` (replace `agy` with the exact
+terminal profile ID or executable basename). The capture is off by default,
+and only newly launched matching native PTY sessions are recorded. Set
+Terminal persistence to **Off** in the diagnostic instance; attached
+persistent sessions are not captured by this mode.
+
+Each matching session writes a private `forge-pty-*.jsonl` file in the
+system temporary directory (`TMPDIR` or `/tmp` on Unix). Events include
+the original PTY output bytes (Base64), resize geometry, committed VT screen
+text, incremental snapshot rows and final terminal-pane buffer rows, linked
+by parser revision and elapsed time. The 32 MiB per-session cap and bounded
+nonblocking queue keep diagnostic writes out of the rendering path; dropped
+events and the size limit are marked. An abrupt exit may leave an incomplete
+final record or omit the end marker.
+
+Capture is intended for short reproductions. Input events are not logged,
+but terminal output can contain echoed commands, source code, and secrets.
+Review the trace locally before sharing it, and delete it when finished.
+Do not replay raw bytes directly into a live terminal.
+
 ## Why Forge?
 
 When working over SSH, in tmux, or in a local terminal, switching between a file manager, editor, and Git client interrupts your flow. Forge keeps files, Git changes, source search and shell sessions in one workspace so you can follow a project task without repeatedly switching tools.

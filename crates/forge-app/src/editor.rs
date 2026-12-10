@@ -1223,6 +1223,10 @@ fn word_end(line: &str, col: usize) -> usize {
 }
 
 impl App {
+    pub(super) fn open_standalone_editor(&mut self, document: text::TextDocument) {
+        self.editing.view = Some(TextEditor::new(document, 1));
+    }
+
     pub(super) fn open_text_editor(&mut self, path: PathBuf, line: usize) {
         let conflict = self.scm.status().as_ref().is_some_and(|status| {
             status.entries.iter().any(|(relative, kind)| {
@@ -1303,6 +1307,9 @@ impl App {
         self.editing.pending_load = None;
         self.editing.view = None;
         self.editing.terminal_config = false;
+        if self.standalone_editor {
+            self.session.should_quit = true;
+        }
         if let Some(focus) = self.editing.return_focus.take() {
             self.session.focus = focus;
         }
@@ -1314,7 +1321,7 @@ impl App {
         let Some(view) = &mut self.editing.view else {
             return;
         };
-        if !view.dirty() {
+        if !view.dirty() && !view.document.is_new() {
             view.confirm_close = false;
             view.message = "Saved".into();
             if close {
@@ -1356,7 +1363,7 @@ impl App {
                     }
                     Err(error) => self.session.status = error,
                 }
-            } else {
+            } else if !self.standalone_editor {
                 self.on_workspace_change(workspace_changes::WorkspaceChange::FileSaved {
                     path: saved.path,
                 });
@@ -1434,6 +1441,10 @@ impl App {
                 KeyCode::Enter | KeyCode::Esc => view.confirm_close = false,
                 _ => {}
             }
+            return;
+        }
+        if self.standalone_editor && ctrl && key.code == KeyCode::Char('o') {
+            self.open_editor_workspace();
             return;
         }
         if ctrl && key.code == KeyCode::Char('f') {
@@ -1834,6 +1845,11 @@ pub(super) fn draw_editor(frame: &mut Frame<'_>, area: Rect, app: &mut App, p: P
     frame.render_widget(Clear, area);
     let saving = app.editing.saving();
     let binding_help = app.keys.editor_help();
+    let binding_help = if app.standalone_editor {
+        format!("Ctrl+Q Quit · Ctrl+O Workspace · {binding_help}")
+    } else {
+        binding_help
+    };
     let close_help = format!(
         "Unsaved · Enter/Esc Keep editing · {} Save & close · D Discard & close",
         app.keys.action_key("save")

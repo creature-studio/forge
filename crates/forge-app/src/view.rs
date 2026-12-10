@@ -409,6 +409,10 @@ pub fn Workspace(props: &mut WorkspaceProps, mut hooks: Hooks) -> impl Into<AnyE
     // and even if watcher initialization fails.
     let freshness_app = app;
     hooks.use_future(async move {
+        let mut enabled = freshness_app.read().workspace_enabled.subscribe();
+        if enabled.wait_for(|enabled| *enabled).await.is_err() {
+            return;
+        }
         loop {
             tokio::time::sleep(Duration::from_secs(1)).await;
             if freshness_app.read().periodic_git_status_due(Instant::now()) {
@@ -423,6 +427,8 @@ pub fn Workspace(props: &mut WorkspaceProps, mut hooks: Hooks) -> impl Into<AnyE
     // own shallow watch so stage/branch changes still refresh.
     let observed_app = app;
     hooks.use_future(async move {
+        let mut enabled = observed_app.read().workspace_enabled.subscribe();
+        if enabled.wait_for(|enabled| *enabled).await.is_err() { return; }
         use notify::{RecursiveMode, Watcher};
         use std::collections::HashSet;
         let (mailbox, mut receiver) = super::auto_refresh::WatchMailbox::new(256);
@@ -674,6 +680,10 @@ pub fn Workspace(props: &mut WorkspaceProps, mut hooks: Hooks) -> impl Into<AnyE
         }
     }
     let model = app.read();
+    // A standalone save-and-close can finish asynchronously without another key.
+    if model.standalone_editor && model.session.should_quit {
+        editor_exit();
+    }
     // The kit renders once more before processing a requested exit. Restore
     // keyboard flags while the alternate screen is still active, including
     // external-editor handoffs. Test harnesses have no keyboard controller.
@@ -696,6 +706,7 @@ pub fn Workspace(props: &mut WorkspaceProps, mut hooks: Hooks) -> impl Into<AnyE
     let help_open = model.session.help_open;
     let tools_open = model.tools.panel.is_some();
     let editing_open = model.editing.active();
+    let standalone_editor = model.standalone_editor;
     let keys_open = model.keys.open;
     let blame_open = model.blame.popup.is_some();
     let focus = model.session.focus;
@@ -771,7 +782,9 @@ pub fn Workspace(props: &mut WorkspaceProps, mut hooks: Hooks) -> impl Into<AnyE
     element!(PaletteProvider(palette: palette) {
         ContextProvider(value: Context::owned(app)) {
             View(flex_direction: Direction::Vertical) {
-                if agent_desktop {
+                if standalone_editor {
+                    if editing_open { TextEditor() }
+                } else if agent_desktop {
                     View(height: Constraint::Length(1)) {
                         NativePane(kind: PaneKind::Header)
                     }
@@ -875,7 +888,7 @@ pub fn Workspace(props: &mut WorkspaceProps, mut hooks: Hooks) -> impl Into<AnyE
                     Tools()
                 }
             }
-            if editing_open && !keys_open {
+            if editing_open && !keys_open && !standalone_editor {
                 Modal(open: true, width: Constraint::Percentage(96), height: Constraint::Percentage(94)) {
                     TextEditor()
                 }

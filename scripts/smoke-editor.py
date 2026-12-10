@@ -14,14 +14,21 @@ import struct
 
 parser = argparse.ArgumentParser(description=__doc__)
 parser.add_argument('--binary', type=Path, default=Path(__file__).resolve().parents[1] / 'target/debug/forge')
-BINARY = parser.parse_args().binary.resolve()
+parser.add_argument('--open-file', action='store_true', help='Launch the editor directly with a file argument')
+args = parser.parse_args()
+BINARY = args.binary.resolve()
 with tempfile.TemporaryDirectory(prefix='forge-editor-') as directory:
-    path = Path(directory) / 'a.txt'
+    if args.open_file:
+        path = Path(directory) / 'config folder' / 'settings with spaces.json'
+        path.parent.mkdir()
+    else:
+        path = Path(directory) / 'a.txt'
     path.write_text('alpha\nbeta\n')
     pid, master = pty.fork()
     if pid == 0:
         os.chdir(directory)
-        os.execve(str(BINARY), [str(BINARY)], {**os.environ, 'TERM': 'xterm-256color', 'DISPLAY': '', 'WAYLAND_DISPLAY': ''})
+        command = [str(BINARY), str(path.relative_to(directory))] if args.open_file else [str(BINARY)]
+        os.execve(str(BINARY), command, {**os.environ, 'TERM': 'xterm-256color', 'DISPLAY': '', 'WAYLAND_DISPLAY': '', 'FORGE_HOME': str(Path(directory) / '.forge')})
     fcntl.ioctl(master, termios.TIOCSWINSZ, struct.pack('HHHH', 30, 120, 0, 0))
     transcript = bytearray()
     def drain(seconds=.3):
@@ -57,7 +64,8 @@ with tempfile.TemporaryDirectory(prefix='forge-editor-') as directory:
         while b'\x1b[?2004h' not in transcript and time.monotonic() < deadline:
             drain(.15)
         assert b'\x1b[?2004h' in transcript, 'Forge did not enable bracketed paste; terminal paste will arrive as individual keys'
-        send(b'\x05')
+        if not args.open_file:
+            send(b'\x05')
         drain(.5)
         assert b'Copy selection / line' in transcript, 'editor did not load'
         # Editor input deliberately avoids a redundant reactive repaint. Modal
@@ -99,10 +107,19 @@ with tempfile.TemporaryDirectory(prefix='forge-editor-') as directory:
         send(b'\x19')  # Ctrl-Y redoes the entire paste.
         send(b'\x13')
         wait_file(replacement.replace('\r\n', '\n'))
-        send(b'\x1b')
-        os.write(master, b'q')
+        if args.open_file:
+            os.write(master, b'\x11')  # Standalone editor quits directly.
+        else:
+            send(b'\x1b')
+            os.write(master, b'\x11')  # Workspace Ctrl+Q.
         drain(.5)
         result = os.waitpid(pid, os.WNOHANG)
+        if result[0] == 0:
+            os.write(master, b'\r')  # Confirm exit when enabled.
+            deadline = time.monotonic() + 4
+            while result[0] == 0 and time.monotonic() < deadline:
+                drain(.15)
+                result = os.waitpid(pid, os.WNOHANG)
         assert result[0] == pid and os.waitstatus_to_exitcode(result[1]) == 0, result
         pid = 0
         assert transcript.rfind(b'\x1b[?2004l') > transcript.rfind(b'\x1b[?2004h'), 'bracketed paste was not disabled on exit'

@@ -501,6 +501,7 @@ fn attach_at(
             read_notify.notify_one();
         })?;
     Ok(EmbeddedTerminal {
+        trace: None,
         id: NEXT_TERMINAL_ID.fetch_add(1, Ordering::Relaxed),
         visible: true,
         focused: true,

@@ -221,6 +221,8 @@ enum TerminalTabAction {
 }
 
 struct App {
+    standalone_editor: bool,
+    workspace_enabled: tokio::sync::watch::Sender<bool>,
     services: Services,
     config: Config,
     files: FilesState,
@@ -312,6 +314,53 @@ pub fn run() -> Result<()> {
 
 /// Run the forge TUI with explicit color-mode overrides.
 pub fn run_with_options(opts: RunOptions) -> Result<()> {
+    run_with_target(opts, None)
+}
+
+/// Explicit startup target, resolved before entering the alternate screen.
+enum LaunchTarget {
+    Workspace(PathBuf),
+    File(forge_fs::text::TextDocument),
+}
+
+fn resolve_launch_target(path: PathBuf) -> Result<LaunchTarget> {
+    match std::fs::symlink_metadata(&path) {
+        Ok(_) => {
+            let resolved = path
+                .canonicalize()
+                .with_context(|| format!("Cannot open {}", path.display()))?;
+            if resolved.is_dir() {
+                return Ok(LaunchTarget::Workspace(resolved));
+            }
+            anyhow::ensure!(resolved.is_file(), "Not a regular file: {}", path.display());
+            let parent = resolved.parent().context("File has no parent directory")?;
+            Ok(LaunchTarget::File(forge_fs::text::load(parent, &resolved)?))
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            let name = path.file_name().context("Missing file name")?;
+            let parent = path
+                .parent()
+                .filter(|p| !p.as_os_str().is_empty())
+                .unwrap_or_else(|| std::path::Path::new("."));
+            let root = parent
+                .canonicalize()
+                .with_context(|| format!("Cannot open parent directory {}", parent.display()))?;
+            anyhow::ensure!(root.is_dir(), "Not a directory: {}", root.display());
+            Ok(LaunchTarget::File(forge_fs::text::new_document(
+                &root,
+                &root.join(name),
+            )?))
+        }
+        Err(error) => Err(error).with_context(|| format!("Cannot open {}", path.display())),
+    }
+}
+
+/// Open an explicit directory or text file.
+pub fn run_open_path(opts: RunOptions, path: PathBuf) -> Result<()> {
+    run_with_target(opts, Some(resolve_launch_target(path)?))
+}
+
+fn run_with_target(opts: RunOptions, target: Option<LaunchTarget>) -> Result<()> {
     ensure_usable_term();
     let mode = resolve_color_mode(opts);
     apply_color_mode(mode);
@@ -336,7 +385,7 @@ pub fn run_with_options(opts: RunOptions) -> Result<()> {
         .enable_all()
         .build()
         .context("failed to build tokio runtime")?;
-    rt.block_on(run_async(mode))
+    rt.block_on(run_async(mode, target))
 }
 
 /// Tokio workers for the async I/O and the TUI loop.
@@ -473,19 +522,36 @@ fn demo_colors(mode: ColorMode) -> Result<()> {
 }
 
 fn create_workspace(color_mode: ColorMode) -> App {
-    let mut app = create_workspace_at(
+    create_persistent_workspace(
         color_mode,
         std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")),
-    );
+    )
+}
+
+fn create_persistent_workspace(color_mode: ColorMode, cwd: PathBuf) -> App {
+    let mut app = create_workspace_at(color_mode, cwd);
+    restore_persistent_workspace(&mut app);
+    app
+}
+
+fn restore_persistent_workspace(app: &mut App) {
     if !cfg!(test) {
         app.workspace_storage = workspace_storage::Store::user();
         app.restore_workspace_state();
         // Saved terminals remain dormant until an explicit Agent/session action.
     }
-    app
 }
 
 fn create_workspace_at(color_mode: ColorMode, cwd: PathBuf) -> App {
+    let tree_root = GitService::new().find_repo_root(&cwd).unwrap_or(cwd);
+    create_workspace_model(color_mode, tree_root, false)
+}
+
+fn create_workspace_model(
+    color_mode: ColorMode,
+    tree_root: PathBuf,
+    standalone_editor: bool,
+) -> App {
     // Unit-test fixtures must not inherit user settings or launch retained PTYs.
     let (config, config_warning) = if cfg!(test) {
         (Config::default(), None)
@@ -496,9 +562,9 @@ fn create_workspace_at(color_mode: ColorMode, cwd: PathBuf) -> App {
         }
     };
     let git = GitService::new();
-    let tree_root = git.find_repo_root(&cwd).unwrap_or_else(|| cwd.clone());
-
     let mut app = App {
+        standalone_editor,
+        workspace_enabled: tokio::sync::watch::channel(!standalone_editor).0,
         services: Services {
             jobs: JobScheduler::new(),
             fs: FsService::new(),
@@ -569,10 +635,27 @@ fn create_workspace_at(color_mode: ColorMode, cwd: PathBuf) -> App {
     };
     app.history.set_flat_files(app.config.history_flat_files);
     app.workspace_filter.show_hidden = app.config.show_hidden_files;
-    app.initialize_workspace_listing();
-    app.request_status();
+    if !standalone_editor {
+        app.initialize_workspace_listing();
+        app.request_status();
+    }
 
     app
+}
+
+impl App {
+    fn open_editor_workspace(&mut self) {
+        if !self.standalone_editor {
+            return;
+        }
+        // Keep the live editor and its undo history. Activate the parent
+        // directory's workspace services only on explicit user request.
+        self.standalone_editor = false;
+        self.initialize_workspace_listing();
+        self.request_status();
+        restore_persistent_workspace(self);
+        self.workspace_enabled.send_replace(true);
+    }
 }
 
 /// Negotiate unambiguous modifier input on the outer terminal, not the child PTY.
@@ -634,7 +717,7 @@ impl KeyboardEnhancement {
     }
 }
 
-async fn run_async(color_mode: ColorMode) -> Result<()> {
+async fn run_async(color_mode: ColorMode, target: Option<LaunchTarget>) -> Result<()> {
     struct RestoreTerminal;
     impl Drop for RestoreTerminal {
         fn drop(&mut self) {
@@ -659,7 +742,24 @@ async fn run_async(color_mode: ColorMode) -> Result<()> {
         "keyboard enhancement: unavailable"
     });
     let handoff = std::sync::Arc::new(std::sync::Mutex::new(None));
-    let mut initial = None;
+    let mut initial = match target {
+        Some(LaunchTarget::Workspace(root)) => {
+            let mut app = create_workspace_model(color_mode, root, false);
+            restore_persistent_workspace(&mut app);
+            Some(app)
+        }
+        Some(LaunchTarget::File(document)) => {
+            let root = document
+                .path
+                .parent()
+                .context("File has no parent directory")?
+                .to_path_buf();
+            let mut app = create_workspace_model(color_mode, root, true);
+            app.open_standalone_editor(document);
+            Some(app)
+        }
+        None => None,
+    };
     loop {
         // Receive actual paste events from the outer terminal. Without
         // DECSET 2004, terminal paste may arrive as hundreds of individual

@@ -1388,7 +1388,7 @@ impl App {
     }
 
     pub(super) fn handle_key(&mut self, key: KeyEvent) {
-        if key.modifiers == (KeyModifiers::ALT | KeyModifiers::SHIFT) {
+        if !self.standalone_editor && key.modifiers == (KeyModifiers::ALT | KeyModifiers::SHIFT) {
             let target = match key.code {
                 KeyCode::Left | KeyCode::Char('1' | '!') => Some(desktop::Desktop::Files),
                 KeyCode::Right | KeyCode::Char('2' | '@') => Some(desktop::Desktop::Agent),

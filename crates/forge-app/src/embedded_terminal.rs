@@ -40,6 +40,7 @@ mod search;
 mod selection;
 pub(crate) mod shell;
 mod snapshot;
+mod trace;
 use input::InputWriter;
 use protocol::InputProtocol;
 
@@ -312,6 +313,7 @@ impl TerminalChild {
 }
 
 pub struct EmbeddedTerminal {
+    trace: Option<trace::Trace>,
     pub id: u64,
     visible: bool,
     focused: bool,
@@ -572,6 +574,8 @@ impl EmbeddedTerminal {
         let read_sync_state = sync_state.clone();
         let ended = Arc::new(AtomicBool::new(false));
         let read_ended = ended.clone();
+        let trace = trace::Trace::open(profile, cols, rows);
+        let read_trace = trace.clone();
         std::thread::Builder::new()
             .name("forge-pty-read".into())
             .spawn(move || {
@@ -616,7 +620,11 @@ impl EmbeddedTerminal {
                             break;
                         };
                         protocol.output(&mut parser, foreground, &bytes[..n]);
-                        read_parser_revision.fetch_add(1, Ordering::Release);
+                        let parsed_revision =
+                            read_parser_revision.fetch_add(1, Ordering::Release) + 1;
+                        if let Some(trace) = &read_trace {
+                            trace.raw(&bytes[..n], parsed_revision);
+                        }
                         if active && !watchdog_started {
                             watchdog_started = true;
                             spawn_sync_watchdog(
@@ -651,6 +659,7 @@ impl EmbeddedTerminal {
                 read_notify.notify_one();
             })?;
         Ok(Self {
+            trace,
             id: NEXT_TERMINAL_ID.fetch_add(1, Ordering::Relaxed),
             visible: true,
             focused: true,
@@ -919,7 +928,10 @@ impl EmbeddedTerminal {
                         NonZeroU16::new(new_size.1).unwrap(),
                         NonZeroU16::new(new_size.0).unwrap(),
                     );
-                    self.parser_revision.fetch_add(1, Ordering::Release);
+                    let revision = self.parser_revision.fetch_add(1, Ordering::Release) + 1;
+                    if let Some(trace) = &self.trace {
+                        trace.resize(new_size.0, new_size.1, revision);
+                    }
                 }
             }
             self.size = new_size;
@@ -1822,6 +1834,9 @@ impl EmbeddedTerminal {
             });
             if !waiting_for_frame && need_snapshot {
                 let screen = parser.screen();
+                if let Some(trace) = &self.trace {
+                    trace.parsed(screen, parser_revision);
+                }
                 // Only rows whose vt100 identity changed are copied from the
                 // parser; the rest keep their committed cells. Resize
                 // allocates only for the new geometry.
@@ -2061,6 +2076,9 @@ impl EmbeddedTerminal {
                     .style(Style::default().fg(Color::Black).bg(Color::LightCyan)),
                 bar,
             );
+        }
+        if let Some(trace) = &self.trace {
+            trace.rendered(snapshot, frame, area);
         }
         self.drawn_revision = snapshot.revision;
     }
