@@ -1,5 +1,25 @@
 # Changelog
 
+## [0.7.1] - 2026-12-09
+
+### Added
+- Open an explicit directory as a workspace or a single text file in the standalone editor; save a new file without creating it prematurely.
+- Opt-in PTY diagnostics for native, non-retained sessions, with bounded local traces of raw output, parsed screen and painted cells.
+- Reproducible performance benchmarks and a cumulative performance audit in docs/performance.md and docs/performance-audit.md.
+
+### Improved
+- Index Git status, filtered file trees and SCM navigation to avoid repeated scans in large repositories.
+- Reuse Agent screen evidence and terminal row digests when content has not changed.
+- Streamline terminal cell painting, printable ASCII parsing and Unix ANSI output batching.
+- Share adjacent identical immutable history rows without reducing logical history capacity or changing checkpoint format.
+- Refresh actual PTY interaction tests for the separate Files and Agent desktops, search and sticky navigation.
+
+### Performance and compatibility notes
+- Local synthetic end-to-end comparisons against the pre-optimization baseline measured about 106x faster file filtering in an 8,000-file fixture and 58.7% less Forge frontend CPU time in a four-hidden-session fixture. These are workload-specific results, not whole-application speedups.
+- Adjacent history sharing trades some sustained parsing throughput for substantial memory savings on repetitive history; distinct lines do not receive the same savings.
+- The ANSI batching patch applies to non-Windows targets; native Windows output remains unchanged. PTY diagnostic logs may contain sensitive terminal output and are disabled by default.
+- Linux Release and Windows GNU cross-compilation checks passed. Native Windows/macOS UI, real Agent mixed workloads and Remotode network performance remain unverified.
+
 ## [0.7.0] - 2026-12-08
 
 ### Added
