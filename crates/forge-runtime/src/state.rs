@@ -261,8 +261,16 @@ impl Archive {
             history_epoch: self.history_epoch,
             protocol: self.info.protocol.clone(),
             gate: crate::sync_gate::FrameGate::restore(self.info.gate),
+            row_digests: RowDigestCache::default(),
         })
     }
+}
+// Bounded cache of digests, not encoded frame copies. Stamps are global
+// content identities; width also affects encoding for partially filled rows.
+#[derive(Default)]
+struct RowDigestCache {
+    width: u16,
+    rows: Vec<(u64, String)>,
 }
 pub(crate) struct Terminal {
     parser: vt100::Parser<Callbacks>,
@@ -270,6 +278,7 @@ pub(crate) struct Terminal {
     history_epoch: u64,
     protocol: crate::protocol::InputProtocol,
     gate: crate::sync_gate::FrameGate,
+    row_digests: RowDigestCache,
 }
 impl Terminal {
     pub(crate) fn new(rows: u16, cols: u16, input: SyncSender<crate::InputPacket>) -> Self {
@@ -292,6 +301,7 @@ impl Terminal {
             history_epoch: 1,
             protocol: crate::protocol::InputProtocol::default(),
             gate: crate::sync_gate::FrameGate::default(),
+            row_digests: RowDigestCache::default(),
         }
     }
     pub(crate) fn set_colors(&mut self, colors: crate::terminal_colors::TerminalColors) {
@@ -545,29 +555,47 @@ impl Terminal {
         exit_code: Option<u32>,
     ) -> Result<(FrameInfo, Vec<u8>)> {
         ensure!(req.known_rows.len() <= 512, "too many row digests");
-        let (view, (row_hashes, bytes)) =
-            self.capture(req.scrollback, output_cursor, |screen, rows, cols| {
-                let mut hashes = Vec::with_capacity(rows as usize);
-                let mut data = Vec::new();
-                let mut row = Vec::with_capacity(cols as usize * 12 + 1);
-                for index in 0..rows {
-                    row.clear();
-                    encode_row(screen, index, cols, &mut row);
-                    let mut hasher = std::collections::hash_map::DefaultHasher::new();
-                    row.hash(&mut hasher);
-                    let digest = format!("{:016x}", hasher.finish());
-                    if req.known_rows.get(index as usize) != Some(&digest) {
-                        ensure!(
-                            data.len() + row.len() + 2 <= MAX_FRAME,
-                            "screen frame too large"
-                        );
-                        data.extend(index.to_be_bytes());
-                        data.extend(&row);
-                    }
-                    hashes.push(digest);
+        // Temporarily move the small cache out so capture can borrow the
+        // parser mutably. Restore it even if the request exceeds MAX_FRAME.
+        let mut cache = std::mem::take(&mut self.row_digests);
+        let result = self.capture(req.scrollback, output_cursor, |screen, rows, cols| {
+            if cache.width != cols {
+                cache.rows.clear();
+                cache.width = cols;
+            }
+            cache.rows.resize_with(usize::from(rows), Default::default);
+            let mut hashes = Vec::with_capacity(rows as usize);
+            let mut data = Vec::new();
+            let mut row = Vec::with_capacity(cols as usize * 12 + 1);
+            let mut visible = screen.visible_rows();
+            for index in 0..rows {
+                let entry = &mut cache.rows[usize::from(index)];
+                let stamp = visible.next().map_or(0, |row| row.stamp());
+                let known = req.known_rows.get(usize::from(index));
+                if stamp != 0 && entry.0 == stamp && known == Some(&entry.1) {
+                    hashes.push(entry.1.clone());
+                    continue;
                 }
-                Ok((rows, (hashes, data)))
-            })?;
+                row.clear();
+                encode_row(screen, index, cols, &mut row);
+                let mut hasher = std::collections::hash_map::DefaultHasher::new();
+                row.hash(&mut hasher);
+                let digest = format!("{:016x}", hasher.finish());
+                *entry = (stamp, digest.clone());
+                if known != Some(&digest) {
+                    ensure!(
+                        data.len() + row.len() + 2 <= MAX_FRAME,
+                        "screen frame too large"
+                    );
+                    data.extend(index.to_be_bytes());
+                    data.extend(&row);
+                }
+                hashes.push(digest);
+            }
+            Ok((rows, (hashes, data)))
+        });
+        self.row_digests = cache;
+        let (view, (row_hashes, bytes)) = result?;
         Ok((
             FrameInfo {
                 view,
@@ -603,6 +631,69 @@ mod tests {
             .map(|c| c.0.as_str())
             .collect()
     }
+    #[test]
+    #[ignore = "manual Release benchmark: runtime frame and history observation"]
+    fn benchmark_runtime_observation() {
+        use std::{hint::black_box, time::Instant};
+        for (height, width) in [(50, 200), (200, 240), (512, 512)] {
+            let (tx, _rx) = std::sync::mpsc::sync_channel(16);
+            let mut t = Terminal::new(height, width, tx);
+            for i in 0..1600 {
+                t.process(
+                    format!(
+                        "{i:06} {} 中文e\u{301}\r\n",
+                        "ordinary output ".repeat(width as usize / 18)
+                    )
+                    .as_bytes(),
+                );
+            }
+            let req = FrameRequest {
+                after_revision: None,
+                wait_ms: 0,
+                scrollback: 0,
+                known_rows: vec![],
+            };
+            let (info, full) = t.frame(req.clone(), 42, false, None).unwrap();
+            let known = FrameRequest {
+                known_rows: info.row_hashes.clone(),
+                ..req.clone()
+            };
+            let scrolled = FrameRequest {
+                scrollback: 500,
+                ..req.clone()
+            };
+            for (name, request, rounds) in [
+                ("full", req, 50),
+                ("unchanged", known, 50),
+                ("history", scrolled, 50),
+            ] {
+                let mut times = Vec::new();
+                let mut size = 0;
+                for _ in 0..5 {
+                    let start = Instant::now();
+                    for _ in 0..rounds {
+                        let (meta, bytes) = t.frame(request.clone(), 42, false, None).unwrap();
+                        size = bytes.len();
+                        black_box(meta);
+                        black_box(bytes);
+                    }
+                    times.push(start.elapsed());
+                }
+                times.sort();
+                if name == "unchanged" {
+                    assert_eq!(size, 0);
+                }
+                if name == "full" {
+                    assert_eq!(size, full.len());
+                }
+                println!(
+                    "{width}x{height} {name}: {:.3} us/frame, {size} bytes",
+                    times[2].as_secs_f64() * 1e6 / f64::from(rounds)
+                );
+            }
+        }
+    }
+
     #[test]
     fn archived_state_preserves_exact_checkpoint_and_observations() {
         let (tx, _) = std::sync::mpsc::sync_channel(16);
@@ -725,6 +816,64 @@ mod tests {
             start.elapsed() / 100
         );
     }
+    #[test]
+    fn cached_frame_matches_fresh_encoding_across_viewports_and_clients() {
+        let (tx, _rx) = std::sync::mpsc::sync_channel(16);
+        let mut t = Terminal::new(8, 24, tx);
+        t.process("same 中文e\u{301}\r\n".repeat(90).as_bytes());
+        let mut known = Vec::new();
+        for step in 0..28 {
+            match step {
+                4 => t.process(b"\x1b[3;4Hchanged\x1b[31mred"),
+                8 => t.resize(12, 31),
+                12 => t.process(b"\x1b[?1049h\x1b[Halternate"),
+                16 => t.process(b"\x1b[?1049l"),
+                20 => t.resize(6, 12),
+                24 => t.process(b"\x1b[3J"),
+                _ => {}
+            }
+            let scrollback = if step % 4 >= 2 { 10 } else { 0 };
+            // Multiple clients may have missing or stale row digests.
+            let request = FrameRequest {
+                after_revision: None,
+                wait_ms: 0,
+                scrollback,
+                known_rows: if step % 7 == 0 {
+                    Vec::new()
+                } else {
+                    known.clone()
+                },
+            };
+            let (cached, cached_bytes) = t.frame(request.clone(), 42, false, None).unwrap();
+            let cache = std::mem::take(&mut t.row_digests);
+            let (fresh, fresh_bytes) = t.frame(request, 42, false, None).unwrap();
+            t.row_digests = cache;
+            assert_eq!(cached.row_hashes, fresh.row_hashes, "step {step}");
+            assert_eq!(cached_bytes, fresh_bytes, "step {step}");
+            assert_eq!(
+                serde_json::to_value(&cached).unwrap(),
+                serde_json::to_value(&fresh).unwrap()
+            );
+            known = cached.row_hashes;
+
+            // Direct indexed cell lookup must equal the original iterator
+            // for every visible row, including history/live boundaries.
+            let screen = t.parser.screen_mut();
+            screen.set_scrollback(scrollback);
+            let (rows, cols) = screen.size();
+            let visible: Vec<_> = screen.visible_rows().collect();
+            for y in 0..rows.get() {
+                for x in 0..cols.get() {
+                    let direct = screen.cell(y, x);
+                    let iter = visible.get(y as usize).and_then(|row| row.cell(x));
+                    assert_eq!(direct, iter, "step {step}, {y}:{x}");
+                }
+            }
+            assert!(screen.cell(rows.get(), 0).is_none());
+            screen.set_scrollback(0);
+        }
+    }
+
     #[test]
     fn binary_frames_only_send_changed_rows() {
         let (tx, _) = std::sync::mpsc::sync_channel(16);

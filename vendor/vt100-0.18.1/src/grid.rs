@@ -250,7 +250,18 @@ impl Grid {
     }
 
     pub fn visible_row(&self, row: u16) -> Option<&crate::row::Row> {
-        self.visible_rows().nth(usize::from(row))
+        let row = usize::from(row);
+        if row >= self.rows.len() {
+            return None;
+        }
+        if let Some(history) = &self.scrollback {
+            if row < history.offset {
+                return history.rows.get(history.rows.len() - history.offset + row)
+                    .map(HistoryRow::as_row);
+            }
+            return self.rows.get(row - history.offset);
+        }
+        self.rows.get(row)
     }
 
     pub fn drawing_row(&self, row: u16) -> Option<&crate::row::Row> {
@@ -753,12 +764,22 @@ impl Grid {
                 row.reset();
             }
 
-            scrollback.rows.extend(
-                between[num_reset..num_removed].iter_mut().map(|row| {
-                    row.trim();
-                    HistoryRow::new(core::mem::replace(row, new_row()))
-                }),
-            );
+            for row in &mut between[num_reset..num_removed] {
+                // Consecutive identical immutable rows can share their exact
+                // storage. Keep the live row allocation and reset it in place.
+                // No global interning table, and no hashing on the hot path.
+                #[cfg(feature = "snapshot")]
+                if let Some(previous) = scrollback.rows.back() {
+                    if row.same_trimmed_storage(previous.as_row()) {
+                        let shared = previous.clone();
+                        row.reset();
+                        scrollback.rows.push_back(shared);
+                        continue;
+                    }
+                }
+                row.trim();
+                scrollback.rows.push_back(HistoryRow::new(core::mem::replace(row, new_row())));
+            }
 
             if scrollback.offset > 0 {
                 scrollback.offset = scrollback

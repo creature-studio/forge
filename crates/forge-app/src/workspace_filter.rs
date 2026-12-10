@@ -46,7 +46,7 @@ impl FileFilter {
             status
                 .map(|snapshot| {
                     snapshot
-                        .entries
+                        .entries()
                         .iter()
                         .filter(|(_, value)| {
                             if wanted == 2 {

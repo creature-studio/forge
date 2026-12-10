@@ -78,10 +78,13 @@ with tempfile.TemporaryDirectory(prefix='forge-sticky-wheel-') as folder:
         send('F2')
         time.sleep(.6)
         wheel(7)
-        git_top = '\n'.join(left()[:5])
-        assert 'CHANGES' in git_top and 'src' in git_top and 'nested' in git_top, git_top
+        git_top = '\n'.join(line.split('│')[0] for line in tm('capture-pane', '-pt', 'ui').splitlines()[1:7])
+        # At 19 rows the separate History pane limits the Changes viewport.
+        # The sticky cap is 40% of its height, so preserve the nearest two
+        # directory ancestors; the section header reappears on Home.
+        assert 'src' in git_top and 'nested' in git_top and 'file_019' in git_top, git_top
         send('Home')
-        after_home = '\n'.join(left()[:3])
+        after_home = '\n'.join(line.split('│')[0] for line in tm('capture-pane', '-pt', 'ui').splitlines()[1:5])
         assert 'CHANGES' in after_home and 'file_019' not in after_home
         print('PASS: Git wheel pins ancestor hierarchy; Home restores keyboard-follow selection')
     finally:

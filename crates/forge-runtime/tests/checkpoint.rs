@@ -128,3 +128,104 @@ fn shared_history_snapshot_isolated_from_resize_scroll_and_eviction() {
     assert_eq!(restored.screen().scrollback_len(), 80);
     assert_eq!(restored.export_snapshot().unwrap(), expected);
 }
+
+#[test]
+fn ascii_overwrites_both_halves_of_wide_cells_and_repeats() {
+    let mut p = Parser::new(4.try_into().unwrap(), 8.try_into().unwrap(), 10);
+    p.process("中文".as_bytes());
+    assert!(p.screen().cell(0, 0).unwrap().is_wide());
+    assert!(p.screen().cell(0, 1).unwrap().is_wide_continuation());
+    // Overwrite a leading cell, then a continuation cell.
+    p.process(b"\x1b[1;1HA\x1b[1;4HB");
+    let screen = p.screen();
+    for x in 0..4 {
+        let c = screen.cell(0, x).unwrap();
+        assert!(!c.is_wide());
+        assert!(!c.is_wide_continuation());
+    }
+    assert_eq!(screen.cell(0, 0).unwrap().contents(), "A");
+    assert_eq!(screen.cell(0, 3).unwrap().contents(), "B");
+    // Repeat uses last_char, and combining marks must still attach to ASCII.
+    p.process("\x1b[2;1H\x1b[31mZ\x1b[2b\u{301}".as_bytes());
+    let screen = p.screen();
+    assert_eq!(screen.cell(1, 0).unwrap().contents(), "Z");
+    assert_eq!(screen.cell(1, 1).unwrap().contents(), "Z");
+    assert_eq!(screen.cell(1, 2).unwrap().contents(), "Z\u{301}");
+    assert_eq!(screen.cell(1, 2).unwrap().fgcolor(), vt100::Color::Idx(1));
+}
+
+#[test]
+fn ascii_pending_wrap_scroll_and_checkpoint_on_narrow_viewports() {
+    for width in [1u16, 2, 8, 24] {
+        let mut p = Parser::new(2.try_into().unwrap(), width.try_into().unwrap(), 5);
+        let mut q = Parser::new(2.try_into().unwrap(), width.try_into().unwrap(), 5);
+        let text = "abcdefghijk\r\n中文xyz\x1b[31mABC\x1b[0m\r\n";
+        for _ in 0..20 {
+            p.process(text.as_bytes());
+            for chunk in text.as_bytes().chunks(1) {
+                q.process(chunk);
+            }
+        }
+        assert_eq!(p.screen().state_formatted(), q.screen().state_formatted());
+        assert_eq!(p.screen().scrollback_len(), q.screen().scrollback_len());
+        assert_eq!(p.screen().scrollback_len(), 5);
+        let checkpoint = p.export_snapshot().unwrap();
+        let mut restored = Parser::import_snapshot(&checkpoint, ()).unwrap();
+        for parser in [&mut p, &mut restored] {
+            parser.set_size(3.try_into().unwrap(), 12.try_into().unwrap());
+            parser.process(b"\x1b[?1049hABC\x1b[?1049l\x1b[H0123");
+        }
+        assert_eq!(
+            p.export_snapshot().unwrap(),
+            restored.export_snapshot().unwrap()
+        );
+    }
+}
+
+#[test]
+fn identical_history_rows_share_storage_without_collapsing_logical_rows() {
+    let mut p = Parser::new(4.try_into().unwrap(), 8.try_into().unwrap(), 20);
+    p.process("same1234\r\n".repeat(32).as_bytes());
+    assert_eq!(p.screen().scrollback_len(), 20);
+    p.screen_mut().set_scrollback(20);
+    let stamps: Vec<_> = p.screen().visible_rows().map(|r| r.stamp()).collect();
+    assert_eq!(stamps.len(), 4);
+    assert!(stamps.iter().all(|&stamp| stamp == stamps[0]));
+    assert_eq!(
+        p.screen().contents(),
+        "same1234\nsame1234\nsame1234\nsame1234"
+    );
+    let checkpoint = p.export_snapshot().unwrap();
+    let frozen = p.capture_snapshot();
+    let mut restored = Parser::import_snapshot(&checkpoint, ()).unwrap();
+    for parser in [&mut p, &mut restored] {
+        parser.screen_mut().set_scrollback(0);
+        parser.process(b"\x1b[31msame1234\x1b[0m\r\n");
+        parser.process(b"distinct\r\n");
+        parser.set_size(8.try_into().unwrap(), 12.try_into().unwrap());
+        parser.screen_mut().set_scrollback(12);
+        parser.screen_mut().set_scrollback(0);
+        parser.process("new-中文\r\n".repeat(32).as_bytes());
+    }
+    assert_eq!(
+        p.export_snapshot().unwrap(),
+        restored.export_snapshot().unwrap()
+    );
+    assert_eq!(frozen.encode().unwrap(), checkpoint);
+}
+
+#[test]
+fn history_sharing_requires_identical_style_and_content() {
+    let mut p = Parser::new(4.try_into().unwrap(), 8.try_into().unwrap(), 20);
+    for _ in 0..16 {
+        p.process(b"\x1b[31msame1234\x1b[0m\r\n\x1b[32msame1234\x1b[0m\r\n");
+    }
+    p.screen_mut().set_scrollback(20);
+    let rows: Vec<_> = p.screen().visible_rows().collect();
+    assert_ne!(rows[0].stamp(), rows[1].stamp());
+    assert_ne!(
+        rows[0].cell(0).unwrap().fgcolor(),
+        rows[1].cell(0).unwrap().fgcolor()
+    );
+    assert_eq!(p.screen().scrollback_len(), 20);
+}

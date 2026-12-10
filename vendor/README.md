@@ -21,3 +21,40 @@ snapshot patch, increment the format/protocol version for incompatible changes,
 and run the split-at-every-byte equivalence tests in forge-runtime.
 
 Crossterm 0.29.0 (MIT, original crate archive) has one additional input event for outer OSC 5522 packets and an 8 KiB per-packet quarantine bound. Ordinary keyboard, mouse and bracketed paste events retain their existing paths. Forge's outer-input recovery handles a fragmented initial Escape/Alt+] using the existing short framing deadline. This is a read-side protocol extension, not a second terminal reader.
+
+
+Ratatui Crossterm backend 0.1.2 (MIT, original crate source, checksum
+567584a3b0e6a8203c23de40b4861497266725eb5363dbfd18a1edd603cca9f0):
+https://github.com/ratatui/ratatui/tree/main/ratatui-crossterm
+
+The Forge patch extracts the original draw encoder into one function and
+wraps it in a scoped 64 KiB BufWriter on non-Windows targets. The successful
+draw drains pending bytes without an additional underlying flush; errors
+discard the pending batch rather than retrying it on drop. All cursor,
+clear, flush, and Windows native console operations retain their original
+behavior. The pinned source includes its original MIT license and manifests.
+When updating, review the upstream draw encoder and rerun the terminal_output
+integration tests plus the PTY byte-equivalence benchmark. Remove the patch
+if the upstream backend or toolkit provides equivalent batching.
+
+
+The vt100 parser also has a printable-ASCII fast path in screen.rs and
+cell.rs. It bypasses Unicode width lookup for U+0020..U+007E and writes
+within a single drawing row. The original general path still handles all
+other codepoints. On changes to upstream text processing, keep the ASCII
+path consistent with wrap, last-character, row-stamp, and wide-cell repair
+semantics. The Cell layout and serialized checkpoint format are unchanged.
+Run forge-runtime's checkpoint integration tests and compare the old/new
+benchmark-vt-parse snapshot streams before updating this patch.
+
+
+The vt100 scrollback additionally shares adjacent immutable history rows
+when their complete trimmed cell storage and wrapped flag are identical.
+This includes the unused UTF-8 bytes in each Cell (not just display
+equality), preserving the existing serialized checkpoint bytes. The
+newly scrolled live row is reset in place when its history storage can
+be shared. History length and eviction callbacks still count every
+logical row. Growing or pulling shared rows uses the existing copy-on-write
+path. This is snapshot-feature-only, with no global interning table.
+See forge-runtime's checkpoint tests and the unique/repeated parser
+benchmarks. Reevaluate the CPU cost before broadening this optimization.

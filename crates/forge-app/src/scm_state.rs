@@ -1,7 +1,7 @@
 //! Git sidebar selection and asynchronous transfer ownership.
 //! Inputs are Git snapshots and a borrowed history presentation, never App.
 use super::*;
-use forge_ui::HistoryView;
+use forge_ui::{HistoryView, ScmProjection};
 use std::sync::{Arc, Mutex};
 
 pub(super) struct ScmState {
@@ -33,7 +33,7 @@ struct RowCache {
     history_revision: u64,
     history_loading: bool,
     compact: bool,
-    rows: Arc<[ScmRow]>,
+    rows: Arc<ScmProjection>,
 }
 
 #[derive(Clone)]
@@ -103,7 +103,7 @@ impl ScmState {
         history: &HistoryView<'_>,
         revision: u64,
         compact: bool,
-    ) -> Arc<[ScmRow]> {
+    ) -> Arc<ScmProjection> {
         let mut cache = self.row_cache.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(cached) = cache.as_ref().filter(|c| {
             c.history_revision == revision
@@ -112,7 +112,7 @@ impl ScmState {
         }) {
             return Arc::clone(&cached.rows);
         }
-        let rows: Arc<[ScmRow]> = self.rows(history, compact).into();
+        let rows = Arc::new(ScmProjection::new(self.rows(history, compact)));
         *cache = Some(RowCache {
             history_revision: revision,
             history_loading: history.loading,
@@ -182,7 +182,7 @@ impl ScmState {
         self.branch == branch
             && self.git_status.as_ref().is_some_and(|old| {
                 old.repo_root == snapshot.repo_root
-                    && old.entries == snapshot.entries
+                    && old.entries() == snapshot.entries()
                     && old.unstaged == snapshot.unstaged
                     && old.staged == snapshot.staged
             })
@@ -354,7 +354,7 @@ mod tests {
         let mut history = history::HistoryState::default();
         let get = |scm: &ScmState, history: &history::HistoryState, compact| {
             let rows = scm.cached_rows(&history.view(), history.rows_revision(), compact);
-            assert_eq!(&*rows, &scm.rows(&history.view(), compact));
+            assert_eq!(&**rows, scm.rows(&history.view(), compact).as_slice());
             rows
         };
         let a = get(&scm, &history, true);

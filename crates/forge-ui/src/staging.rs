@@ -608,6 +608,90 @@ pub fn find_scm_parent_row(rows: &[ScmRow], index: usize) -> Option<usize> {
     })
 }
 
+/// Immutable navigation projection. Compute parent links and the history
+/// boundary once, together with the rows, instead of walking backwards
+/// through potentially thousands of siblings on every sticky-scroll paint.
+#[derive(Debug)]
+pub struct ScmProjection {
+    rows: Vec<ScmRow>,
+    parents: Vec<Option<usize>>,
+    history_split: usize,
+}
+
+impl ScmProjection {
+    pub fn new(rows: Vec<ScmRow>) -> Self {
+        let mut parents = Vec::with_capacity(rows.len());
+        let mut sections = HashMap::new();
+        let mut folders = HashMap::new();
+        let mut commit_folders = HashMap::new();
+        let mut history = None;
+        let mut history_split = rows.len();
+        for (index, row) in rows.iter().enumerate() {
+            let depth = row.depth();
+            let parent = if depth == 0 {
+                if row.commit().is_some() {
+                    history
+                } else {
+                    row.column()
+                        .and_then(|column| sections.get(&column).copied())
+                }
+            } else if let Some(commit) = row.commit() {
+                commit_folders.get(&(commit, depth - 1)).copied()
+            } else {
+                folders.get(&(depth - 1)).copied()
+            };
+            parents.push(parent);
+            match row {
+                ScmRow::Section { column, .. } => {
+                    sections.insert(*column, index);
+                    folders.insert(0, index);
+                }
+                ScmRow::Folder { depth, .. } => {
+                    folders.insert(*depth, index);
+                }
+                ScmRow::HistorySection { .. } => {
+                    history = Some(index);
+                    history_split = history_split.min(index);
+                }
+                ScmRow::Commit { index: commit } => {
+                    commit_folders.insert((*commit, 0), index);
+                }
+                ScmRow::CommitFolder { commit, depth, .. } => {
+                    commit_folders.insert((*commit, *depth), index);
+                }
+                _ => {}
+            }
+        }
+        Self {
+            rows,
+            parents,
+            history_split,
+        }
+    }
+
+    pub fn parent(&self, index: usize) -> Option<usize> {
+        self.parents.get(index).copied().flatten()
+    }
+
+    /// The same parent as the old slice-local scan: a parent outside the
+    /// pane (e.g. the separate HISTORY header) must not be pinned.
+    pub fn parent_in_slice(&self, base: usize, index: usize) -> Option<usize> {
+        self.parent(base.checked_add(index)?)?.checked_sub(base)
+    }
+
+    pub fn history_split(&self) -> usize {
+        self.history_split
+    }
+}
+
+impl std::ops::Deref for ScmProjection {
+    type Target = [ScmRow];
+
+    fn deref(&self) -> &Self::Target {
+        &self.rows
+    }
+}
+
 /// Hit regions for the SCM sidebar (occupies the left pane in Git mode).
 #[derive(Debug, Clone, Copy, Default)]
 pub struct StagingLayout {
@@ -679,6 +763,20 @@ pub fn draw_scm_sidebar_rows(
     state: &mut StagingState<'_>,
     rows: &[ScmRow],
 ) -> StagingLayout {
+    draw_scm_sidebar_indexed(frame, area, theme, state, rows, |i| {
+        find_scm_parent_row(rows, i)
+    })
+}
+
+/// Paint a borrowed row slice with the owner's precomputed parent links.
+pub fn draw_scm_sidebar_indexed(
+    frame: &mut Frame<'_>,
+    area: Rect,
+    theme: &Theme,
+    state: &mut StagingState<'_>,
+    rows: &[ScmRow],
+    parent: impl Fn(usize) -> Option<usize> + Copy,
+) -> StagingLayout {
     if area.width == 0 || area.height == 0 {
         return StagingLayout::default();
     }
@@ -698,7 +796,7 @@ pub fn draw_scm_sidebar_rows(
         body.height as usize,
         state.sticky_scroll,
         state.follow_selection && selected != usize::MAX,
-        |i| find_scm_parent_row(rows, i),
+        parent,
     );
     *state.sticky_headers = viewport.pinned.clone();
     let focused = state.focused;
@@ -1887,6 +1985,154 @@ mod tests {
             sticky::index_at(Rect::new(2, 3, 30, 10), 4, &first, rows.len(), 5, 4),
             Some(1)
         );
+    }
+
+    #[test]
+    fn indexed_projection_matches_scan_for_all_rows_and_panes() {
+        let changes = [
+            "src/a.rs",
+            "src/b.rs",
+            "src/nested/c.rs",
+            "root.rs",
+            "other/d.rs",
+        ]
+        .map(|path| entry(path, DiffSide::Unstaged));
+        let staged = ["src/z.rs", "staged.rs"].map(|path| entry(path, DiffSide::Staged));
+        let expanded = HashSet::from(["src".into(), "src/nested".into(), "other".into()]);
+        let history = History {
+            open: true,
+            commits: vec![commit("abc", "first", &[]), commit("def", "second", &[])],
+            expanded_commits: HashSet::from(["abc".into(), "def".into()]),
+            expanded_dirs: ["abc", "def"]
+                .into_iter()
+                .flat_map(|oid| {
+                    ["src", "src/nested"]
+                        .into_iter()
+                        .map(move |dir| crate::graph::dir_key(oid, dir))
+                })
+                .collect(),
+            files: ["abc", "def"]
+                .into_iter()
+                .map(|oid| {
+                    (
+                        oid.to_owned(),
+                        [
+                            "src/a.rs",
+                            "src/nested/b.rs",
+                            "src/nested/c.rs",
+                            "README.md",
+                        ]
+                        .into_iter()
+                        .map(|path| CommitChange {
+                            path: path.into(),
+                            old_path: None,
+                            kind: forge_model::CommitChangeKind::Modified,
+                        })
+                        .collect(),
+                    )
+                })
+                .collect(),
+            ..Default::default()
+        };
+        for compact in [false, true] {
+            let rows = build_scm_rows_with_compact(
+                &changes,
+                &staged,
+                &expanded,
+                &expanded,
+                &history.view(),
+                compact,
+            );
+            let projection = ScmProjection::new(rows.clone());
+            assert_eq!(&*projection, rows.as_slice());
+            let split = rows
+                .iter()
+                .position(|row| matches!(row, ScmRow::HistorySection { .. }))
+                .unwrap();
+            assert_eq!(projection.history_split(), split);
+            for (base, end) in [
+                (0, rows.len()),
+                (0, split),
+                (split, split + 1),
+                (split + 1, rows.len()),
+            ] {
+                for i in 0..end - base {
+                    assert_eq!(
+                        projection.parent_in_slice(base, i),
+                        find_scm_parent_row(&rows[base..end], i),
+                        "{base} {i}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    #[ignore = "manual release benchmark: sticky viewport navigation on wide Git trees"]
+    fn benchmark_scm_projection() {
+        use std::{hint::black_box, time::Instant};
+        for n in [2_000usize, 10_000, 30_000] {
+            let changes = (0..n)
+                .map(|i| entry(&format!("src/file-{i:05}.rs"), DiffSide::Unstaged))
+                .collect::<Vec<_>>();
+            let expanded = HashSet::from(["src".into()]);
+            let empty = HashSet::new();
+            let history = History::default();
+            let rows = build_scm_rows_with_compact(
+                &changes,
+                &[],
+                &expanded,
+                &empty,
+                &history.view(),
+                false,
+            );
+            let start = Instant::now();
+            let projection = ScmProjection::new(rows.clone());
+            let build = start.elapsed();
+            let end = projection.history_split();
+            let slice = &rows[..end];
+            let anchors = (end - 100..end).collect::<Vec<_>>();
+            let mut legacy = Vec::new();
+            let mut indexed = Vec::new();
+            for _ in 0..5 {
+                let t = Instant::now();
+                let a = anchors
+                    .iter()
+                    .map(|&i| {
+                        let mut scroll = i;
+                        let v = ListViewport::calculate(end, i, &mut scroll, 32, true, true, |j| {
+                            find_scm_parent_row(slice, j)
+                        });
+                        let indices = v.indices().collect::<Vec<_>>();
+                        (scroll, v.pinned, indices)
+                    })
+                    .collect::<Vec<_>>();
+                legacy.push(t.elapsed());
+                let t = Instant::now();
+                let b = anchors
+                    .iter()
+                    .map(|&i| {
+                        let mut scroll = i;
+                        let v = ListViewport::calculate(end, i, &mut scroll, 32, true, true, |j| {
+                            projection.parent_in_slice(0, j)
+                        });
+                        let indices = v.indices().collect::<Vec<_>>();
+                        (scroll, v.pinned, indices)
+                    })
+                    .collect::<Vec<_>>();
+                indexed.push(t.elapsed());
+                assert_eq!(black_box(&a), black_box(&b));
+            }
+            legacy.sort();
+            indexed.sort();
+            println!(
+                "rows={end} build_ms={:.3} legacy_ms={:.3} indexed_ms={:.3} speedup={:.2}x",
+                build.as_secs_f64() * 1000.0,
+                legacy[2].as_secs_f64() * 1000.0,
+                indexed[2].as_secs_f64() * 1000.0,
+                legacy[2].as_secs_f64() / indexed[2].as_secs_f64()
+            );
+        }
     }
 
     fn entry(path: &str, side: DiffSide) -> ChangeEntry {

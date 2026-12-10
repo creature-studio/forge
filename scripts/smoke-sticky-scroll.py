@@ -16,7 +16,7 @@ with tempfile.TemporaryDirectory(prefix='forge-sticky-') as d:
     # Folders has its own coverage and is disabled for this narrow test.
     ui_config = config / "forge" / "config.toml"
     ui_config.parent.mkdir(parents=True, exist_ok=True)
-    ui_config.write_text("compact_folders = false\n")
+    ui_config.write_text("compact_folders = false\nconfirm_exit = false\n")
 
     sock = f'forge-sticky-{os.getpid()}'
     def git(*args):
@@ -59,7 +59,7 @@ with tempfile.TemporaryDirectory(prefix='forge-sticky-') as d:
         for _ in range(27):
             send(name, 'j')
     def toggle(name):
-        send(name, ':')
+        send(name, 'C-k')
         for c in 'sticky':
             send(name, c)
         page = screen(name)
@@ -76,7 +76,7 @@ with tempfile.TemporaryDirectory(prefix='forge-sticky-') as d:
         assert 'src' not in left_off[0] and 'nested' not in left_off[0], left_off
         cfg_file = config / 'forge' / 'config.toml'
         assert 'tree_sticky_scroll = false' in cfg_file.read_text()
-        send('one', 'q')
+        send('one', 'C-q')
         assert sp.run(['tmux', '-L', sock, 'has-session', '-t', 'one'], capture_output=True).returncode != 0
         start('two')
         scroll_files('two')
@@ -90,9 +90,9 @@ with tempfile.TemporaryDirectory(prefix='forge-sticky-') as d:
         time.sleep(.55)
         for _ in range(27):
             send('two', 'j')
-        git_top = '\n'.join(left_lines('two', 5))
+        git_top = '\n'.join(line.split('│')[0] for line in screen('two').splitlines()[1:7])
         assert 'STAGED' in git_top and 'src' in git_top and 'nested' in git_top, git_top
-        send('two', 'q')
+        send('two', 'C-q')
         print('PASS: Files and Git sticky ancestors; toggle off/on; persisted across restart')
     finally:
         sp.run(['tmux', '-L', sock, 'kill-server'], capture_output=True)

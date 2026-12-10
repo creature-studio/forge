@@ -41,8 +41,24 @@ impl Cell {
         }
     }
 
+    #[cfg(feature = "snapshot")]
+    pub(crate) fn storage_eq(&self, other: &Self) -> bool {
+        // Unlike display equality, include unused UTF-8 bytes to preserve
+        // the exact serialized checkpoint.
+        self.len == other.len && self.attrs == other.attrs && self.contents == other.contents
+    }
+
     fn len(&self) -> usize {
         usize::from(self.len & LEN_BITS)
+    }
+
+    /// Printable ASCII always occupies exactly one cell. Preserve the
+    /// checkpoint's unused content bytes just as the general setter does.
+    pub(crate) fn set_ascii(&mut self, c: u8, a: crate::attrs::Attrs) {
+        debug_assert!((b' '..=b'~').contains(&c));
+        self.contents[0] = c;
+        self.len = 1;
+        self.attrs = a;
     }
 
     pub(crate) fn set(&mut self, c: char, a: crate::attrs::Attrs) {

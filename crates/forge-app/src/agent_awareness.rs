@@ -120,6 +120,45 @@ fn detect<'a>(rules: &'a Rules, profile: &str, screen: &str) -> (Status, Option<
         .map_or((Status::Unknown, None), |r| (r.state, Some(r.id.as_str())))
 }
 
+// The detector depends on text, not cursor position, mode changes, or
+// content outside its sampled rows. Reuse classification only on exact VT
+// row identities and width. Still run the lifecycle state machine each time.
+type Detection = (Status, Option<&'static str>);
+
+struct ScreenCache {
+    profile: String,
+    width: u16,
+    stamps: Vec<u64>,
+    detection: Detection,
+}
+
+pub(super) enum ScreenEvidence {
+    Cached(Detection),
+    Changed {
+        width: u16,
+        stamps: Vec<u64>,
+        text: String,
+    },
+}
+
+fn sample_start(profile: &str, screen: &vt100::Screen) -> usize {
+    if profile == "agent:agy" {
+        // Sign-in status can be at the top even with empty rows below.
+        0
+    } else {
+        usize::from(screen.size().0.get().saturating_sub(12))
+    }
+}
+
+fn screen_text(screen: &vt100::Screen, start: usize, width: u16) -> String {
+    // Preserve the detector's exact old row-separator and blank-row semantics.
+    screen
+        .rows(0, width)
+        .skip(start)
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
 /// Per-session state, deliberately independent of sidebar acknowledgement.
 /// Unknown never means Idle. Done only follows an observed Working turn.
 #[derive(Default)]
@@ -131,6 +170,7 @@ pub(super) struct Observation {
     last_sample: Option<std::time::Instant>,
     status_since: Option<std::time::Instant>,
     inferred: bool,
+    screen_cache: Option<ScreenCache>,
 }
 impl Observation {
     fn record_sample(&mut self, revision: u64) {
@@ -204,9 +244,67 @@ impl Observation {
         }
     }
 
+    /// Called while holding the parser lock. No text allocation or regex on
+    /// unchanged detection rows; the regex itself runs after releasing the lock.
+    pub(super) fn screen_evidence(&self, profile: &str, screen: &vt100::Screen) -> ScreenEvidence {
+        let start = sample_start(profile, screen);
+        let width = screen.size().1.get();
+        let stamps = || screen.visible_rows().skip(start).map(|row| row.stamp());
+        if let Some(cache) = &self.screen_cache {
+            if cache.profile == profile
+                && cache.width == width
+                && stamps().eq(cache.stamps.iter().copied())
+            {
+                return ScreenEvidence::Cached(cache.detection);
+            }
+        }
+        ScreenEvidence::Changed {
+            width,
+            stamps: stamps().collect(),
+            text: screen_text(screen, start, width),
+        }
+    }
+
+    pub(super) fn sample_screen(
+        &mut self,
+        profile: &str,
+        revision: u64,
+        evidence: ScreenEvidence,
+        visible: bool,
+    ) {
+        let detection = match evidence {
+            ScreenEvidence::Cached(detection) => detection,
+            ScreenEvidence::Changed {
+                width,
+                stamps,
+                text,
+            } => {
+                let detection = detect(rules(), profile, &text);
+                self.screen_cache = Some(ScreenCache {
+                    profile: profile.to_owned(),
+                    width,
+                    stamps,
+                    detection,
+                });
+                detection
+            }
+        };
+        self.sample_detected(profile, revision, detection, visible);
+    }
+
     pub(super) fn sample(&mut self, profile: &str, revision: u64, screen: &str, visible: bool) {
+        self.screen_cache = None;
+        self.sample_detected(profile, revision, detect(rules(), profile, screen), visible);
+    }
+
+    fn sample_detected(
+        &mut self,
+        profile: &str,
+        revision: u64,
+        (phase, rule): Detection,
+        visible: bool,
+    ) {
         self.record_sample(revision);
-        let (phase, rule) = detect(rules(), profile, screen);
         let previous = self.status;
         self.observe(revision, phase, visible);
         if rule.is_some() {
@@ -365,6 +463,182 @@ mod tests {
         assert!(!o.sample_native(report, 6, false));
         assert_eq!(o.status(false), Status::Unknown);
     }
+    fn parser(rows: u16, cols: u16) -> vt100::Parser {
+        use std::num::NonZeroU16;
+        vt100::Parser::new(
+            NonZeroU16::new(rows).unwrap(),
+            NonZeroU16::new(cols).unwrap(),
+            100,
+        )
+    }
+
+    fn verify_sample(
+        old: &mut Observation,
+        new: &mut Observation,
+        profile: &str,
+        p: &vt100::Parser,
+        revision: u64,
+        visible: bool,
+        expect_cached: bool,
+    ) {
+        let screen = p.screen();
+        let old_text = screen_text(screen, sample_start(profile, screen), screen.size().1.get());
+        old.sample(profile, revision, &old_text, visible);
+        let evidence = new.screen_evidence(profile, screen);
+        assert_eq!(matches!(evidence, ScreenEvidence::Cached(_)), expect_cached);
+        new.sample_screen(profile, revision, evidence, visible);
+        assert_eq!(old.status, new.status);
+        assert_eq!(old.saw_work, new.saw_work);
+        assert_eq!(old.inferred, new.inferred);
+        assert_eq!(old.status(visible), new.status(visible));
+        assert_eq!(old.needs_sample(revision), new.needs_sample(revision));
+    }
+
+    #[test]
+    fn screen_cache_keeps_detection_and_lifecycle_equivalent() {
+        let mut p = parser(50, 200);
+        let mut old = Observation::default();
+        let mut new = Observation::default();
+        let profile = "agent:codex";
+        p.process("\x1b[45;1H• Working (12s • esc to interrupt)".as_bytes());
+        verify_sample(&mut old, &mut new, profile, &p, 1, false, false);
+        assert_eq!(new.status(false), Status::Working);
+        p.process(b"\x1b[2;3H");
+        verify_sample(&mut old, &mut new, profile, &p, 2, false, true);
+        p.process(b"top changed");
+        verify_sample(&mut old, &mut new, profile, &p, 3, false, true);
+        p.process("\x1b[45;1H\x1b[2K› Ask Codex to do anything".as_bytes());
+        verify_sample(&mut old, &mut new, profile, &p, 4, false, false);
+        assert_eq!(new.status(false), Status::Done);
+        verify_sample(&mut old, &mut new, profile, &p, 5, true, true);
+        assert_eq!(new.status(false), Status::Idle);
+        verify_sample(&mut old, &mut new, profile, &p, 6, false, true);
+
+        // Agy uses the full viewport, including the sign-in row at the top.
+        p.process(
+            b"\x1b[2J\x1b[1;1HWelcome to the Antigravity CLI. You are currently not signed in.",
+        );
+        verify_sample(&mut old, &mut new, "agent:agy", &p, 7, false, false);
+        assert_eq!(new.status(false), Status::Blocked);
+        p.process(b"\x1b[45;1H");
+        verify_sample(&mut old, &mut new, "agent:agy", &p, 8, false, true);
+        p.process(b"\x1b[1;1H\x1b[2K");
+        verify_sample(&mut old, &mut new, "agent:agy", &p, 9, false, false);
+        assert_eq!(new.status(false), Status::Unknown);
+        use std::num::NonZeroU16;
+        p.set_size(NonZeroU16::new(50).unwrap(), NonZeroU16::new(100).unwrap());
+        verify_sample(&mut old, &mut new, "agent:agy", &p, 10, false, false);
+        // Switch to an entirely different screen with otherwise equal geometry.
+        let replacement = parser(50, 100);
+        verify_sample(
+            &mut old,
+            &mut new,
+            "agent:agy",
+            &replacement,
+            11,
+            false,
+            false,
+        );
+    }
+
+    #[test]
+    #[ignore = "manual Release benchmark: Agent status detection on unchanged sampled rows"]
+    fn benchmark_agent_screen_detection() {
+        use std::{hint::black_box, time::Instant};
+        for (profile, rows, cols) in [
+            ("agent:codex", 50, 200),
+            ("agent:agy", 50, 200),
+            ("agent:agy", 100, 240),
+        ] {
+            let mut p = parser(rows, cols);
+            for row in 1..=rows {
+                p.process(
+                    format!(
+                        "\x1b[{row};1H{}",
+                        "ordinary output ".repeat(usize::from(cols) / 16 - 1)
+                    )
+                    .as_bytes(),
+                );
+            }
+            if profile == "agent:agy" {
+                p.process(b"\x1b[1;1H\x1b[2KWelcome to the Antigravity CLI. You are currently not signed in.");
+            } else {
+                p.process(format!("\x1b[{rows};1H\x1b[2K› Ask Codex to do anything").as_bytes());
+            }
+            let screen = p.screen();
+            let start_row = sample_start(profile, screen);
+            let mut old = Observation::default();
+            let mut new = Observation::default();
+            let mut legacy = Vec::new();
+            let mut cached = Vec::new();
+            let initial = new.screen_evidence(profile, screen);
+            new.sample_screen(profile, 0, initial, false);
+            for _ in 0..5 {
+                let t = Instant::now();
+                for revision in 1..=1000 {
+                    let text = screen_text(black_box(screen), start_row, cols);
+                    old.sample(profile, revision, &text, false);
+                    black_box(old.status(false));
+                }
+                legacy.push(t.elapsed());
+                let t = Instant::now();
+                for revision in 1..=1000 {
+                    let evidence = new.screen_evidence(profile, black_box(screen));
+                    assert!(matches!(evidence, ScreenEvidence::Cached(_)));
+                    new.sample_screen(profile, revision, evidence, false);
+                    black_box(new.status(false));
+                }
+                cached.push(t.elapsed());
+                assert_eq!(old.status(false), new.status(false));
+            }
+            legacy.sort();
+            cached.sort();
+            println!(
+                "{profile} {cols}x{rows} 1000 samples: old_ms={:.3} cached_ms={:.3} speedup={:.2}x",
+                legacy[2].as_secs_f64() * 1000.0,
+                cached[2].as_secs_f64() * 1000.0,
+                legacy[2].as_secs_f64() / cached[2].as_secs_f64()
+            );
+            // On cache misses, include stamp comparison and key construction
+            // as well as the actual text extraction and detection. Exclude
+            // the parser mutation from both measurements.
+            let mut miss_old = Vec::new();
+            let mut miss_new = Vec::new();
+            for run in 0..5 {
+                let mut old_elapsed = std::time::Duration::ZERO;
+                let mut new_elapsed = std::time::Duration::ZERO;
+                for i in 0..1000 {
+                    let revision = 1001 + run * 1000 + i;
+                    let ch = if i % 2 == 0 { 'A' } else { 'B' };
+                    p.process(format!("\x1b[{};1H{ch}", rows - 1).as_bytes());
+                    let screen = p.screen();
+                    let t = Instant::now();
+                    let text = screen_text(black_box(screen), start_row, cols);
+                    old.sample(profile, revision, &text, false);
+                    black_box(old.status(false));
+                    old_elapsed += t.elapsed();
+                    let t = Instant::now();
+                    let evidence = new.screen_evidence(profile, black_box(screen));
+                    assert!(matches!(evidence, ScreenEvidence::Changed { .. }));
+                    new.sample_screen(profile, revision, evidence, false);
+                    black_box(new.status(false));
+                    new_elapsed += t.elapsed();
+                    assert_eq!(old.status(false), new.status(false));
+                }
+                miss_old.push(old_elapsed);
+                miss_new.push(new_elapsed);
+            }
+            miss_old.sort();
+            miss_new.sort();
+            println!(
+                "{profile} {cols}x{rows} 1000 changed samples: old_ms={:.3} new_ms={:.3} ratio={:.3}x",
+                miss_old[2].as_secs_f64() * 1000.0,
+                miss_new[2].as_secs_f64() * 1000.0,
+                miss_new[2].as_secs_f64() / miss_old[2].as_secs_f64()
+            );
+        }
+    }
+
     #[test]
     fn completion_is_unread_until_visible_and_unknown_is_not_idle() {
         let mut o = Observation::default();

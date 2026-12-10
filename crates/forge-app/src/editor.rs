@@ -1229,7 +1229,7 @@ impl App {
 
     pub(super) fn open_text_editor(&mut self, path: PathBuf, line: usize) {
         let conflict = self.scm.status().as_ref().is_some_and(|status| {
-            status.entries.iter().any(|(relative, kind)| {
+            status.entries().iter().any(|(relative, kind)| {
                 *kind == forge_git::GitStatus::Conflicted && status.repo_root.join(relative) == path
             })
         });

@@ -1,6 +1,6 @@
 [workspace]
 resolver = "2"
-exclude = ["vendor/vt100-0.18.1", "vendor/vte-0.15.0", "vendor/crossterm-0.29.0"]
+exclude = ["vendor/vt100-0.18.1", "vendor/vte-0.15.0", "vendor/crossterm-0.29.0", "vendor/ratatui-crossterm-0.1.2"]
 members = [
     "crates/forge",
     "crates/forge-app",
@@ -81,3 +81,5 @@ arboard = { version = "=3.4.1", default-features = false }
 vt100 = { path = "vendor/vt100-0.18.1" }
 vte = { path = "vendor/vte-0.15.0" }
 crossterm = { path = "vendor/crossterm-0.29.0" }
+
+ratatui-crossterm = { path = "vendor/ratatui-crossterm-0.1.2" }

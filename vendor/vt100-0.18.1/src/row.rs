@@ -208,6 +208,28 @@ impl Row {
         }
     }
 
+    // Compare a live row as it would look after trim(), without mutating or
+    // shrinking its allocation. A grown history row can have trailing blanks;
+    // don't reuse it unless it is already in the canonical trimmed form.
+    #[cfg(feature = "snapshot")]
+    pub(crate) fn same_trimmed_storage(&self, previous: &Self) -> bool {
+        let n = previous.cells.len();
+        if self.wrapped != previous.wrapped || n > self.cells.len()
+            || previous.cells.last().is_some_and(|c| *c == crate::Cell::DEFAULT)
+        {
+            return false;
+        }
+        let (prefix, tail) = self.cells.split_at(n);
+        // Reject distinct rows quickly, including sequential log IDs at the end.
+        if prefix.first().zip(previous.cells.first()).is_some_and(|(a,b)| !a.storage_eq(b))
+            || prefix.last().zip(previous.cells.last()).is_some_and(|(a,b)| !a.storage_eq(b))
+        {
+            return false;
+        }
+        tail.iter().all(|c| *c == crate::Cell::DEFAULT)
+            && prefix.iter().zip(&previous.cells).all(|(a,b)| a.storage_eq(b))
+    }
+
     /// Trims trailing blank cells from the row.
     pub fn trim(&mut self) {
         self.touch();

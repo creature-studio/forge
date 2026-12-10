@@ -6,6 +6,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, OnceLock};
 
 /// Opaque identifier for a filesystem entry within the app model.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -393,7 +394,10 @@ pub struct StatusSnapshot {
     pub repo_root: PathBuf,
     /// Paths relative to [`Self::repo_root`], using `/` separators (git style).
     /// Merged (highest severity) status for file-list coloring.
-    pub entries: HashMap<String, GitStatus>,
+    entries: HashMap<String, GitStatus>,
+    // Derived from entries; immutable readers cannot invalidate it behind our back.
+    // Share an initialized index across cloned snapshots without copying it.
+    directory_status: OnceLock<Arc<HashMap<String, GitStatus>>>,
     /// Unstaged / untracked changes for the staging panel (ignored omitted).
     pub unstaged: Vec<ChangeEntry>,
     /// Staged (index vs HEAD) changes for the staging panel.
@@ -405,6 +409,7 @@ impl StatusSnapshot {
         Self {
             repo_root,
             entries: HashMap::new(),
+            directory_status: OnceLock::new(),
             unstaged: Vec::new(),
             staged: Vec::new(),
         }
@@ -412,14 +417,22 @@ impl StatusSnapshot {
 
     pub fn insert(&mut self, rela_path: impl Into<String>, status: GitStatus) {
         let key = rela_path.into();
-        match self.entries.get(&key).copied() {
-            Some(prev) => {
-                self.entries.insert(key, prev.merge(status));
+        if let Some(previous) = self.entries.get_mut(&key) {
+            let merged = previous.merge(status);
+            if *previous == merged {
+                return;
             }
-            None => {
-                self.entries.insert(key, status);
-            }
+            *previous = merged;
+        } else {
+            self.entries.insert(key, status);
         }
+        // A cloned snapshot may still hold the old Arc. Only invalidate this copy.
+        self.directory_status.take();
+    }
+
+    /// Merged file statuses, read-only to keep the derived directory index valid.
+    pub fn entries(&self) -> &HashMap<String, GitStatus> {
+        &self.entries
     }
 
     /// Record a change for the staging lists and update the merged map.
@@ -465,23 +478,34 @@ impl StatusSnapshot {
     }
 
     fn aggregate_prefix(&self, dir_rela: &str) -> GitStatus {
-        let prefix = if dir_rela.is_empty() {
-            String::new()
-        } else {
-            format!("{dir_rela}/")
-        };
-        let mut best = GitStatus::Clean;
-        for (path, status) in &self.entries {
-            let matches = if prefix.is_empty() {
-                true
-            } else {
-                path.starts_with(&prefix)
-            };
-            if matches {
-                best = best.merge(*status);
+        self.directory_status
+            .get_or_init(|| Arc::new(self.build_directory_status()))
+            .get(dir_rela)
+            .copied()
+            .unwrap_or(GitStatus::Clean)
+    }
+
+    fn build_directory_status(&self) -> HashMap<String, GitStatus> {
+        let mut dirs = HashMap::<String, GitStatus>::new();
+        let mut root = GitStatus::Clean;
+        for (path, &status) in &self.entries {
+            root = root.merge(status);
+            // The old scan matched the literal Git path prefix followed by '/'.
+            // Index those same prefixes, not textual sibling names (src vs src2).
+            for (end, _) in path.match_indices('/') {
+                let prefix = &path[..end];
+                if prefix.is_empty() {
+                    continue;
+                }
+                if let Some(existing) = dirs.get_mut(prefix) {
+                    *existing = existing.merge(status);
+                } else {
+                    dirs.insert(prefix.to_owned(), status);
+                }
             }
         }
-        best
+        dirs.insert(String::new(), root);
+        dirs
     }
 }
 
@@ -654,6 +678,153 @@ pub enum JobPriority {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // Oracle: ddee0df's full-map prefix scan, including direct-entry precedence.
+    fn legacy_status_for(snapshot: &StatusSnapshot, path: &Path) -> GitStatus {
+        let Ok(rel) = path.strip_prefix(&snapshot.repo_root) else {
+            return GitStatus::Clean;
+        };
+        let key = path_to_rela(rel);
+        if !key.is_empty() {
+            if let Some(status) = snapshot.entries().get(&key) {
+                return *status;
+            }
+        }
+        let prefix = if key.is_empty() {
+            String::new()
+        } else {
+            format!("{key}/")
+        };
+        snapshot
+            .entries()
+            .iter()
+            .filter(|(path, _)| path.starts_with(&prefix))
+            .fold(GitStatus::Clean, |best, (_, status)| best.merge(*status))
+    }
+
+    #[test]
+    fn indexed_directory_status_matches_scan_after_insert_and_clone() {
+        let mut snapshot = StatusSnapshot::new(PathBuf::from("/repo"));
+        let keys = [
+            "src",
+            "src/a.rs",
+            "src/deep/x.rs",
+            "src2/y.rs",
+            "src2/中文.rs",
+            "root.md",
+            "ignored/a",
+        ];
+        let statuses = [
+            GitStatus::Added,
+            GitStatus::Modified,
+            GitStatus::Conflicted,
+            GitStatus::Untracked,
+            GitStatus::Deleted,
+            GitStatus::Clean,
+            GitStatus::Ignored,
+        ];
+        let probes = [
+            "",
+            "src",
+            "src/a.rs",
+            "src/deep",
+            "src/deep/x.rs",
+            "src2",
+            "src2/中文.rs",
+            "sr",
+            "src3",
+            "root.md",
+            "clean.rs",
+            "ignored",
+        ];
+        let verify = |snap: &StatusSnapshot| {
+            for probe in probes {
+                let path = snap.repo_root.join(probe);
+                assert_eq!(
+                    snap.status_for(&path),
+                    legacy_status_for(snap, &path),
+                    "{probe}"
+                );
+            }
+            assert_eq!(snap.status_for(Path::new("/other/src")), GitStatus::Clean);
+        };
+        verify(&snapshot);
+        for (key, status) in keys.into_iter().zip(statuses) {
+            snapshot.insert(key, status);
+            verify(&snapshot);
+        }
+        // The lazy cache has been initialized, then a later mutation must not
+        // change a clone's results or leave this snapshot's index stale.
+        let clone = snapshot.clone();
+        snapshot.insert("src2/new.rs", GitStatus::Conflicted);
+        snapshot.insert("src2/y.rs", GitStatus::Modified);
+        snapshot.insert("src/a.rs", GitStatus::Ignored);
+        verify(&snapshot);
+        verify(&clone);
+        assert_eq!(
+            snapshot.status_for(Path::new("/repo/src2")),
+            GitStatus::Conflicted
+        );
+        assert_eq!(
+            clone.status_for(Path::new("/repo/src2")),
+            GitStatus::Deleted
+        );
+    }
+
+    #[test]
+    #[ignore = "manual release benchmark: directory and clean-file Git badge lookups"]
+    fn benchmark_directory_status() {
+        use std::{hint::black_box, time::Instant};
+        for n in [2_000usize, 10_000, 30_000] {
+            let root = PathBuf::from("/repo");
+            let mut snapshot = StatusSnapshot::new(root.clone());
+            for i in 0..n {
+                snapshot.insert(
+                    format!("dir-{}/changed-{i}.rs", i % 100),
+                    GitStatus::Modified,
+                );
+            }
+            let paths = (0..100)
+                .flat_map(|i| {
+                    [
+                        root.join(format!("dir-{i}")),
+                        root.join(format!("dir-{i}/clean.rs")),
+                        root.join(format!("dir-{i}/changed-{i}.rs")),
+                    ]
+                })
+                .collect::<Vec<_>>();
+            let mut legacy = Vec::new();
+            let mut cold = Vec::new();
+            let mut warm = Vec::new();
+            for _ in 0..5 {
+                snapshot.directory_status.take();
+                let start = Instant::now();
+                let expected: Vec<_> = paths
+                    .iter()
+                    .map(|p| legacy_status_for(&snapshot, p))
+                    .collect();
+                legacy.push(start.elapsed());
+                let start = Instant::now();
+                let actual: Vec<_> = paths.iter().map(|p| snapshot.status_for(p)).collect();
+                cold.push(start.elapsed());
+                assert_eq!(expected, actual);
+                let start = Instant::now();
+                for _ in 0..100 {
+                    for p in &paths {
+                        black_box(snapshot.status_for(black_box(p)));
+                    }
+                }
+                warm.push(start.elapsed() / 100);
+            }
+            legacy.sort();
+            cold.sort();
+            warm.sort();
+            let a = legacy[2].as_secs_f64() * 1000.0;
+            let b = cold[2].as_secs_f64() * 1000.0;
+            let c = warm[2].as_secs_f64() * 1000.0;
+            println!("entries={n} queries={} legacy_ms={a:.3} cold_ms={b:.3} warm_ms={c:.3} cold_speedup={:.2}x warm_speedup={:.2}x",paths.len(),a/b,a/c);
+        }
+    }
 
     #[test]
     fn directory_inherits_child_status() {

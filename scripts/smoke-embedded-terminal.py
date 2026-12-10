@@ -77,6 +77,8 @@ def smoke():
             time.sleep(.6)
             shell("PS1='FOCUS_PROMPT> '")
             wait(lambda: "FOCUS_PROMPT>" in screen(), "shell prompt")
+            key("F8")
+            wait(lambda: "preview-marker" in screen(), "return to Files preview")
             click_text("preview-marker")
             key("C-f")
             wait(lambda: "Find in file" in screen(), "Find opened")
@@ -86,10 +88,15 @@ def smoke():
                 y = next(i for i, row in enumerate(rows) if "Find in file" in row)
                 return rows[y+1]
             wait(lambda: "preview-marker" in find_query(), "Find owns paste")
+            # Global desktop shortcut precedes Find input routing.
+            tm("send-keys", "-t", "ui", "-l", "\x1b[1;4C")
+            wait(lambda: "FOCUS_PROMPT>" in screen(), "return to original Agent shell")
             click_text("FOCUS_PROMPT>", last=True)
             paste("printf focus-ok > focus.txt")
             key("Enter")
             marker("focus.txt", "focus-ok")
+            key("F8")
+            wait(lambda: "Find in file" in screen(), "restored file find")
             assert "preview-marker" in find_query(), screen()
             assert "printf focus-ok" not in find_query(), screen()
             # Click the actual query field, not a preview line or terminal prompt.
@@ -100,12 +107,14 @@ def smoke():
             wait(lambda: "preview-marke" in find_query() and "preview-marker" not in find_query(), "Find regained keyboard")
             key("Escape")
             wait(lambda: "Find in file" not in screen(), "Find dismissed")
+            key("F8")
+            wait(lambda: "FOCUS_PROMPT>" in screen(), "return to shell after find")
             click_text("FOCUS_PROMPT>", last=True)
-            print("PASS: Find and PTY pointer focus handoff, isolated paste and keyboard ownership", flush=True)
+            print("PASS: Find and PTY desktop focus handoff, isolated paste and keyboard ownership", flush=True)
             shell("printf 'FORGE-HISTORY-%s\\n' needle needle")
             wait(lambda: screen().count("FORGE-HISTORY-needle") >= 2, "history output")
             rows = [(i, row.index(" / ")) for i, row in enumerate(screen().splitlines())
-                    if " / " in row and " ? " in row]
+                    if " / " in row and row.rstrip().endswith(" ?")]
             assert rows, screen()
             y, x = rows[-1]
             click(x + 1, y)
@@ -133,10 +142,6 @@ def smoke():
             key("F12")
             shell("printf '%s' \"$SESSION\" > back.txt")
             marker("back.txt", "second")
-            key("F11")
-            shell("printf '%s' \"$SESSION\" > maximized.txt")
-            marker("maximized.txt", "second")
-            key("F11")
             key("F8")
             wait(lambda: "preview-marker" in screen(), "hidden terminal restored workspace")
             key("F8")
@@ -147,7 +152,7 @@ def smoke():
             marker("interrupted.txt", "second")
             assert not (root / "unexpected.txt").exists()
             assert (root / "a.txt").read_text() == "preview-marker\n"
-            print("PASS: real PTY input, two tabs, retained shell state, maximize, hide/show, Ctrl+C")
+            print("PASS: real PTY input, two tabs, retained shell state, desktop switch, Ctrl+C")
             (root / "jump.rs").write_text("".join(
                 f"// source line {i}\n" if i != 42 else "// UNIQUE_TARGET_LINE_42\n"
                 for i in range(1, 81)))

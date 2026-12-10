@@ -4,7 +4,7 @@ use super::*;
 use crate::splitter::{Axis as SplitterAxis, Splitter};
 use crossterm::event::{Event, KeyEventKind};
 use forge_ui::{
-    draw_file_list, draw_scm_sidebar_rows, FileListState, HorizontalScrollbar, PreviewView,
+    draw_file_list, draw_scm_sidebar_indexed, FileListState, HorizontalScrollbar, PreviewView,
     StagingState,
 };
 use ratatui::{
@@ -1133,10 +1133,7 @@ impl Component for NativePane {
                     let mut sticky_headers = std::mem::take(&mut model.scm.sticky_headers);
                     let mut history_sticky = std::mem::take(&mut model.scm.history_sticky);
                     let rows = model.scm_rows();
-                    let split = rows
-                        .iter()
-                        .position(|row| matches!(row, ScmRow::HistorySection { .. }))
-                        .unwrap_or(rows.len());
+                    let split = rows.history_split();
                     let expanded = matches!(
                         rows.get(split),
                         Some(ScmRow::HistorySection { expanded: true, .. })
@@ -1162,7 +1159,7 @@ impl Component for NativePane {
                             .checked_sub(base)
                             .filter(|i| *i < slice.len())
                             .unwrap_or(usize::MAX);
-                        draw_scm_sidebar_rows(
+                        draw_scm_sidebar_indexed(
                             drawer.frame,
                             rect,
                             &theme,
@@ -1181,6 +1178,7 @@ impl Component for NativePane {
                                 sticky_headers: sticky,
                             },
                             slice,
+                            |i| rows.parent_in_slice(base, i),
                         )
                     };
                     let mut layout = draw(top, &rows[..split], 0, &mut scroll, &mut sticky_headers);

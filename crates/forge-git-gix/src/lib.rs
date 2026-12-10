@@ -687,11 +687,16 @@ mod tests {
         let snap = GixReadBackend::new().status_snapshot(root).expect("status");
 
         let st = |name: &str| snap.status_for(&root.join(name));
-        assert_eq!(st("keep.txt"), GitStatus::Modified, "{:?}", snap.entries);
-        assert_eq!(st("gone.txt"), GitStatus::Deleted, "{:?}", snap.entries);
-        assert_eq!(st("staged.txt"), GitStatus::Added, "{:?}", snap.entries);
-        assert_eq!(st("new.txt"), GitStatus::Untracked, "{:?}", snap.entries);
-        assert_eq!(st("ignored.txt"), GitStatus::Ignored, "{:?}", snap.entries);
+        assert_eq!(st("keep.txt"), GitStatus::Modified, "{:?}", snap.entries());
+        assert_eq!(st("gone.txt"), GitStatus::Deleted, "{:?}", snap.entries());
+        assert_eq!(st("staged.txt"), GitStatus::Added, "{:?}", snap.entries());
+        assert_eq!(st("new.txt"), GitStatus::Untracked, "{:?}", snap.entries());
+        assert_eq!(
+            st("ignored.txt"),
+            GitStatus::Ignored,
+            "{:?}",
+            snap.entries()
+        );
 
         assert!(
             snap.unstaged.iter().any(|c| c.path == "keep.txt"),

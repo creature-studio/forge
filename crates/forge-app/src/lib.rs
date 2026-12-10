@@ -19,11 +19,11 @@ use forge_model::JobId;
 use forge_theme::{detect_color_mode, ColorMode};
 use forge_ui::{
     build_scm_rows_with_compact, compact_tree_rows, diff_items, diff_render_hunk_start,
-    expand_ancestors_for_path, file_list_items, find_parent_row, find_scm_parent_row, flatten_tree,
-    init_icons_from_env, scm_entry, scm_jump_to_column, scroll_to_hunk, set_color_mode,
-    staging_items, ActivityTab, ContextAction, ContextMenu, ContextTarget, HorizontalScrollbar,
-    HoverTargets, MarkdownPreview, PaneFocus, PaneLayout, ScmRow, ScrollbarDrag, SplitRowsCache,
-    StagingColumn, TextLang, TextRowsCache, TreeRow, VerticalScrollbar,
+    expand_ancestors_for_path, file_list_items, find_parent_row, flatten_tree, init_icons_from_env,
+    scm_entry, scm_jump_to_column, scroll_to_hunk, set_color_mode, staging_items, ActivityTab,
+    ContextAction, ContextMenu, ContextTarget, HorizontalScrollbar, HoverTargets, MarkdownPreview,
+    PaneFocus, PaneLayout, ScmRow, ScrollbarDrag, SplitRowsCache, StagingColumn, TextLang,
+    TextRowsCache, TreeRow, VerticalScrollbar,
 };
 mod auto_refresh;
 mod files_state;
@@ -866,7 +866,7 @@ impl App {
         self.scm.slices()
     }
 
-    fn scm_rows(&self) -> std::sync::Arc<[ScmRow]> {
+    fn scm_rows(&self) -> std::sync::Arc<forge_ui::ScmProjection> {
         self.scm.cached_rows(
             &self.history.view(),
             self.history.rows_revision(),
@@ -1039,7 +1039,7 @@ impl App {
             }
             ScmRow::Folder { .. } | ScmRow::Change { .. } => {
                 let rows = self.scm_rows();
-                if let Some(parent) = find_scm_parent_row(&rows, self.scm.scm_selected) {
+                if let Some(parent) = rows.parent(self.scm.scm_selected) {
                     self.scm.scm_selected = parent;
                     if self.selected_scm_entry().is_none() {
                         self.preview_state.preview_mode = PreviewMode::Diff;

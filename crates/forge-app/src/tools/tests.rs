@@ -16,7 +16,7 @@ async fn layout_and_terminal_perturbation_preserves_file_git_and_search_state() 
     let root = app.files.root().to_path_buf();
     let selection = app.selected_entry().map(|e| e.path.clone());
     let branch = app.scm.branch.clone();
-    let git_before = app.scm.status().as_ref().unwrap().entries.clone();
+    let git_before = app.scm.status().as_ref().unwrap().entries().clone();
     let query = app.tools.panel.as_ref().unwrap().input.value().to_owned();
     let generation = app.tools.search_generation;
     let row_count = app.tools.panel.as_ref().unwrap().rows.len();
@@ -48,7 +48,7 @@ async fn layout_and_terminal_perturbation_preserves_file_git_and_search_state() 
     assert_eq!(app.files.root(), root);
     assert_eq!(app.selected_entry().map(|e| e.path.clone()), selection);
     assert_eq!(app.scm.branch, branch);
-    assert_eq!(app.scm.status().as_ref().unwrap().entries, git_before);
+    assert_eq!(app.scm.status().as_ref().unwrap().entries(), &git_before);
     assert_eq!(app.tools.panel.as_ref().unwrap().input.value(), query);
     assert_eq!(app.tools.panel.as_ref().unwrap().rows.len(), row_count);
     assert_eq!(app.tools.search_generation, generation);
@@ -70,7 +70,7 @@ async fn layout_and_terminal_perturbation_preserves_file_git_and_search_state() 
     app.handle_key(KeyEvent::new(KeyCode::F(8), KeyModifiers::NONE));
     assert!(!app.agent_desktop());
     assert!(!app.terminals.active.as_ref().unwrap().is_visible());
-    assert_eq!(app.scm.status().as_ref().unwrap().entries, git_before);
+    assert_eq!(app.scm.status().as_ref().unwrap().entries(), &git_before);
     assert_eq!(app.selected_entry().map(|e| e.path.clone()), selection);
     assert_eq!(
         app.preview_state.preview.as_ref().map(|p| p.path.clone()),
@@ -88,7 +88,7 @@ async fn search_cache_invalidation_preserves_workspace_git_layout_and_preview() 
     let root = app.files.root().to_path_buf();
     let selected = app.selected_entry().map(|e| e.path.clone());
     let branch = app.scm.branch.clone();
-    let status = app.scm.status().as_ref().unwrap().entries.clone();
+    let status = app.scm.status().as_ref().unwrap().entries().clone();
     let preview = app.preview_state.preview.as_ref().map(|p| p.path.clone());
     app.preview_state.presentation.preview_scroll = 13;
     app.layout_state.adjust_sidebar(-2);
@@ -98,7 +98,7 @@ async fn search_cache_invalidation_preserves_workspace_git_layout_and_preview() 
     assert_eq!(app.files.root(), root);
     assert_eq!(app.selected_entry().map(|e| e.path.clone()), selected);
     assert_eq!(app.scm.branch, branch);
-    assert_eq!(app.scm.status().as_ref().unwrap().entries, status);
+    assert_eq!(app.scm.status().as_ref().unwrap().entries(), &status);
     assert_eq!(
         app.preview_state.preview.as_ref().map(|p| p.path.clone()),
         preview
@@ -1080,11 +1080,11 @@ async fn sidebar_and_periodic_git_status_do_not_reset_unrelated_diff() {
         .expect("working diff selected");
     assert!(app.preview_state.file_diff.is_some());
     app.preview_state.presentation.preview_scroll = 3;
-    let before = app.scm.status().as_ref().unwrap().entries.clone();
+    let before = app.scm.status().as_ref().unwrap().entries().clone();
     for visible in [false, true, false, true] {
         app.set_sidebar_visible(visible);
         assert!(app.scm.pending_status.is_none());
-        assert_eq!(app.scm.status().as_ref().unwrap().entries, before);
+        assert_eq!(app.scm.status().as_ref().unwrap().entries(), &before);
     }
     app.session.focus = PaneFocus::Preview;
     app.tick_git_status_at(Instant::now() + Duration::from_secs(16));
@@ -1101,7 +1101,7 @@ async fn sidebar_and_periodic_git_status_do_not_reset_unrelated_diff() {
         .status()
         .as_ref()
         .unwrap()
-        .entries
+        .entries()
         .contains_key("000-new.txt"));
     assert_eq!(app.selected_scm_entry(), Some(&entry));
     assert_eq!(

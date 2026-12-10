@@ -1099,7 +1099,40 @@ impl<CB: crate::Callbacks> WrappedScreen<CB> {
         );
     }
 
+    // Printable ASCII is the common PTY output path. Work on one live row,
+    // preserving the generic path's wrapping, last-character and wide-cell
+    // repair semantics. Unicode and control characters use the original path.
+    fn text_ascii(&mut self, c: u8) {
+        let screen = &mut self.screen;
+        let attrs = screen.attrs;
+        let wrap = screen.new_character_should_wrap(1);
+        let on_row = Self::on_row(screen, &mut self.callbacks);
+        let grid = screen.grid_mut();
+        grid.col_wrap(1, wrap, on_row);
+        let pos = grid.pos();
+        let row = grid.drawing_row_mut(pos.row).unwrap();
+        let cell = row.get_mut(pos.col).unwrap();
+        let was_wide = cell.is_wide();
+        cell.set_ascii(c, attrs);
+        if pos.col > 0 {
+            let prev = row.get_mut(pos.col - 1).unwrap();
+            if prev.is_wide() {
+                prev.clear(*prev.attrs());
+            }
+        }
+        if was_wide {
+            // A previously wide cell must have a continuation to its right.
+            row.get_mut(pos.col + 1).unwrap().set_ascii(b' ', attrs);
+        }
+        grid.col_inc(1);
+        screen.last_char = Some(char::from(c));
+    }
+
     pub fn text(&mut self, c: char) {
+        if (' '..='~').contains(&c) {
+            self.text_ascii(c as u8);
+            return;
+        }
         let screen = &mut self.screen;
         let pos = screen.grid().pos();
         let attrs = screen.attrs;

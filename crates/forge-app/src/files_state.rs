@@ -1,5 +1,32 @@
 //! File-tree state transitions accept explicit filter and geometry inputs.
 use super::*;
+
+/// Exact status matches plus component-aware ancestors of matching paths.
+/// Build once per tree rebuild; borrow paths rather than duplicate them.
+struct AllowedScope<'a> {
+    files: &'a HashSet<PathBuf>,
+    ancestors: HashSet<&'a Path>,
+}
+
+impl<'a> AllowedScope<'a> {
+    fn new(files: &'a HashSet<PathBuf>) -> Self {
+        let mut ancestors = HashSet::new();
+        for path in files {
+            for ancestor in path.ancestors().skip(1) {
+                if !ancestors.insert(ancestor) {
+                    // Its ancestors were already inserted by an earlier path.
+                    break;
+                }
+            }
+        }
+        Self { files, ancestors }
+    }
+
+    fn includes(&self, entry: &Entry) -> bool {
+        self.files.contains(entry.path.as_path())
+            || (entry.kind == EntryKind::Directory && self.ancestors.contains(entry.path.as_path()))
+    }
+}
 pub(super) struct FilesState {
     tree_root: PathBuf,
     pub(super) expanded: HashSet<PathBuf>,
@@ -200,9 +227,10 @@ impl FilesState {
 
     pub(super) fn rebuild(&mut self, options: &forge_fs::workspace::SearchOptions, compact: bool) {
         let visible = flatten_tree(&self.tree_root, &self.children, &self.expanded);
+        let scope = options.allowed.as_ref().map(AllowedScope::new);
         let filtered: Vec<_> = visible
             .into_iter()
-            .filter(|row| self.filter_entry(&row.entry, options))
+            .filter(|row| self.filter_entry(&row.entry, options, scope.as_ref()))
             .collect();
         self.visible = if compact {
             compact_tree_rows(&filtered, &self.children)
@@ -217,7 +245,12 @@ impl FilesState {
         }
     }
 
-    fn filter_entry(&self, entry: &Entry, options: &forge_fs::workspace::SearchOptions) -> bool {
+    fn filter_entry(
+        &self,
+        entry: &Entry,
+        options: &forge_fs::workspace::SearchOptions,
+        scope: Option<&AllowedScope<'_>>,
+    ) -> bool {
         // An explicit Open file / Reveal request must be visible even if a
         // previous extension, status or excluded-folder filter hides its path.
         // Never bypass the special .git directory exclusion.
@@ -235,13 +268,8 @@ impl FilesState {
         {
             return false;
         }
-        if let Some(allowed) = &options.allowed {
-            if !allowed.iter().any(|p| {
-                p == &entry.path
-                    || (entry.kind == EntryKind::Directory && p.starts_with(&entry.path))
-            }) {
-                return false;
-            }
+        if scope.is_some_and(|scope| !scope.includes(entry)) {
+            return false;
         }
         entry.kind == EntryKind::Directory
             || options.extension.is_empty()
@@ -400,6 +428,178 @@ mod tests {
             name: path.file_name().unwrap().to_string_lossy().into_owned(),
             path: path.to_owned(),
             kind,
+        }
+    }
+
+    fn legacy_scope_includes(allowed: &HashSet<PathBuf>, entry: &Entry) -> bool {
+        allowed.iter().any(|p| {
+            p == &entry.path || (entry.kind == EntryKind::Directory && p.starts_with(&entry.path))
+        })
+    }
+
+    #[test]
+    fn indexed_scope_matches_component_aware_legacy_scan() {
+        let allowed: HashSet<PathBuf> = [
+            "/workspace/src/main.rs",
+            "/workspace/src/deep/a.rs",
+            "/workspace/src2/a.rs",
+            "/workspace/.hidden/file",
+            "relative/dir/file",
+            "relative/dir/other",
+        ]
+        .into_iter()
+        .map(PathBuf::from)
+        .collect();
+        for scope in [&allowed, &HashSet::new()] {
+            let index = AllowedScope::new(scope);
+            for path in [
+                "/workspace",
+                "/workspace/src",
+                "/workspace/src2",
+                "/workspace/src/deep",
+                "/workspace/src/main.rs",
+                "/workspace/src/missing",
+                "/workspace/sr",
+                "/workspace/src3",
+                "/workspace/.hidden",
+                "/workspace/src2/a.rs",
+                "relative",
+                "relative/dir",
+                "relative/dir/file",
+                "relative/di",
+                "relative/dir2",
+                "/elsewhere",
+                "/workspace/src/./main.rs",
+            ] {
+                for kind in [EntryKind::Directory, EntryKind::File, EntryKind::Symlink] {
+                    let e = entry(Path::new(path), kind);
+                    assert_eq!(
+                        index.includes(&e),
+                        legacy_scope_includes(scope, &e),
+                        "{path}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn status_filter_keeps_revealed_paths_and_hidden_exclusion_semantics() {
+        let root = PathBuf::from("/workspace");
+        let mut files = FilesState::new(root.clone());
+        let src = root.join("src");
+        let other = root.join("src2");
+        let git = root.join(".git");
+        let hidden = root.join(".hidden");
+        let a = src.join("a.rs");
+        let b = other.join("b.rs");
+        files.children.insert(
+            root.clone(),
+            vec![
+                entry(&src, EntryKind::Directory),
+                entry(&other, EntryKind::Directory),
+                entry(&git, EntryKind::Directory),
+                entry(&hidden, EntryKind::Directory),
+            ],
+        );
+        files
+            .children
+            .insert(src.clone(), vec![entry(&a, EntryKind::File)]);
+        files
+            .children
+            .insert(other.clone(), vec![entry(&b, EntryKind::File)]);
+        files.expanded.extend([src.clone(), other.clone()]);
+        let options = forge_fs::workspace::SearchOptions {
+            allowed: Some(
+                [a.clone(), git.join("config"), hidden.join("file")]
+                    .into_iter()
+                    .collect(),
+            ),
+            ..Default::default()
+        };
+        files.rebuild(&options, false);
+        assert_eq!(
+            files
+                .visible
+                .iter()
+                .map(|r| &r.entry.path)
+                .collect::<Vec<_>>(),
+            vec![&src, &a]
+        );
+        files.revealed_path = Some(b.clone());
+        files.rebuild(&options, false);
+        assert_eq!(
+            files
+                .visible
+                .iter()
+                .map(|r| &r.entry.path)
+                .collect::<Vec<_>>(),
+            vec![&src, &a, &other, &b]
+        );
+    }
+
+    #[test]
+    #[ignore = "manual release benchmark: original scan versus indexed file tree rebuild"]
+    fn benchmark_status_filtered_tree() {
+        use std::{hint::black_box, time::Instant};
+        for n in [2_000usize, 10_000, 30_000] {
+            let root = PathBuf::from("/workspace");
+            let mut files = FilesState::new(root.clone());
+            let mut dirs = Vec::new();
+            let mut allowed = HashSet::new();
+            for d in 0..100 {
+                let dir = root.join(format!("dir-{d:03}"));
+                dirs.push(entry(&dir, EntryKind::Directory));
+                files.expanded.insert(dir.clone());
+                let mut kids = Vec::new();
+                for i in 0..n / 100 {
+                    let path = dir.join(format!("file-{i:04}.rs"));
+                    if i % 2 == 0 {
+                        allowed.insert(path.clone());
+                    }
+                    kids.push(entry(&path, EntryKind::File));
+                }
+                files.children.insert(dir, kids);
+            }
+            files.children.insert(root, dirs);
+            let options = forge_fs::workspace::SearchOptions {
+                allowed: Some(allowed),
+                ..Default::default()
+            };
+            // Same flattening, filtering and allocation as ddee0df, on identical data.
+            let unrestricted = forge_fs::workspace::SearchOptions {
+                allowed: None,
+                ..options.clone()
+            };
+            let mut old_times = Vec::new();
+            let mut new_times = Vec::new();
+            for _ in 0..3 {
+                let start = Instant::now();
+                let old: Vec<_> = flatten_tree(&files.tree_root, &files.children, &files.expanded)
+                    .into_iter()
+                    .filter(|r| {
+                        files.filter_entry(&r.entry, &unrestricted, None)
+                            && legacy_scope_includes(options.allowed.as_ref().unwrap(), &r.entry)
+                    })
+                    .collect();
+                old_times.push(start.elapsed());
+                black_box(&old);
+                let start = Instant::now();
+                files.rebuild(&options, false);
+                new_times.push(start.elapsed());
+                black_box(&files.visible);
+                assert_eq!(old, files.visible);
+            }
+            old_times.sort();
+            new_times.sort();
+            let a = old_times[1].as_secs_f64() * 1000.0;
+            let b = new_times[1].as_secs_f64() * 1000.0;
+            println!(
+                "rows={} allowed={} legacy_ms={a:.3} indexed_ms={b:.3} speedup={:.2}x",
+                n + 100,
+                n / 2,
+                a / b
+            );
         }
     }
 

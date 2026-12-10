@@ -2,9 +2,11 @@
 //! thread; the UI never blocks on PTY reads and never stores unbounded output.
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
 use portable_pty::{native_pty_system, CommandBuilder, MasterPty, PtySize};
+#[cfg(all(test, unix))]
+use ratatui::style::Modifier;
 use ratatui::{
     layout::Rect,
-    style::{Color, Modifier, Style},
+    style::{Color, Style},
     Frame,
 };
 #[cfg(test)]
@@ -28,6 +30,7 @@ type MouseTracking = (
 mod cwd;
 mod input;
 mod location;
+mod paint;
 mod recovery;
 #[cfg(unix)]
 mod remote;
@@ -753,20 +756,9 @@ impl EmbeddedTerminal {
                     if screen.scrollback() != 0 {
                         return observation.status(self.is_visible());
                     }
-                    let (rows, cols) = screen.size();
-                    let text = if profile == "agent:agy" {
-                        // The verified sign-in screen is drawn near the top
-                        // and can have many empty rows below it.
-                        screen.rows(0, cols.get()).collect::<Vec<_>>().join("\n")
-                    } else {
-                        screen
-                            .rows(0, cols.get())
-                            .skip(usize::from(rows.get().saturating_sub(12)))
-                            .collect::<Vec<_>>()
-                            .join("\n")
-                    };
+                    let evidence = observation.screen_evidence(profile, screen);
                     drop(parser);
-                    observation.sample(profile, revision, &text, self.is_visible());
+                    observation.sample_screen(profile, revision, evidence, self.is_visible());
                 }
             }
         }
@@ -1961,92 +1953,19 @@ impl EmbeddedTerminal {
                     (end, start)
                 }
             });
-        for y in 0..area.height {
-            let row_cells = snapshot.row(usize::from(y));
-            for x in 0..area.width {
-                let Some(cell) = row_cells[usize::from(x)].as_ref() else {
-                    let cell = &mut frame.buffer_mut()[(area.x + x, area.y + y)];
-                    cell.reset();
-                    cell.set_symbol(" ")
-                        .set_style(Style::default().fg(fg).bg(bg));
-                    continue;
-                };
-                // Render all VT SGR attributes. Missing inverse/dim/italic/
-                // underline made Codex markdown differ from a real terminal.
-                let mut attrs = Modifier::empty();
-                if cell.bold() {
-                    attrs |= Modifier::BOLD;
-                }
-                if cell.dim() {
-                    attrs |= Modifier::DIM;
-                }
-                if cell.italic() {
-                    attrs |= Modifier::ITALIC;
-                }
-                if cell.underline() {
-                    attrs |= Modifier::UNDERLINED;
-                }
-                if cell.inverse() {
-                    attrs |= Modifier::REVERSED;
-                }
-                let mut style = Style::default()
-                    .fg(to_color(cell.fgcolor(), fg, colors))
-                    .bg(to_color(cell.bgcolor(), bg, colors))
-                    .add_modifier(attrs);
-                if selection.is_some_and(|(start, end)| {
-                    let row = snapshot.first_row + i64::from(y);
-                    let left = if cell.is_wide_continuation() {
-                        x.saturating_sub(1)
-                    } else {
-                        x
-                    };
-                    let right = if cell.is_wide() {
-                        x.saturating_add(1)
-                    } else {
-                        x
-                    };
-                    if self.selection.is_some()
-                        && self.selection_gesture.unit == selection::Unit::Block
-                    {
-                        row >= start.1
-                            && row <= end.1
-                            && right >= start.0.min(end.0)
-                            && left <= start.0.max(end.0)
-                    } else {
-                        (row, right) >= (start.1, start.0) && (row, left) <= (end.1, end.0)
-                    }
-                }) {
-                    if self.selection.is_some() {
-                        style = selection::highlight(style, bg, fg);
-                    } else {
-                        // Native child input keeps its existing visual-only feedback.
-                        style = style.add_modifier(Modifier::REVERSED);
-                    }
-                }
-                if self.search.open && self.search.revision == Some(snapshot.parser_revision) {
-                    let point = (snapshot.first_row + i64::from(y), x);
-                    // Sorted hit ranges: binary lookup, no per-cell linear scan.
-                    let i = self.search.hits.partition_point(|hit| hit.end < point);
-                    if let Some(hit) = self.search.hits.get(i).filter(|hit| hit.start <= point) {
-                        style = style
-                            .fg(Color::Black)
-                            .bg(if self.search.selected_hit() == Some(*hit) {
-                                Color::LightYellow
-                            } else {
-                                Color::Yellow
-                            })
-                            .remove_modifier(Modifier::REVERSED);
-                    }
-                }
-                let symbol = cell.contents();
-                let symbol = if symbol.is_empty() { " " } else { symbol };
-                // Ratatui's set_style merges modifiers; reset the cell first
-                // so a prior frame's highlight/inverse cannot leak through.
-                let cell_out = &mut frame.buffer_mut()[(area.x + x, area.y + y)];
-                cell_out.reset();
-                cell_out.set_symbol(symbol).set_style(style);
-            }
-        }
+        paint::draw(
+            frame.buffer_mut(),
+            area,
+            snapshot,
+            paint::Options {
+                fg,
+                bg,
+                selection,
+                host_selection: self.selection.is_some(),
+                block_selection: self.selection_gesture.unit == selection::Unit::Block,
+                search: &self.search,
+            },
+        );
         if self.search.open {
             let stale = self.search.revision != Some(snapshot.parser_revision);
             let count = if stale {

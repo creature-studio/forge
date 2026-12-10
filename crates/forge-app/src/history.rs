@@ -823,12 +823,12 @@ impl App {
                             .expanded_dirs_mut()
                             .remove(&dir_key(&oid, &path));
                     }
-                } else if let Some(parent) = find_scm_parent_row(&rows, index) {
+                } else if let Some(parent) = rows.parent(index) {
                     self.scm.scm_selected = parent;
                 }
             }
             ScmRow::CommitFile { .. } => {
-                if let Some(parent) = find_scm_parent_row(&rows, index) {
+                if let Some(parent) = rows.parent(index) {
                     self.scm.scm_selected = parent;
                 }
             }
