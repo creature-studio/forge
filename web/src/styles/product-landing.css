@@ -1,42 +1,4 @@
-/* Product-first landing page. Scoped to home pages; docs retain their own theme. */
-html:has(.hero-plane) {
-  --bg-canvas: #f8f8f4;
-  --bg-elevated: #f0f1eb;
-  --bg-surface: #fff;
-  --bg-surface-hover: #edeee8;
-  --border-subtle: #e2e4dc;
-  --border-mid: #d3d8ce;
-  --border-strong: #a9b5a9;
-  --ink: #19251e;
-  --ink-secondary: #526057;
-  --ink-muted: #68746c;
-  --accent: #216849;
-  --accent-strong: #175038;
-  --accent-ink: #fff;
-  --accent-soft: #e7efe8;
-  --accent-border: #b6ccbc;
-  --header-h: 68px;
-  color-scheme: light;
-}
-body:has(.hero-plane) .shell { width: min(1120px, calc(100% - 64px)); }
-body:has(.hero-plane) .site-header {
-  background: #f8f8f4f2;
-  backdrop-filter: blur(12px);
-  -webkit-backdrop-filter: blur(12px);
-}
-body:has(.hero-plane) .brand-mark {
-  background: #e6eee6;
-  border-color: #c6d6c9;
-  border-radius: 8px;
-}
-body:has(.hero-plane) .primary-nav a[aria-current="page"]::after { box-shadow: none; }
-body:has(.hero-plane) .icon-btn-link:hover,
-body:has(.hero-plane) .lang-switch:hover { background: var(--bg-elevated); }
-body:has(.hero-plane) .btn { border-radius: 8px; box-shadow: none; }
-body:has(.hero-plane) .btn-primary:hover { background: var(--accent-strong); border-color: var(--accent-strong); box-shadow: none; }
-body:has(.hero-plane) .btn-secondary { background: transparent; }
-body:has(.hero-plane) .btn-secondary:hover { background: var(--bg-elevated); }
-
+/* Product-first landing layout; palette and shared components live in main.css. */
 body:has(.hero-plane) .hero-plane {
   min-height: auto;
   display: block;

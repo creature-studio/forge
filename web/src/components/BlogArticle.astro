@@ -31,7 +31,7 @@ const sections = headings.filter(h => h.depth === 2 || h.depth === 3);
   .article-meta { display: flex; gap: 10px 18px; flex-wrap: wrap; font-size: 12px; color: var(--ink-secondary); }
   .article-summary { color: var(--ink-secondary); line-height: 1.7; }
   .article-grid { display: grid; grid-template-columns: minmax(0, 1fr) 220px; gap: 52px; align-items: start; }
-  .article-body { min-width: 0; max-width: 76ch; line-height: 1.8; }
+  .article-body { min-width: 0; width: 100%; max-width: 76ch; line-height: 1.8; }
   .article-body :global(h2), .article-body :global(h3) { scroll-margin-top: 90px; }
   .article-body :global(pre) { max-width: 100%; overflow-x: auto; padding: 16px; border: 1px solid var(--border-mid); border-radius: 6px; }
   .article-toc { position: sticky; top: 90px; }
@@ -40,5 +40,5 @@ const sections = headings.filter(h => h.depth === 2 || h.depth === 3);
   .article-toc a:hover { color: var(--accent); }
   .article-toc .nested { padding-left: 12px; }
   .article-end { margin-top: 40px; border-top: 1px solid var(--border-mid); padding-top: 24px; }
-  @media(max-width: 850px) { .article-grid { display: flex; flex-direction: column; gap: 24px; } .article-toc { position: static; order: -1; } .article-page { padding: 32px 0 60px; } }
+  @media(max-width: 850px) { .article-grid { display: flex; flex-direction: column; gap: 24px; } .article-toc { position: static; order: -1; width: 100%; min-width: 0; overflow-wrap: anywhere; } .article-page { padding: 32px 0 60px; } }
 </style>
