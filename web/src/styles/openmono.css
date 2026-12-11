@@ -1,0 +1,29 @@
+/* OpenMono 1.001, licensed under SIL OFL 1.1; see public/assets/fonts/openmono/OFL.txt. */
+@font-face {
+  font-family: "OpenMono";
+  src: url("/assets/fonts/openmono/OpenMono-Regular.woff2") format("woff2");
+  font-style: normal;
+  font-weight: 400;
+  font-display: swap;
+}
+@font-face {
+  font-family: "OpenMono";
+  src: url("/assets/fonts/openmono/OpenMono-Medium.woff2") format("woff2");
+  font-style: normal;
+  font-weight: 500;
+  font-display: swap;
+}
+@font-face {
+  font-family: "OpenMono";
+  src: url("/assets/fonts/openmono/OpenMono-Bold.woff2") format("woff2");
+  font-style: normal;
+  font-weight: 700;
+  font-display: swap;
+}
+@font-face {
+  font-family: "OpenMono";
+  src: url("/assets/fonts/openmono/OpenMono-Italic.woff2") format("woff2");
+  font-style: italic;
+  font-weight: 400;
+  font-display: swap;
+}

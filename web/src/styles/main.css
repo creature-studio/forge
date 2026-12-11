@@ -1,3 +1,5 @@
+@import './openmono.css';
+
 /* Forge Design System — Precision Obsidian & Phosphor Emerald */
 :root {
   --bg-canvas: #07090d;
@@ -16,8 +18,8 @@
   --accent-soft: rgba(46, 229, 157, 0.1);
   --accent-border: rgba(46, 229, 157, 0.34);
   --header-h: 64px;
-  --font-sans: 'Inter', -apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', 'Hiragino Sans GB', 'Noto Sans CJK SC', 'Microsoft YaHei', sans-serif;
-  --font-mono: 'JetBrains Mono', 'SFMono-Regular', ui-monospace, Menlo, Monaco, Consolas, monospace;
+  --font-sans: 'OpenMono', 'PingFang SC', 'Hiragino Sans GB', 'Noto Sans CJK SC', 'Microsoft YaHei', ui-monospace, monospace;
+  --font-mono: var(--font-sans);
   --ease-out: cubic-bezier(0.22, 1, 0.36, 1);
 
   font-family: var(--font-sans);

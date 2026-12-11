@@ -1,0 +1,209 @@
+/* Product-first landing page. Scoped to home pages; docs retain their own theme. */
+html:has(.hero-plane) {
+  --bg-canvas: #f8f8f4;
+  --bg-elevated: #f0f1eb;
+  --bg-surface: #fff;
+  --bg-surface-hover: #edeee8;
+  --border-subtle: #e2e4dc;
+  --border-mid: #d3d8ce;
+  --border-strong: #a9b5a9;
+  --ink: #19251e;
+  --ink-secondary: #526057;
+  --ink-muted: #68746c;
+  --accent: #216849;
+  --accent-strong: #175038;
+  --accent-ink: #fff;
+  --accent-soft: #e7efe8;
+  --accent-border: #b6ccbc;
+  --header-h: 68px;
+  color-scheme: light;
+}
+body:has(.hero-plane) .shell { width: min(1120px, calc(100% - 64px)); }
+body:has(.hero-plane) .site-header {
+  background: #f8f8f4f2;
+  backdrop-filter: blur(12px);
+  -webkit-backdrop-filter: blur(12px);
+}
+body:has(.hero-plane) .brand-mark {
+  background: #e6eee6;
+  border-color: #c6d6c9;
+  border-radius: 8px;
+}
+body:has(.hero-plane) .primary-nav a[aria-current="page"]::after { box-shadow: none; }
+body:has(.hero-plane) .icon-btn-link:hover,
+body:has(.hero-plane) .lang-switch:hover { background: var(--bg-elevated); }
+body:has(.hero-plane) .btn { border-radius: 8px; box-shadow: none; }
+body:has(.hero-plane) .btn-primary:hover { background: var(--accent-strong); border-color: var(--accent-strong); box-shadow: none; }
+body:has(.hero-plane) .btn-secondary { background: transparent; }
+body:has(.hero-plane) .btn-secondary:hover { background: var(--bg-elevated); }
+
+body:has(.hero-plane) .hero-plane {
+  min-height: auto;
+  display: block;
+  padding: clamp(54px, 5.5vw, 80px) 0 72px;
+}
+body:has(.hero-plane) .hero-plane::before,
+body:has(.hero-plane) .hero-plane::after,
+body:has(.hero-plane) .final-cta::before { display: none; }
+body:has(.hero-plane) .hero-layout {
+  grid-template-columns: minmax(0, 1fr);
+  gap: clamp(30px, 4vw, 48px);
+}
+body:has(.hero-plane) .hero-column {
+  max-width: 960px;
+  margin-inline: auto;
+  text-align: center;
+  width: 100%;
+}
+body:has(.hero-plane) .hero-kicker {
+  margin-bottom: 20px;
+  font-size: 11px;
+  letter-spacing: .08em;
+  color: var(--ink-secondary);
+}
+body:has(.hero-plane) .hero-kicker-dot { box-shadow: none; }
+body:has(.hero-plane) .hero-brand {
+  font-size: clamp(15px, 1.8vw, 20px);
+  letter-spacing: -.02em;
+  line-height: 1.4;
+  font-weight: 700;
+  background: none;
+  color: var(--accent);
+  margin: 0 0 12px;
+}
+body:has(.hero-plane) .hero-headline {
+  font-size: clamp(36px, 5.7vw, 76px);
+  line-height: 1.035;
+  letter-spacing: -.055em;
+  font-weight: 700;
+  color: var(--ink);
+  text-wrap: balance;
+  margin: 0 auto 24px;
+}
+html[lang="zh-CN"] body:has(.hero-plane) .hero-headline { letter-spacing: -.045em; font-size: clamp(36px, 5.9vw, 76px); }
+body:has(.hero-plane) .hero-summary {
+  max-width: 760px;
+  margin: 0 auto 28px;
+  font-size: clamp(15px, 1.55vw, 18px);
+  line-height: 1.7;
+  text-wrap: pretty;
+}
+body:has(.hero-plane) .hero-actions,
+body:has(.hero-plane) .hero-platforms { justify-content: center; }
+body:has(.hero-plane) .hero-actions { margin-bottom: 0; }
+body:has(.hero-plane) .hero-actions .btn { height: 48px; padding-inline: 23px; font-size: 15px; }
+body:has(.hero-plane) .hero-platforms { margin-top: 16px; }
+body:has(.hero-plane) .hero-platforms .sep { color: var(--border-strong); }
+body:has(.hero-plane) .cli-install {
+  max-width: 545px;
+  margin-inline: auto;
+  margin-bottom: 8px;
+  border-radius: 8px;
+  background: #fff;
+  text-align: left;
+}
+body:has(.hero-plane) .cli-command { color: var(--ink); font-size: 12px; }
+body:has(.hero-plane) .cli-copy-btn { background: var(--bg-elevated); }
+body:has(.hero-plane) .cli-copy-btn:hover { background: var(--accent-soft); }
+body:has(.hero-plane) .cli-install.is-copied { box-shadow: 0 0 0 2px var(--accent-soft); }
+
+body:has(.hero-plane) .hero-installers { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 12px; }
+body:has(.hero-plane) .hero-installers .cli-install { margin: 0; max-width: none; }
+body:has(.hero-plane) .mobile-nav nav { background: var(--bg-surface); box-shadow: 0 12px 30px #152b2420; }
+/* Keep authentic dark TUI screenshots as the focal point, including their chrome. */
+body:has(.hero-plane) .workspace-stage {
+  --ink: #f2f5f9;
+  --ink-secondary: #b4c0cb;
+  --ink-muted: #9aa8b7;
+  --accent: #61dfa7;
+  --border-subtle: #28313a;
+  border: 1px solid #354239;
+  border-radius: 12px;
+  box-shadow: 0 28px 65px -28px #1a332b65, 0 5px 16px #172a2014;
+  background: #111820;
+  color-scheme: dark;
+}
+body:has(.hero-plane) .stage-chrome { padding: 12px 16px; }
+body:has(.hero-plane) .stage-tab[aria-selected="true"] { border-color: #385e4b; background: #233e32; }
+body:has(.hero-plane) .stage-statusbar { padding: 11px 16px; }
+body:has(.hero-plane) .editorial-section { padding: clamp(64px, 8vw, 108px) 0; }
+body:has(.hero-plane) .section-header-split { display: block; max-width: 720px; margin-bottom: 42px; }
+body:has(.hero-plane) .section-header-split .section-lead { margin-top: 16px; }
+body:has(.hero-plane) .section-kicker,
+body:has(.hero-plane) .workflow-col-kicker { color: var(--accent); letter-spacing: .075em; }
+body:has(.hero-plane) .section-kicker::before { display: none; }
+body:has(.hero-plane) .section-title,
+body:has(.hero-plane) .final-cta-copy h2 {
+  font-size: clamp(32px, 4.5vw, 52px);
+  line-height: 1.12;
+  font-weight: 700;
+  letter-spacing: -.045em;
+  text-wrap: balance;
+}
+body:has(.hero-plane) .section-lead { font-size: 16px; }
+body:has(.hero-plane) .ledger-frame { display: block; border: 0; }
+body:has(.hero-plane) .telemetry-column { border: 0; padding: 0; gap: 18px; }
+body:has(.hero-plane) .telemetry-metrics {
+  border: 0;
+  padding: 0;
+  gap: 14px;
+  margin-top: 15px;
+}
+body:has(.hero-plane) .metric-cell {
+  background: #fff;
+  border: 1px solid var(--border-subtle);
+  border-radius: 12px;
+  min-height: 158px;
+  padding: clamp(18px, 3vw, 32px);
+  display: flex;
+  flex-direction: column;
+  justify-content: space-between;
+}
+body:has(.hero-plane) .metric-value { font-family: var(--font-sans); font-size: clamp(30px, 4.4vw, 54px); font-weight: 700; }
+body:has(.hero-plane) .metric-label { font-size: 14px; }
+body:has(.hero-plane) .principles-column {
+  display: grid;
+  grid-template-columns: repeat(3,minmax(0,1fr));
+  gap: 24px;
+  margin-top: 45px;
+  border-top: 1px solid var(--border-subtle);
+}
+body:has(.hero-plane) .principle-row { display: block; padding: 22px 0 0; border: 0; }
+body:has(.hero-plane) .principle-index { display: block; margin-bottom: 12px; }
+body:has(.hero-plane) .principle-body h3 { font-size: 18px; }
+body:has(.hero-plane) .modality-matrix li,
+body:has(.hero-plane) .release-banner-text { color: var(--ink); }
+body:has(.hero-plane) .modality-frame { box-shadow: 0 16px 36px -22px #19372965; border-color: #bac6bb; }
+body:has(.hero-plane) .modality-grid { gap: clamp(32px, 5vw, 70px); }
+body:has(.hero-plane) .release-banner { background: var(--bg-elevated); }
+body:has(.hero-plane) .keybinding-strip { background: var(--bg-elevated); }
+body:has(.hero-plane) .final-cta { background: #edf1e9; }
+body:has(.hero-plane) .site-footer { background: var(--bg-canvas); }
+@media (max-width: 780px) {
+  body:has(.hero-plane) .shell { width: calc(100% - 40px); }
+  body:has(.hero-plane) .hero-installers { grid-template-columns: 1fr; }
+  body:has(.hero-plane) .principles-column { grid-template-columns: 1fr; gap: 12px; }
+  body:has(.hero-plane) .principle-row { padding-top: 16px; }
+  body:has(.hero-plane) .hero-plane { padding: 54px 0 52px; }
+}
+@media (max-width: 640px) {
+  body:has(.hero-plane) .shell { width: calc(100% - 32px); }
+  body:has(.hero-plane) .header-inner { gap: 10px; }
+  body:has(.hero-plane) .version-pill { display: none; }
+  body:has(.hero-plane) .header-actions { gap: 6px; }
+  body:has(.hero-plane) .hero-headline { letter-spacing: -.045em; }
+  body:has(.hero-plane) .hero-summary { margin-bottom: 22px; }
+  body:has(.hero-plane) .metric-cell { min-height: 110px; }
+  body:has(.hero-plane) .stage-chrome { padding: 9px; }
+  body:has(.hero-plane) .stage-statusbar { padding: 10px; }
+  body:has(.hero-plane) .hero-actions .btn { padding-inline: 15px; }
+}
+
+/* Monospace needs a little more room for long labels. */
+body:has(.hero-plane) .primary-nav { gap: 20px; }
+body:has(.hero-plane) .hero-summary { font-size: clamp(14px, 1.4vw, 17px); }
+@media (max-width: 380px) {
+  body:has(.hero-plane) .wordmark { font-size: 15px; gap: 7px; }
+  body:has(.hero-plane) .btn-nav { padding-inline: 8px; }
+  body:has(.hero-plane) .hero-actions .btn { font-size: 13px; padding-inline: 12px; }
+}
