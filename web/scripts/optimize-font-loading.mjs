@@ -55,19 +55,11 @@ for (const style of ['Regular','Medium','Bold','Italic']) {
   console.log('OpenMono '+style+': '+chars.length+' codepoints; '+bytes.length+' -> '+subset.length+' bytes');
 }
 
-// The site uses one static global CJK stylesheet. Select only a small number
-// of its actual first-screen font slices, not all of the manifest.
+// Preload one local variable Chinese font instead of dozens of CDN slices.
 const cjkFile = files.find(p=>p.includes('/assets/fonts/cjk/subset-')&&p.endsWith('.css'));
 const cjk = cjkFile ? texts.get(cjkFile) : '';
-const slices = [...cjk.matchAll(/@font-face\{font-family:"Forge MiSans";font-weight:(\d+);[^}]*?src:url\("([^"]+)"\)[^}]*?unicode-range:([^;]+);\}/g)].map(m=>({
-  weight:Number(m[1]),url:m[2],codes:new Set([...m[3].matchAll(/U\+([0-9a-f]+)/gi)].map(x=>parseInt(x[1],16)))
-}));
-function textOnly(html) { return html.replace(/<[^>]*>/g,' '); }
-function pick(text,weight,max) {
-  const cps=[...new Set([...textOnly(text)].map(c=>c.codePointAt(0)))];
-  return slices.filter(s=>s.weight===weight).map(s=>({url:s.url,score:cps.filter(cp=>s.codes.has(cp)).length}))
-    .filter(x=>x.score).sort((a,b)=>b.score-a.score||a.url.localeCompare(b.url)).slice(0,max).map(x=>x.url);
-}
+const miMatch = cjk.match(/font-family:"Forge MiSans";src:url\("\.\/([^"]+)"\)/);
+const miURL = miMatch ? '/assets/fonts/cjk/'+miMatch[1] : '';
 const fontLink = url => '<link data-forge-font-hint rel="preload" href="'+url+'" as="font" type="font/woff2" crossorigin>';
 const cssPaths = new Map();
 for (const [file, original] of texts) {
@@ -86,17 +78,12 @@ for (const [file,original] of texts) {
   for (const [from,to] of replacements) text=text.replaceAll('/assets/fonts/openmono/'+from,'/assets/fonts/openmono/'+to);
   if (pages.includes(file)) {
     const zh=/<html\b[^>]*\blang="zh(?:-CN)?"/i.test(text);
-    const heading=text.match(/<h[12]\b[^>]*class="[^"]*hero-headline[^"]*"[^>]*>[\s\S]*?<\/h[12]>/i)?.[0]||text.match(/<h1\b[^>]*>[\s\S]*?<\/h1>/i)?.[0]||'';
-    const header=text.match(/<header\b[^>]*class="[^"]*site-header[^"]*"[^>]*>[\s\S]*?<\/header>/i)?.[0]||'';
-    const summary=text.match(/<p\b[^>]*class="[^"]*(?:hero-summary|guide-lead|releases-lead|blog-heading)[^"]*"[^>]*>[\s\S]*?<\/p>/i)?.[0]||'';
-    const selected=zh?[...new Set([...pick(heading,700,2),...pick(header,400,1),...pick(summary,400,1)])]:[];
-    const links=(zh&&slices.length?'<link data-forge-font-hint rel="preconnect" href="https://cdn-file.hyperos.mi.com" crossorigin>':'')
+    const links=(zh&&miURL?fontLink(miURL):'')
       +fontLink('/assets/fonts/openmono/'+replacements.get('OpenMono-Regular.woff2'))
-      +fontLink('/assets/fonts/openmono/'+replacements.get('OpenMono-Bold.woff2'))
-      +selected.map(fontLink).join('');
+      +fontLink('/assets/fonts/openmono/'+replacements.get('OpenMono-Bold.woff2'));
     // Put hints immediately after charset, before the CSS. No script or blank screen.
     text=text.replace(/<link\b[^>]*data-forge-font-hint[^>]*>/g,"").replace(/(<meta\s+charset="[^"]+"\s*\/?>)/i,'$1'+links);
   }
   if(text!==original) await writeFile(file,text);
 }
-console.log('Font preload hints injected into '+pages.length+' pages (max 4 remote slices per Chinese page).');
+console.log('Font preload hints injected into '+pages.length+' pages (one local CJK font per Chinese page).');
