@@ -9,7 +9,7 @@
     "preview": "astro preview",
     "check:site": "npm run build && python3 ../scripts/check-site-seo.py",
     "prebuild": "node scripts/copy-installer.mjs",
-    "postbuild": "node scripts/ensure-sitemap-legacy.mjs && node scripts/subset-cjk.mjs"
+    "postbuild": "node scripts/ensure-sitemap-legacy.mjs && node scripts/subset-cjk.mjs && node scripts/optimize-font-loading.mjs"
   },
   "dependencies": {
     "@astrojs/sitemap": "^3.7.0",

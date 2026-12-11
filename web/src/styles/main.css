@@ -18,7 +18,7 @@
   --accent-soft: #e7efe8;
   --accent-border: #b6ccbc;
   --header-h: 68px;
-  --font-sans: 'Forge MiSans', 'Forge CJK', 'OpenMono', 'PingFang SC', 'Hiragino Sans GB', 'Noto Sans CJK SC', 'Microsoft YaHei', ui-monospace, monospace;
+  --font-sans: 'Forge MiSans', 'Forge CJK', 'OpenMono', 'Forge Mono Fallback', 'PingFang SC', 'Hiragino Sans GB', 'Noto Sans CJK SC', 'Microsoft YaHei', ui-monospace, monospace;
   --font-mono: var(--font-sans);
   --ease-out: cubic-bezier(0.22, 1, 0.36, 1);
 

@@ -41,6 +41,10 @@ Astro's sitemap integration generates `sitemap-index.xml` and
 
 Production builds scan generated HTML and JavaScript for Han characters and CJK punctuation, including encoded text, then create a hashed WOFF2 variable subset (400–700) and CSS unicode-range. Only the subset and its OFL license are deployed. OpenMono remains the Latin face. For Chinese, the build also selects the matching official MiSans WOFF2 slices (400, 500, 700) and restricts their CSS ranges to site characters. These font binaries are served directly by Xiaomi; they are neither modified nor redistributed by Forge. The local Noto subset is retained as a fallback. MiSans is credited in the footer. A pinned, SHA-256-verified Noto Sans SC source is downloaded once into the build machine cache (XDG_CACHE_HOME or ~/.cache/forge-fonts). The build fails if any selected glyph is missing. Development mode uses the existing system Chinese fallback until a production build is generated.
 
+## Font loading
+
+Production builds also subset OpenMono for the site, preserve its original source files, calibrate fallback font metrics, and add early preload hints for the two primary OpenMono faces and up to four official MiSans slices on Chinese pages. Content-hashed CSS and font URLs prevent stale cache conflicts.
+
 ## Visual identity
 
 The site uses a light paper-and-forest terminal aesthetic

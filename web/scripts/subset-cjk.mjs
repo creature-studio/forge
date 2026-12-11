@@ -105,7 +105,7 @@ for (let i = 0; i < codepoints.length; i++) {
   ranges.push('U+' + hex(start) + (end === start ? '' : '-' + hex(end)));
 }
 const filename = 'noto-sans-sc-' + sha(subset).slice(0, 16) + '.woff2';
-const css = '@font-face{font-family:"Forge CJK";src:url("./' + filename + '") format("woff2");font-style:normal;font-weight:400 700;font-display:swap;unicode-range:' + ranges.join(',') + ';}\n';
+const css = '@font-face{font-family:"Forge CJK";src:url("./' + filename + '") format("woff2");font-style:normal;font-weight:400 700;font-display:swap;ascent-override:104.4%;descent-override:28.2%;line-gap-override:0%;unicode-range:' + ranges.join(',') + ';}\n';
 const combinedCss = css + await misansCss(codepoints);
 const cssName = 'subset-' + sha(combinedCss).slice(0, 16) + '.css';
 await mkdir(output, { recursive: true });
