@@ -9,11 +9,15 @@
     "preview": "astro preview",
     "check:site": "npm run build && python3 ../scripts/check-site-seo.py",
     "prebuild": "node scripts/copy-installer.mjs",
-    "postbuild": "node scripts/ensure-sitemap-legacy.mjs"
+    "postbuild": "node scripts/ensure-sitemap-legacy.mjs && node scripts/subset-cjk.mjs"
   },
   "dependencies": {
     "@astrojs/sitemap": "^3.7.0",
     "@lucide/astro": "^1.73.0",
     "astro": "^5.16.0"
+  },
+  "devDependencies": {
+    "fontkit": "2.0.4",
+    "subset-font": "2.10.0"
   }
 }

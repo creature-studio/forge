@@ -37,10 +37,14 @@ Astro's sitemap integration generates `sitemap-index.xml` and
 - `scripts/check-site-seo.py` validates the built output, links, schema, and
   sitemap.
 
+## Build-time Chinese font subset
+
+Production builds scan generated HTML and JavaScript for Han characters and CJK punctuation, including encoded text, then create a hashed WOFF2 variable subset (400–700) and CSS unicode-range. Only the subset and its OFL license are deployed. OpenMono remains the Latin face. A pinned, SHA-256-verified Noto Sans SC source is downloaded once into the build machine cache (XDG_CACHE_HOME or ~/.cache/forge-fonts). The build fails if any selected glyph is missing. Development mode uses the existing system Chinese fallback until a production build is generated.
+
 ## Visual identity
 
-The site uses a dark obsidian-and-phosphor-emerald terminal aesthetic
-(`#07090d` canvas, `#2ee59d` accent), genuine Forge TUI screenshots, and
+The site uses a light paper-and-forest terminal aesthetic
+(`#f8f8f4` canvas, `#216849` accent), genuine Forge TUI screenshots, and
 tree-shaken **@lucide/astro** SVG components. Do not replace real Forge
 screenshots with synthetic mockups. Keep the GitHub release matrix and download
 links accurate, and preserve phone-width usability across both languages.
