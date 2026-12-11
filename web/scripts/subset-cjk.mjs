@@ -6,6 +6,7 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import subsetFont from 'subset-font';
 import * as fontkit from 'fontkit';
+import { misansCss } from './misans-css.mjs';
 
 const dist = fileURLToPath(new URL('../dist/', import.meta.url));
 const revision = '2894aab31764f10f29c421bdfd2340d3b382d384';
@@ -105,11 +106,12 @@ for (let i = 0; i < codepoints.length; i++) {
 }
 const filename = 'noto-sans-sc-' + sha(subset).slice(0, 16) + '.woff2';
 const css = '@font-face{font-family:"Forge CJK";src:url("./' + filename + '") format("woff2");font-style:normal;font-weight:400 700;font-display:swap;unicode-range:' + ranges.join(',') + ';}\n';
-const cssName = 'subset-' + sha(css).slice(0, 16) + '.css';
+const combinedCss = css + await misansCss(codepoints);
+const cssName = 'subset-' + sha(combinedCss).slice(0, 16) + '.css';
 await mkdir(output, { recursive: true });
 await Promise.all([
   writeFile(path.join(output, filename), subset),
-  writeFile(path.join(output, cssName), css),
+  writeFile(path.join(output, cssName), combinedCss),
   writeFile(path.join(output, 'OFL.txt'), license),
 ]);
 for (const file of pages) {
