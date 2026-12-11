@@ -31,11 +31,11 @@ const sortedPosts = [...posts].sort((a, b) => b.published.localeCompare(a.publis
   </main>
 </Base>
 <style>
-  .blog-page { max-width: 960px; padding: 76px 0 96px; min-height: 62vh; }
+  .blog-page { max-width: 1240px; padding: 76px 0 96px; min-height: 62vh; }
   .blog-heading { margin-bottom: 46px; }
   .blog-eyebrow { font-family: var(--font-mono); font-size: 12px; color: var(--accent); letter-spacing: .08em; }
   h1 { font-size: clamp(32px, 5vw, 48px); line-height: 1.2; margin: 14px 0; }
-  .blog-heading p, .blog-entry p { color: var(--ink-secondary); line-height: 1.75; max-width: 76ch; }
+  .blog-heading p, .blog-entry p { color: var(--ink-secondary); line-height: 1.75; max-width: 100ch; }
   .blog-list { border-top: 1px solid var(--border-mid); }
   .blog-entry { padding: 28px 0; border-bottom: 1px solid var(--border-mid); }
   .blog-meta { display: flex; flex-wrap: wrap; gap: 8px 16px; color: var(--ink-secondary); font: 12px var(--font-mono); }
