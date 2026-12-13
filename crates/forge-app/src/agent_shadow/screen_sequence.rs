@@ -461,7 +461,7 @@ mod tests {
         for path in paths.split(':') {
             let sessions: Vec<Session> =
                 serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
-            for session in sessions {
+            for (session_index, session) in sessions.into_iter().enumerate() {
                 let mut sequence = History::default();
                 let mut temporal = screen_mlp::History::default();
                 let start = Instant::now();
@@ -501,13 +501,16 @@ mod tests {
                         Composer::Empty => Some(false),
                         Composer::Unknown => None,
                     };
+                    let raw = std::env::var_os("FORGE_SEQUENCE_RAW").is_some();
                     let record = json!({
-                        "file": path, "agent": session.agent, "phase": frame.phase,
+                        "file": path, "agent": session.agent, "session_index": session_index,
+                        "ms": frame.ms, "size": [frame.rows, frame.cols], "phase": frame.phase,
                         "label": frame.label, "draft": frame.draft, "composer": composer,
                         "single": (!extract).then(|| screen_mlp::predict(&rows).label()),
                         "baseline": baseline, "sequence": sequence.hint.label(),
                         "combined": combined, "ns": timing,
-                        "features": sequence.input.as_slice()
+                        "features": sequence.input.as_slice(),
+                        "screen": raw.then(|| rows.clone())
                     });
                     println!("{record}");
                 }
