@@ -1,0 +1,15 @@
+你想让我继续做什么？
+
+1. 检查并整理当前未提交改动
+   审阅工作区里这 30 个左右的修改文件，汇总改动点、找出问题并给出下一步建
+   议
+2. 运行验证（cargo test / 格式检查）
+   对当前改动跑 cargo test --workspace、git diff --check 和格式检查，报告
+   结果
+3. 代码审查当前改动
+   按 code-review 流程审阅工作区 diff，关注正确性、安全性和代码质量
+4. 处理与 origin 的分叉
+   本地领先 3、落后 4，分析如何 rebase/merge 并处理潜在冲突
+5. Type your own answer
+
+↑↓ select  enter submit  esc dismiss

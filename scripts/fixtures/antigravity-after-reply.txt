@@ -1,0 +1,16 @@
+  2. 运行时与终端/界面更新:
+      • 修改了 forge-
+      runtime ( crates/forge-runtime/src/launcher.rs、 crates/forge-runtime/src/unix.rs、 crates/forge-runtime/src/process_cl
+      eanup.rs) 、 内嵌终端 ( crates/forge-app/src/embedded_terminal.rs) 以及 view/ 和
+      crates/forge-app/src/commit_surface.rs。
+  3. Web 站点优化:
+      • web/ 下的字体加载脚本与落地页/博客样式调整。
+
+
+  你想继续深入了解其中哪一块，或者需要我帮你运行测试 / 评审当前改动吗？
+
+──────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+>
+──────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+  press esc again to rewind
+? for shortcuts                                                                                  auto · Gemini 4 Neon · medium

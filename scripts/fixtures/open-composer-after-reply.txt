@@ -1,0 +1,31 @@
+    ◇ Instructions updated: core/date
+
+┃
+┃   你好
+┃
+
+    + Thought · 1.5s
+
+    你好！我在。
+
+    上次想确认「继续」指什么，你取消了那个提问，所以我现在没有待办任务的上下文。
+
+    需要我做什么？比如：
+
+    - 看一下当前工作区未提交的改动（约 30 个文件）并汇总
+    - 跑 cargo test --workspace / git diff --check 做验证
+    - 审阅当前 diff
+    - 处理本地与 origin/master 的分叉（领先 3、落后 4）
+    - 或者其他具体任务
+
+    直接说一句就行。
+
+    Build · DeepSeek V4.1 Flash Free · 13h 18m · 47.3 tok/s
+
+┃
+┃
+┃
+┃   Build · DeepSeek V4.1 Flash Free OpenCode · high
+┃
+
+~/tools/forge:master                      10.1K (5%)   ctrl+p commands

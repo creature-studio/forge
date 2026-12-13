@@ -67,12 +67,41 @@
       ]
     }
   ],
+  "agent:opencode": [
+    {
+      "id": "permission_panel",
+      "state": "blocked",
+      "all": [
+        "(?im)^\\s*┃\\s*△ Permission required[ \\t]*$",
+        "(?im)^\\s*┃\\s*Allow once[ \\t]+Always allow[ \\t]+Reject\\b[^\\r\\n]*\\bselect[ \\t]+enter confirm[ \\t]*$",
+        "(?is)△ Permission required(?:[^\\r\\n]*\\r?\\n){1,9}[^\\r\\n]*enter confirm[ \\t]*(?:\\r?\\n[ \\t┃]*)*$"
+      ]
+    },
+    {
+      "id": "live_interrupt",
+      "state": "working",
+      "all": [
+        "(?im)^[ \\t]*[⬝■]+\\s+esc interrupt[ \\t]+[^\\r\\n]*(?:shift\\+tab agents|ctrl\\+p commands)[^\\r\\n]*(?:\\r?\\n[ \\t]*)*\\z"
+      ]
+    }
+  ],
   "agent:agy": [
     {
       "id": "sign_in",
       "state": "blocked",
       "all": [
         "(?im)^\\s*Welcome to the Antigravity CLI\\. You are currently not signed in\\.\\s*$"
+      ]
+    }
+  ],
+  "agent:droid": [
+    {
+      "id": "factory_login",
+      "state": "blocked",
+      "all": [
+        "(?im)^\\s*Please login with your Factory account to continue\\.\\s*$",
+        "(?im)^\\s*[>❯›]\\s*Login\\s*$",
+        "(?im)^\\s*Sign in to a Factory Custom Deployment\\s*$"
       ]
     }
   ]

@@ -21,7 +21,7 @@ impl Status {
         match self {
             Self::Unknown => "Unknown",
             Self::Working => "Working",
-            Self::Blocked => "Blocked",
+            Self::Blocked => "Waiting",
             Self::Idle => "Idle",
             Self::Done => "Done",
             Self::Failed => "Failed",
@@ -107,7 +107,7 @@ fn rules() -> &'static Rules {
 }
 
 pub(super) fn supports(profile: &str) -> bool {
-    rules().contains_key(profile)
+    profile == "agent:grok" || rules().contains_key(profile)
 }
 fn detect<'a>(rules: &'a Rules, profile: &str, screen: &str) -> (Status, Option<&'a str>) {
     rules
@@ -115,20 +115,111 @@ fn detect<'a>(rules: &'a Rules, profile: &str, screen: &str) -> (Status, Option<
         .and_then(|rules| {
             rules
                 .iter()
-                .find(|r| r.all.iter().all(|pattern| pattern.is_match(screen)))
+                .filter(|r| r.all.iter().all(|pattern| pattern.is_match(screen)))
+                .min_by_key(|r| match r.state {
+                    Status::Blocked => 0,
+                    Status::Working => 1,
+                    _ => 2,
+                })
         })
         .map_or((Status::Unknown, None), |r| (r.state, Some(r.id.as_str())))
 }
 
-// The detector depends on text, not cursor position, mode changes, or
-// content outside its sampled rows. Reuse classification only on exact VT
-// row identities and width. Still run the lifecycle state machine each time.
+// Reuse a screen decision only when sampled rows, width and caret match.
+// A moved caret can distinguish a new composer from a stale choice panel.
 type Detection = (Status, Option<&'static str>);
+
+/// Require a known, empty single-line composer at the live caret. An idle
+/// sidebar badge or a statistical prediction alone never permits input.
+pub fn wake_prompt(profile: &str, rows: &[String], caret: (usize, usize), alternate: bool) -> bool {
+    let (r, col) = caret;
+    if r == 0 || r >= rows.len() || rows.len() - r > 10 {
+        return false;
+    }
+    let text = rows.join("\n");
+    if matches!(
+        detect_frame(profile, &text, Some(caret)).0,
+        Status::Working | Status::Blocked
+    ) || text.to_ascii_lowercase().contains("esc to interrupt")
+    {
+        return false;
+    }
+    let line = rows[r].trim_start();
+    let indent = rows[r].len() - line.len();
+    let rest: Vec<_> = rows[r + 1..]
+        .iter()
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty())
+        .collect();
+    let rule = |s: &str| s.trim().len() >= 24 && s.trim().chars().all(|c| c == '─');
+    let prev = rows[r - 1].trim();
+    match (profile, rest.as_slice()) {
+        ("agent:agy", [bottom, footer, ..]) => {
+            rule(prev)
+                && rule(bottom)
+                && line.trim_end() == ">"
+                && col == indent + 2
+                && (footer.contains("? for shortcuts") || footer.contains("Gemini"))
+        }
+        ("agent:opencode", [border, mode, base, tail @ ..]) => {
+            alternate
+                && prev == "┃"
+                && line.trim_end() == "┃"
+                && col == indent + 3
+                && *border == "┃"
+                && mode.starts_with('┃')
+                && base.starts_with('╹')
+                && tail.iter().any(|l| l.contains("ctrl+p commands"))
+        }
+        ("agent:codex", [footer, ..]) => {
+            col == indent + 2
+                && matches!(
+                    line.trim_end(),
+                    "›" | "› Ask anything" | "› Ask Codex to do anything"
+                )
+                && (footer.contains("? for shortcuts") || footer.contains("context left"))
+        }
+        ("agent:claude", [bottom, footer, ..]) => {
+            col == indent + 2
+                && line.trim_end() == "❯"
+                && rule(prev)
+                && rule(bottom)
+                && footer.contains("? for shortcuts")
+        }
+        _ => false,
+    }
+}
+
+fn detect_frame(profile: &str, screen: &str, caret: Option<(usize, usize)>) -> Detection {
+    let builtin = super::agent_shadow::screen_signal(profile, screen, caret);
+    if builtin == Some(Status::Blocked) {
+        return (Status::Blocked, Some("active_interaction_panel"));
+    }
+    let mut configured = detect(rules(), profile, screen);
+    // These built-in text-only patterns alone cannot tell an active panel
+    // from a leftover panel above the current composer. Use its bounded
+    // active-panel recognizer instead. Login and custom rules stay intact.
+    if matches!(
+        (profile, configured.1),
+        ("agent:codex", Some("approval" | "folder_trust"))
+            | ("agent:opencode", Some("permission_panel"))
+    ) {
+        configured = (Status::Unknown, None);
+    }
+    if configured.0 == Status::Blocked {
+        return configured;
+    }
+    if builtin == Some(Status::Working) {
+        return (Status::Working, Some("active_running_control"));
+    }
+    configured
+}
 
 struct ScreenCache {
     profile: String,
     width: u16,
     stamps: Vec<u64>,
+    caret: Option<(usize, usize)>,
     detection: Detection,
 }
 
@@ -137,16 +228,19 @@ pub(super) enum ScreenEvidence {
     Changed {
         width: u16,
         stamps: Vec<u64>,
+        caret: Option<(usize, usize)>,
         text: String,
     },
 }
 
 fn sample_start(profile: &str, screen: &vt100::Screen) -> usize {
-    if profile == "agent:agy" {
-        // Sign-in status can be at the top even with empty rows below.
+    if matches!(profile, "agent:agy" | "agent:droid") {
+        // Sign-in status can be above the bottom sample window.
         0
     } else {
-        usize::from(screen.size().0.get().saturating_sub(12))
+        let bottom = usize::from(screen.size().0.get().saturating_sub(24));
+        let cursor = usize::from(screen.cursor_position().0);
+        bottom.min(cursor.saturating_sub(16))
     }
 }
 
@@ -166,11 +260,13 @@ pub(super) struct Observation {
     revision: Option<u64>,
     status: Status,
     saw_work: bool,
+    after_screen_wait: bool,
     native: Option<forge_runtime::program_status::ProgramStatus>,
     last_sample: Option<std::time::Instant>,
     status_since: Option<std::time::Instant>,
     inferred: bool,
     screen_cache: Option<ScreenCache>,
+    pub(super) shadow: crate::agent_shadow::Shadow,
 }
 impl Observation {
     fn record_sample(&mut self, revision: u64) {
@@ -222,6 +318,7 @@ impl Observation {
             if self.native != Some(report) {
                 self.native = Some(report);
                 self.saw_work = phase == Phase::Working;
+                self.after_screen_wait = phase == Phase::Blocked;
                 self.status = match phase {
                     Phase::Idle if self.status == Status::Done && !visible => Status::Done,
                     Phase::Idle => Status::Idle,
@@ -250,9 +347,16 @@ impl Observation {
         let start = sample_start(profile, screen);
         let width = screen.size().1.get();
         let stamps = || screen.visible_rows().skip(start).map(|row| row.stamp());
+        let caret = if screen.hide_cursor() {
+            None
+        } else {
+            let (row, _) = screen.cursor_position();
+            (row as usize).checked_sub(start).map(|row| (row, 0))
+        };
         if let Some(cache) = &self.screen_cache {
             if cache.profile == profile
                 && cache.width == width
+                && cache.caret == caret
                 && stamps().eq(cache.stamps.iter().copied())
             {
                 return ScreenEvidence::Cached(cache.detection);
@@ -261,6 +365,7 @@ impl Observation {
         ScreenEvidence::Changed {
             width,
             stamps: stamps().collect(),
+            caret,
             text: screen_text(screen, start, width),
         }
     }
@@ -277,13 +382,15 @@ impl Observation {
             ScreenEvidence::Changed {
                 width,
                 stamps,
+                caret,
                 text,
             } => {
-                let detection = detect(rules(), profile, &text);
+                let detection = detect_frame(profile, &text, caret);
                 self.screen_cache = Some(ScreenCache {
                     profile: profile.to_owned(),
                     width,
                     stamps,
+                    caret,
                     detection,
                 });
                 detection
@@ -322,8 +429,16 @@ impl Observation {
         self.revision = Some(revision);
         match phase {
             Status::Working => {
+                self.after_screen_wait = false;
                 self.saw_work = true;
                 self.status = Status::Working;
+            }
+            Status::Blocked => {
+                self.after_screen_wait = true;
+                self.status = Status::Blocked;
+            }
+            Status::Idle if self.after_screen_wait => {
+                self.status = Status::Unknown;
             }
             Status::Idle => {
                 if visible {
@@ -353,6 +468,123 @@ impl Observation {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn native_capture_primary_rule_replay() {
+        let Some(path) = std::env::var_os("FORGE_SHADOW_FIXTURE_FRAMES") else {
+            return;
+        };
+        let report: Vec<serde_json::Value> =
+            serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
+        let mut checked = 0;
+        for v in report {
+            let profile = v["profile"].as_str().unwrap();
+            let expected = match v["label"].as_str().unwrap() {
+                "approval" | "question" => Status::Blocked,
+                "working" => Status::Working,
+                _ => continue,
+            };
+            let frame = &v["frame"];
+            let rows = frame["lines"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|r| r.as_str().unwrap())
+                .collect::<Vec<_>>();
+            let start = if matches!(profile, "agent:agy" | "agent:droid") {
+                0
+            } else {
+                rows.len().saturating_sub(24)
+            };
+            let terminal = &frame["terminal"];
+            let caret = terminal["cursor_hidden"]
+                .as_bool()
+                .filter(|hidden| !*hidden)
+                .and_then(|_| {
+                    let row = (terminal["cursor"][0].as_u64()? as usize).checked_sub(start)?;
+                    Some((row, terminal["cursor"][1].as_u64()? as usize))
+                });
+            assert_eq!(
+                detect_frame(profile, &rows[start..].join("\n"), caret).0,
+                expected,
+                "primary screen rule {profile}: {}",
+                v["label"]
+            );
+            checked += 1;
+        }
+        assert!(checked > 0);
+    }
+
+    #[test]
+    fn primary_screen_rules_distinguish_waiting_running_and_unsettled() {
+        let agy = "Question 1/1: 请选择\n> 1. 运行测试\n2. 查看结果\n↑/↓ Navigate · enter Select · esc Skip\nesc to cancel";
+        let grok = "⠋ Waiting for response… 0.7s                       0.7s [stop]\n╭──────────────╮\n│ ❯            │\n╰──────────────╯";
+        let codex = "• Working (2s • esc to interrupt)\nWould you like to run the following command?\n1. Yes, proceed (y)\n› 2. No (esc)\nPress enter to confirm or esc to cancel";
+        let composer = "› Ask Codex to do anything";
+        assert_eq!(detect_frame("agent:agy", agy, None).0, Status::Blocked);
+        assert_eq!(
+            detect_frame("agent:grok", grok, Some((2, 4))).0,
+            Status::Working
+        );
+        assert_eq!(detect_frame("agent:codex", codex, None).0, Status::Blocked);
+        assert_ne!(
+            detect_frame("agent:codex", &format!("{codex}\n{composer}"), Some((5, 2))).0,
+            Status::Blocked
+        );
+        assert_eq!(Status::Blocked.label(), "Waiting");
+        let mut o = Observation::default();
+        for (revision, evidence, want) in [
+            (1, Status::Working, Status::Working),
+            (2, Status::Blocked, Status::Blocked),
+            (3, Status::Idle, Status::Unknown),
+            (4, Status::Unknown, Status::Unknown),
+            (5, Status::Working, Status::Working),
+            (6, Status::Idle, Status::Idle),
+        ] {
+            o.sample_detected("agent:codex", revision, (evidence, Some("fixture")), true);
+            assert_eq!(o.status(true), want);
+        }
+        let mut report = forge_runtime::program_status::ProgramStatus::default();
+        report.osc(&[b"7501", b"state=blocked"]);
+        assert!(o.sample_native(report, 7, true));
+        report.osc(&[b"7501", b"state=idle"]);
+        assert!(o.sample_native(report, 8, true));
+        assert_eq!(o.status(true), Status::Idle);
+    }
+
+    #[test]
+    fn opencode_compact_footer_only_marks_the_active_turn() {
+        let footer = "  esc interrupt · Build · DeepSeek V4.1 Flash Free [high] · 138.9K (69%) · OpenCode · ctrl+p menu  \n\n";
+        let status = |text: &str| detect_frame("agent:opencode", text, None).0;
+        assert_eq!(status(footer), Status::Working);
+        assert_eq!(status(&format!("Example {footer}")), Status::Unknown);
+        assert_eq!(status(&format!("{footer}› Ask anything…")), Status::Unknown);
+        assert_eq!(
+            status("esc interrupt · Build · ctrl+p menu"),
+            Status::Unknown
+        );
+    }
+
+    #[test]
+    fn opencode_explicit_fallback_never_guesses_idle() {
+        let profile = "agent:opencode";
+        let approval = "┃  △ Permission required\n┃  $ printf FIXTURE\n┃   Allow once   Always allow   Reject       ⇆ select  enter confirm\n┃\n";
+        let running = "   ⬝⬝■■ esc interrupt          shift+tab agents   ctrl+p commands\n";
+        let blank = "┃\n┃\n╹▀▀▀▀▀▀\nctrl+p commands\n";
+        assert_eq!(detect(rules(), profile, approval).0, Status::Blocked);
+        assert_eq!(detect(rules(), profile, running).0, Status::Working);
+        assert_eq!(detect(rules(), profile, blank).0, Status::Unknown);
+        assert_eq!(
+            detect(rules(), profile, &format!("{approval}{blank}")).0,
+            Status::Unknown
+        );
+        let mut observation = Observation::default();
+        let mut osc = forge_runtime::program_status::ProgramStatus::default();
+        osc.osc(&[b"7501", b"state=idle"]);
+        assert!(observation.sample_native(osc, 1, true));
+        assert_eq!(observation.status(true), Status::Idle);
+        assert_eq!(observation.details().0, "Native OSC");
+    }
+
     #[test]
     fn agent_observation_reports_source_and_elapsed_without_polling() {
         use forge_runtime::program_status::{Phase, ProgramStatus};
@@ -425,6 +657,45 @@ mod tests {
             Status::Unknown
         );
     }
+
+    #[test]
+    fn droid_login_requires_live_login_controls() {
+        let r = builtin();
+        let classify = |s| detect(&r, "agent:droid", s).0;
+        assert_eq!(classify("Welcome to Factory CLI\nPlease login with your Factory account to continue.\n> Login\n  Sign in to a Factory Custom Deployment"), Status::Blocked);
+        assert_eq!(
+            classify("Please login with your Factory account to continue."),
+            Status::Unknown
+        );
+        assert_eq!(classify("Working on your task"), Status::Unknown);
+        assert_eq!(classify("Login succeeded"), Status::Unknown);
+    }
+
+    #[test]
+    fn droid_ask_user_panel_is_blocked_without_a_composer() {
+        let screen = [
+            "Hooks Notification → elicitation_dialog",
+            "Ask User",
+            "",
+            "1. 审查当前改动",
+            "   查看未提交的改动，找出 bug 和问题",
+            "2. 跑测试和检查",
+            "   运行 cargo test --workspace、git diff --check 和格式检查",
+            "3. 解释代码",
+            "   梳理项目结构或某个模块的实现",
+            "4. 实现功能/修 bug",
+            "   告诉我具体需求，我来改代码",
+            "",
+            "Enter choose · Space/1-4 · Esc stop Droid",
+        ]
+        .join("\n");
+
+        assert_eq!(
+            detect_frame("agent:droid", &screen, None),
+            (Status::Blocked, Some("active_interaction_panel"))
+        );
+    }
+
     #[test]
     fn agy_sign_in_fallback_and_native_precedence() {
         use forge_runtime::program_status::ProgramStatus;
@@ -504,9 +775,9 @@ mod tests {
         verify_sample(&mut old, &mut new, profile, &p, 1, false, false);
         assert_eq!(new.status(false), Status::Working);
         p.process(b"\x1b[2;3H");
-        verify_sample(&mut old, &mut new, profile, &p, 2, false, true);
+        verify_sample(&mut old, &mut new, profile, &p, 2, false, false);
         p.process(b"top changed");
-        verify_sample(&mut old, &mut new, profile, &p, 3, false, true);
+        verify_sample(&mut old, &mut new, profile, &p, 3, false, false);
         p.process("\x1b[45;1H\x1b[2K› Ask Codex to do anything".as_bytes());
         verify_sample(&mut old, &mut new, profile, &p, 4, false, false);
         assert_eq!(new.status(false), Status::Done);
@@ -521,7 +792,7 @@ mod tests {
         verify_sample(&mut old, &mut new, "agent:agy", &p, 7, false, false);
         assert_eq!(new.status(false), Status::Blocked);
         p.process(b"\x1b[45;1H");
-        verify_sample(&mut old, &mut new, "agent:agy", &p, 8, false, true);
+        verify_sample(&mut old, &mut new, "agent:agy", &p, 8, false, false);
         p.process(b"\x1b[1;1H\x1b[2K");
         verify_sample(&mut old, &mut new, "agent:agy", &p, 9, false, false);
         assert_eq!(new.status(false), Status::Unknown);
