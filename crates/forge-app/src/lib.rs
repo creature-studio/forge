@@ -2451,13 +2451,34 @@ impl App {
         row: u16,
     ) {
         self.expand_staging();
-        // Map column+index into flat SCM selection.
+        // Capture the clicked file's identity, not its volatile list index.
+        let (unstaged, staged) = self.scm.slices();
+        let entries = match column {
+            StagingColumn::Unstaged => unstaged,
+            StagingColumn::Staged => staged,
+        };
+        let Some(entry) = entries.get(index) else {
+            self.session.status = "Git changes have changed; open the menu again".into();
+            return;
+        };
+        let path = entry.path.clone();
+        let can_discard = column == StagingColumn::Unstaged
+            && !matches!(
+                entry.status,
+                forge_git::GitStatus::Untracked | forge_git::GitStatus::Conflicted
+            );
+        let Some(root) = self.repo_root() else {
+            self.session.status = "Refresh Git status first".into();
+            return;
+        };
         let rows = self.scm_rows();
-        if let Some(flat) = rows.iter().position(|r| {
+        let Some(flat) = rows.iter().position(|r| {
             matches!(r, ScmRow::Change { column: c, index: i, .. } if *c == column && *i == index)
-        }) {
-            self.scm.scm_selected = flat;
-        }
+        }) else {
+            self.session.status = "Git changes have changed; open the menu again".into();
+            return;
+        };
+        self.scm.scm_selected = flat;
         self.session.focus = PaneFocus::List;
         let has_staged = self
             .scm
@@ -2467,18 +2488,30 @@ impl App {
             .unwrap_or(false);
         let in_repo = self.scm.status().is_some();
         let mut items = staging_items(column, has_staged, in_repo);
-        let can_open = self
-            .selected_scm_entry()
-            .and_then(|entry| self.repo_root().map(|root| root.join(&entry.path)))
-            .is_some_and(|path| path.is_file());
+        let can_open = root.join(&path).is_file();
         for item in &mut items {
             if item.action == ContextAction::OpenFile {
                 item.enabled = can_open;
             }
+            if item.action == ContextAction::DiscardChanges {
+                item.enabled = can_discard;
+            }
         }
         self.update_stage_menu(&mut items);
-        self.session.context_menu =
-            ContextMenu::new(items, col, row, ContextTarget::Staging { column, index });
+        self.session.context_menu = ContextMenu::new(
+            items,
+            col,
+            row,
+            ContextTarget::Staging { column, root, path },
+        );
+        if !can_discard {
+            if let Some(menu) = &mut self.session.context_menu {
+                menu.labels.insert(
+                    ContextAction::DiscardChanges,
+                    "Discard (tracked only)".into(),
+                );
+            }
+        }
     }
 
     fn open_staging_folder_menu(&mut self, flat: usize, col: u16, row: u16) {
@@ -2838,8 +2871,21 @@ impl App {
                     _ => {}
                 }
             }
-            ContextTarget::Staging { column, index } => {
+            ContextTarget::Staging { column, root, path } => {
                 self.expand_staging();
+                if self.repo_root().as_ref() != Some(&root) {
+                    self.session.status = "Repository changed; open the menu again".into();
+                    return;
+                }
+                let (unstaged, staged) = self.scm.slices();
+                let entries = match column {
+                    StagingColumn::Unstaged => unstaged,
+                    StagingColumn::Staged => staged,
+                };
+                let Some(index) = entries.iter().position(|entry| entry.path == path) else {
+                    self.session.status = "File changes have changed; open the menu again".into();
+                    return;
+                };
                 let rows = self.scm_rows();
                 let Some(flat) = rows.iter().position(|r| {
                     matches!(r, ScmRow::Change { column: c, index: i, .. } if *c == column && *i == index)
@@ -2858,8 +2904,7 @@ impl App {
                     }
                     ContextAction::OpenFile => self.open_selected_worktree_file(),
                     ContextAction::DiscardChanges => {
-                        let path = self.selected_scm_entry().map(|e| e.path.clone());
-                        if let (Some(root), Some(path)) = (self.repo_root(), path) {
+                        if column == StagingColumn::Unstaged {
                             self.discard_scope(vec![root.join(path)]);
                         }
                     }

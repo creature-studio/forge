@@ -2057,6 +2057,8 @@ impl App {
             Operation::CloseSession(_) | Operation::CloseRetainedSession { .. }
         ) {
             "Close session"
+        } else if matches!(&operation, Operation::Git(GitAction::Discard(_))) {
+            "Discard changes"
         } else if matches!(&operation, Operation::Files(FileOperation::Trash(_))) {
             "Move to trash"
         } else if matches!(&operation, Operation::Files(FileOperation::Delete(_))) {

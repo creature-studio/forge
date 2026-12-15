@@ -2504,6 +2504,117 @@ async fn directory_listing_deduplicates_pending_paths_and_refresh_replaces_gener
 }
 
 #[tokio::test]
+async fn scm_file_discard_menu_tracks_path_across_refresh() {
+    let (dir, mut app) = fixture();
+    let root = dir.path();
+    finish(&mut app).await;
+    app.session.activity = ActivityTab::Git;
+    git(root, &["add", "--", "outside.txt"]);
+    std::fs::write(root.join("outside.txt"), "unstaged\n").unwrap();
+    app.scm
+        .set_status(Some(app.services.git.status(root).unwrap()));
+    let index = app
+        .scm
+        .slices()
+        .0
+        .iter()
+        .position(|e| e.path == "outside.txt")
+        .unwrap();
+    app.open_staging_context_menu(StagingColumn::Unstaged, index, 25, 4);
+    // A background Git refresh removes an earlier row while the menu is open.
+    git(root, &["restore", "--worktree", "--", "a.rs"]);
+    app.scm
+        .set_status(Some(app.services.git.status(root).unwrap()));
+    let new_index = app
+        .scm
+        .slices()
+        .0
+        .iter()
+        .position(|e| e.path == "outside.txt")
+        .unwrap();
+    assert_ne!(index, new_index);
+    let mut terminal = ratatui::Terminal::new(ratatui::backend::TestBackend::new(80, 24)).unwrap();
+    terminal
+        .draw(|frame| {
+            forge_ui::draw_context_menu(
+                frame,
+                &forge_theme::Theme::modern_ide(),
+                app.session.context_menu.as_mut().unwrap(),
+            );
+        })
+        .unwrap();
+    let menu = app.session.context_menu.as_ref().unwrap();
+    let item = menu
+        .items
+        .iter()
+        .position(|i| i.action == ContextAction::DiscardChanges)
+        .unwrap();
+    let (column, row) = (
+        menu.area.x + 2,
+        menu.area.y + 1 + (item - menu.scroll) as u16,
+    );
+    app.handle_mouse(MouseEvent {
+        kind: MouseEventKind::Down(MouseButton::Left),
+        column,
+        row,
+        modifiers: KeyModifiers::NONE,
+    });
+    match app.tools.panel.as_ref().map(|p| &p.kind) {
+        Some(PanelKind::Confirm(Operation::Git(GitAction::Discard(paths)))) => {
+            assert_eq!(paths, &["outside.txt"])
+        }
+        _ => panic!("expected discard confirmation"),
+    }
+    assert_eq!(
+        std::fs::read_to_string(root.join("outside.txt")).unwrap(),
+        "unstaged\n"
+    );
+    app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+    finish(&mut app).await;
+    assert_eq!(
+        std::fs::read_to_string(root.join("outside.txt")).unwrap(),
+        "changed\n"
+    );
+    assert_eq!(git(root, &["show", ":outside.txt"]), "changed\n");
+    assert_eq!(
+        std::fs::read_to_string(root.join("folder/nested/b.rs")).unwrap(),
+        "changed\n"
+    );
+    assert!(!app.scm.slices().0.iter().any(|e| e.path == "outside.txt"));
+}
+
+#[tokio::test]
+async fn scm_file_discard_menu_disables_untracked_file() {
+    let (dir, mut app) = fixture();
+    let root = dir.path();
+    finish(&mut app).await;
+    app.session.activity = ActivityTab::Git;
+    std::fs::write(root.join("new.txt"), "keep\n").unwrap();
+    app.scm
+        .set_status(Some(app.services.git.status(root).unwrap()));
+    let index = app
+        .scm
+        .slices()
+        .0
+        .iter()
+        .position(|e| e.path == "new.txt")
+        .unwrap();
+    app.open_staging_context_menu(StagingColumn::Unstaged, index, 25, 4);
+    assert!(!app
+        .session
+        .context_menu
+        .as_ref()
+        .unwrap()
+        .items
+        .iter()
+        .any(|i| i.action == ContextAction::DiscardChanges && i.enabled));
+    assert_eq!(
+        std::fs::read_to_string(root.join("new.txt")).unwrap(),
+        "keep\n"
+    );
+}
+
+#[tokio::test]
 async fn discard_directory_only_affects_tracked_unstaged_files_under_clicked_scope() {
     let (dir, mut app) = fixture();
     finish(&mut app).await;

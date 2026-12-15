@@ -245,7 +245,8 @@ pub enum ContextTarget {
     },
     Staging {
         column: StagingColumn,
-        index: usize,
+        root: PathBuf,
+        path: String,
     },
     StagingFolder {
         column: StagingColumn,
