@@ -1,0 +1,33 @@
+/* OpenMono 1.001, licensed under SIL OFL 1.1; see public/assets/fonts/openmono/OFL.txt. */
+@font-face {
+  font-family: "OpenMono";
+  src: url("/assets/fonts/openmono/OpenMono-Regular.woff2") format("woff2");
+  font-style: normal;
+  font-weight: 400;
+  font-display: swap;
+}
+@font-face {
+  font-family: "OpenMono";
+  src: url("/assets/fonts/openmono/OpenMono-Medium.woff2") format("woff2");
+  font-style: normal;
+  font-weight: 500;
+  font-display: swap;
+}
+@font-face {
+  font-family: "OpenMono";
+  src: url("/assets/fonts/openmono/OpenMono-Bold.woff2") format("woff2");
+  font-style: normal;
+  font-weight: 700;
+  font-display: swap;
+}
+@font-face {
+  font-family: "OpenMono";
+  src: url("/assets/fonts/openmono/OpenMono-Italic.woff2") format("woff2");
+  font-style: italic;
+  font-weight: 400;
+  font-display: swap;
+}
+
+/* Metric-compatible monospace fallback while OpenMono is loading. */
+@font-face { font-family: "Forge Mono Fallback"; src: local("Liberation Mono"), local("Courier New"); font-weight: 400; ascent-override: 96.5%; descent-override: 22%; line-gap-override: 6.5%; unicode-range: U+0000-024F, U+2000-206F, U+2190-21FF, U+2500-259F; }
+@font-face { font-family: "Forge Mono Fallback"; src: local("Liberation Mono Bold"), local("Courier New Bold"); font-weight: 500 700; ascent-override: 96.5%; descent-override: 22%; line-gap-override: 6.5%; unicode-range: U+0000-024F, U+2000-206F, U+2190-21FF, U+2500-259F; }

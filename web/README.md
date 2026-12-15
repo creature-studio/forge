@@ -37,10 +37,18 @@ Astro's sitemap integration generates `sitemap-index.xml` and
 - `scripts/check-site-seo.py` validates the built output, links, schema, and
   sitemap.
 
+## Build-time Chinese font subset
+
+Production builds scan generated HTML and JavaScript for Han characters and CJK punctuation, including encoded text, then generate a single content-hashed MiSans VF WOFF2 containing only the used glyphs, preserving the original variation axis and outlines. The site owner confirmed permission for glyph-only web embedding. The original source is obtained from the official Xiaomi archive using a pinned ZIP range, checked against SHA-256, and cached outside the repository. Neither the source TTF nor the archive is shipped. A minimal Noto Sans SC OFL subset covers only codepoints absent from MiSans, if any. English and code retain OpenMono. MiSans is credited in the footer. Development mode uses system CJK fallback. If Xiaomi updates the archive, verify the new official source and update the pinned range and hash.
+
+## Font loading
+
+Production builds also subset OpenMono for the site, preserve its original source files, calibrate fallback font metrics, and add early preload hints for the two primary OpenMono faces and the single local MiSans VF on Chinese pages. Content-hashed CSS and font URLs prevent stale cache conflicts.
+
 ## Visual identity
 
-The site uses a dark obsidian-and-phosphor-emerald terminal aesthetic
-(`#07090d` canvas, `#2ee59d` accent), genuine Forge TUI screenshots, and
+The site uses a light paper-and-forest terminal aesthetic
+(`#f8f8f4` canvas, `#216849` accent), genuine Forge TUI screenshots, and
 tree-shaken **@lucide/astro** SVG components. Do not replace real Forge
 screenshots with synthetic mockups. Keep the GitHub release matrix and download
 links accurate, and preserve phone-width usability across both languages.

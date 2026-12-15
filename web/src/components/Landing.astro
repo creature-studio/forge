@@ -1,6 +1,7 @@
 ---
 import Preview from './Preview.astro';
 import '../styles/landing.css';
+import '../styles/product-landing.css';
 import faqZh from '../legacy/faq-zh.html?raw';
 import { FORGE_TAG } from '../utils/version';
 import {
@@ -251,44 +252,6 @@ const copy = english
         <h2 class="hero-headline hero-stagger-2">{copy.headline}</h2>
         <p class="hero-summary hero-stagger-2">{copy.summary}</p>
 
-        <div class="cli-install hero-stagger-3" data-cli-box data-cmd={installCmd}>
-          <div class="cli-code-wrap">
-            <span class="cli-prompt" aria-hidden="true">$</span>
-            <code class="cli-command">{installCmd}</code>
-          </div>
-          <button
-            type="button"
-            class="cli-copy-btn"
-            data-cli-copy
-            data-label-default={copy.copyBtn}
-            data-label-copied={copy.copiedBtn}
-            aria-label={english ? 'Copy install command' : '复制安装命令'}
-          >
-            <Copy size={12} strokeWidth={2} class="copy-icon-default" aria-hidden="true" />
-            <Check size={12} strokeWidth={2.4} class="copy-icon-done" style="display:none" aria-hidden="true" />
-            <span data-cli-copy-text>{copy.copyBtn}</span>
-          </button>
-        </div>
-
-        <div class="cli-install hero-stagger-3" data-cli-box data-cmd={windowsInstallCmd} style="margin-top: 8px;">
-          <div class="cli-code-wrap">
-            <span class="cli-prompt" aria-hidden="true">PS&gt;</span>
-            <code class="cli-command">{windowsInstallCmd}</code>
-          </div>
-          <button
-            type="button"
-            class="cli-copy-btn"
-            data-cli-copy
-            data-label-default={copy.copyBtn}
-            data-label-copied={copy.copiedBtn}
-            aria-label={english ? 'Copy Windows PowerShell install command' : '复制 Windows PowerShell 安装命令'}
-          >
-            <Copy size={12} strokeWidth={2} class="copy-icon-default" aria-hidden="true" />
-            <Check size={12} strokeWidth={2.4} class="copy-icon-done" style="display:none" aria-hidden="true" />
-            <span data-cli-copy-text>{copy.copyBtn}</span>
-          </button>
-        </div>
-
         <div class="hero-actions hero-stagger-3">
           <a class="btn btn-primary" href="https://github.com/creature-studio/forge/releases/latest">
             <Download size={16} strokeWidth={2.2} aria-hidden="true" />
@@ -311,6 +274,46 @@ const copy = english
       </div>
 
       <Preview english={english} />
+      <div class="hero-installers">
+        <div class="cli-install hero-stagger-3" data-cli-box data-cmd={installCmd}>
+          <div class="cli-code-wrap">
+            <span class="cli-prompt" aria-hidden="true">$</span>
+            <code class="cli-command">{installCmd}</code>
+          </div>
+          <button
+            type="button"
+            class="cli-copy-btn"
+            data-cli-copy
+            data-label-default={copy.copyBtn}
+            data-label-copied={copy.copiedBtn}
+            aria-label={english ? 'Copy install command' : '复制安装命令'}
+          >
+            <Copy size={12} strokeWidth={2} class="copy-icon-default" aria-hidden="true" />
+            <Check size={12} strokeWidth={2.4} class="copy-icon-done" style="display:none" aria-hidden="true" />
+            <span data-cli-copy-text>{copy.copyBtn}</span>
+          </button>
+        </div>
+
+        <div class="cli-install hero-stagger-3" data-cli-box data-cmd={windowsInstallCmd}>
+          <div class="cli-code-wrap">
+            <span class="cli-prompt" aria-hidden="true">PS&gt;</span>
+            <code class="cli-command">{windowsInstallCmd}</code>
+          </div>
+          <button
+            type="button"
+            class="cli-copy-btn"
+            data-cli-copy
+            data-label-default={copy.copyBtn}
+            data-label-copied={copy.copiedBtn}
+            aria-label={english ? 'Copy Windows PowerShell install command' : '复制 Windows PowerShell 安装命令'}
+          >
+            <Copy size={12} strokeWidth={2} class="copy-icon-default" aria-hidden="true" />
+            <Check size={12} strokeWidth={2.4} class="copy-icon-done" style="display:none" aria-hidden="true" />
+            <span data-cli-copy-text>{copy.copyBtn}</span>
+          </button>
+        </div>
+
+      </div>
     </div>
   </section>
 
