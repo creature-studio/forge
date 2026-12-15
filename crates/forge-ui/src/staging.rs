@@ -819,13 +819,14 @@ pub fn draw_scm_sidebar_indexed(
                 } => folder_item(
                     theme,
                     name,
-                    *depth,
+                    scm_change_visual_depth(*depth, body.width),
                     *expanded,
                     *file_count,
                     is_sel,
                     focused,
                     body.width,
                     pinned,
+                    true,
                 ),
                 ScmRow::Change {
                     column,
@@ -840,7 +841,7 @@ pub fn draw_scm_sidebar_indexed(
                         Some(e) => change_item(
                             theme,
                             e,
-                            *depth,
+                            scm_change_visual_depth(*depth, body.width),
                             state.history.flat_files,
                             is_sel,
                             focused,
@@ -912,6 +913,7 @@ pub fn draw_scm_sidebar_indexed(
                         focused,
                         body.width,
                         pinned,
+                        false,
                     )
                 }
                 ScmRow::CommitFile {
@@ -1442,6 +1444,32 @@ fn section_item(
 }
 
 #[allow(clippy::too_many_arguments)]
+/// Keep the change-tree indentation proportional to the available sidebar
+/// width. Semantic depth remains intact in ScmRow for navigation and staging.
+fn scm_change_visual_depth(depth: u16, row_width: u16) -> u16 {
+    depth.min((row_width.saturating_sub(16) / 4).min(6))
+}
+
+/// Compact Git paths prioritize the deepest meaningful components.
+fn fit_scm_folder_label(name: &str, max: usize) -> String {
+    if name.width() <= max || !name.contains(" / ") {
+        return fit_compact_label(name, max);
+    }
+    let mut parts = name.rsplit(" / ");
+    let mut tail = parts.next().unwrap_or("").to_string();
+    let prefix = "… / ";
+    if prefix.width() + tail.width() > max {
+        return truncate_left(&tail, max);
+    }
+    for part in parts {
+        if prefix.width() + part.width() + 3 + tail.width() > max {
+            break;
+        }
+        tail = format!("{part} / {tail}");
+    }
+    format!("{prefix}{tail}")
+}
+
 fn folder_item(
     theme: &Theme,
     name: &str,
@@ -1452,6 +1480,7 @@ fn folder_item(
     focused: bool,
     row_width: u16,
     pinned: bool,
+    prefer_tail: bool,
 ) -> ListItem<'static> {
     let bg = sticky_bg(theme, selected, focused, pinned);
     let indent = "  ".repeat(depth as usize);
@@ -1502,7 +1531,11 @@ fn folder_item(
     let left_inset = " ";
     let prefix_width = left_inset.width() + indent.width() + chevron_tok.width() + icon_tok.width();
     let max_label = (row_width as usize).saturating_sub(prefix_width + count_tok.width() + 1);
-    let label = fit_compact_label(&label, max_label);
+    let label = if prefer_tail {
+        fit_scm_folder_label(&label, max_label)
+    } else {
+        fit_compact_label(&label, max_label)
+    };
     let used = prefix_width + label.width() + count_tok.width();
     let pad_len = (row_width as usize).saturating_sub(used);
 
@@ -1640,16 +1673,23 @@ fn truncate_end(name: &str, max: usize) -> String {
 /// Prefer keeping the filename: `…/crates/foo.rs` when the path is too wide.
 #[allow(dead_code)]
 fn truncate_left(path: &str, max: usize) -> String {
-    let chars: Vec<char> = path.chars().collect();
-    if chars.len() <= max {
+    if path.width() <= max {
         return path.to_string();
     }
-    if max <= 1 {
-        return "…".to_string();
+    if max == 0 {
+        return String::new();
     }
-    let keep = max - 1;
-    let tail: String = chars[chars.len().saturating_sub(keep)..].iter().collect();
-    format!("…{tail}")
+    let mut remaining = max - 1;
+    let mut start = path.len();
+    for (index, ch) in path.char_indices().rev() {
+        let cells = ch.width().unwrap_or(0);
+        if cells > remaining {
+            break;
+        }
+        remaining -= cells;
+        start = index;
+    }
+    format!("…{}", &path[start..])
 }
 
 /// Map a click in the SCM list body to a flat row index.
@@ -2614,6 +2654,87 @@ mod tests {
         // rows: CHANGES, pkg/, a, b, STAGED, z
         assert_eq!(find_scm_parent_row(&rows, 2), Some(1)); // a -> pkg
         assert_eq!(find_scm_parent_row(&rows, 1), Some(0)); // pkg -> CHANGES
+    }
+
+    #[test]
+    fn deep_scm_change_indentation_reserves_filename_space() {
+        let changes = vec![
+            entry("manager/server/zenk-admin/src/test/java/com/nist/zenk/web/controller/system/IdentityController.java", DiffSide::Unstaged),
+            entry("manager/server/zenk-admin/src/test/java/com/nist/zenk/web/controller/system/IdentityService.java", DiffSide::Unstaged),
+        ];
+        let mut expanded = HashSet::new();
+        let mut parent = String::new();
+        for part in changes[0].path.rsplit_once('/').unwrap().0.split('/') {
+            if !parent.is_empty() {
+                parent.push('/');
+            }
+            parent.push_str(part);
+            expanded.insert(parent.clone());
+        }
+        let empty = HashSet::new();
+        let history = History::default();
+        for compact in [false, true] {
+            let view = history.view();
+            let rows =
+                build_scm_rows_with_compact(&changes, &[], &expanded, &empty, &view, compact);
+            let selected = rows
+                .iter()
+                .position(|row| matches!(row, ScmRow::Change { .. }))
+                .unwrap();
+            let depth = rows[selected].depth();
+            if !compact {
+                assert!(depth >= 12);
+            }
+            assert!(scm_change_visual_depth(depth, 44) <= 6);
+            let mut scroll = 0;
+            let mut pinned = Vec::new();
+            let mut state = StagingState {
+                unstaged: &changes,
+                staged: &[],
+                expanded_unstaged: &expanded,
+                expanded_staged: &empty,
+                history: &view,
+                selected,
+                scroll: &mut scroll,
+                focused: true,
+                sticky_scroll: false,
+                compact_folders: compact,
+                follow_selection: true,
+                sticky_headers: &mut pinned,
+            };
+            let mut terminal =
+                ratatui::Terminal::new(ratatui::backend::TestBackend::new(44, 24)).unwrap();
+            terminal
+                .draw(|frame| {
+                    draw_scm_sidebar(frame, frame.area(), &Theme::modern_ide(), &mut state);
+                })
+                .unwrap();
+            let buf = terminal.backend().buffer();
+            let rendered = (0..24)
+                .map(|y| (0..44).map(|x| buf[(x, y)].symbol()).collect::<String>())
+                .collect::<Vec<_>>()
+                .join("\n");
+            assert!(rendered.contains("IdentityController"), "{rendered}");
+            assert!(rendered.contains("IdentityService"), "{rendered}");
+            assert!(find_scm_parent_row(&rows, selected).is_some());
+            assert_eq!(
+                scm_entry(&rows[selected], &changes, &[]).unwrap().path,
+                changes[0].path
+            );
+        }
+    }
+
+    #[test]
+    fn scm_compact_label_keeps_deepest_folders_and_respects_cell_width() {
+        let name = "zenk-admin / src / test / java / com / nist / controller / system";
+        let label = fit_scm_folder_label(name, 25);
+        assert!(label.ends_with("controller / system"), "{label}");
+        assert!(label.width() <= 25);
+        for width in 0..15 {
+            let label = fit_scm_folder_label("中文 / 路径 / 文件夹", width);
+            assert!(label.width() <= width, "{label}");
+            assert!(truncate_left("目录/文件夹", width).width() <= width);
+        }
     }
 
     #[test]
