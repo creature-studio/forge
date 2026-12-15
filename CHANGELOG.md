@@ -1,5 +1,10 @@
 # Changelog
 
+## [0.7.2] - 2026-12-15
+
+- Fix macOS builds for Apple Silicon and Intel by promoting file creation modes at C variadic call sites; retain private 0600 permissions.
+- Includes the Git tree readability and safe discard fixes from the attempted 0.7.1 release.
+
 ## [0.7.1] - 2026-12-09
 
 ### Added

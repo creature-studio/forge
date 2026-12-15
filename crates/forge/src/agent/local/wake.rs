@@ -106,7 +106,7 @@ fn publish_decision(task: &Task, state: &Ledger) -> Result<Option<String>> {
             dir.as_raw_fd(),
             temp.as_ptr(),
             libc::O_WRONLY | libc::O_CREAT | libc::O_EXCL | libc::O_CLOEXEC | libc::O_NOFOLLOW,
-            0o600 as libc::mode_t,
+            0o600 as libc::c_uint, // C variadic argument: mode_t is u16 on macOS.
         )
     };
     if fd < 0 {

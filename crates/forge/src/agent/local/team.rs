@@ -31,7 +31,7 @@ fn create_file(dir: &File, name: &str, data: &[u8]) -> std::io::Result<()> {
             dir.as_raw_fd(),
             leaf.as_ptr(),
             libc::O_WRONLY | libc::O_CREAT | libc::O_EXCL | libc::O_NOFOLLOW | libc::O_CLOEXEC,
-            0o600 as libc::mode_t,
+            0o600 as libc::c_uint, // C variadic argument: mode_t is u16 on macOS.
         )
     };
     if fd < 0 {
