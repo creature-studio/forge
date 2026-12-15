@@ -7,6 +7,21 @@ use crate::mouse_hit::{
 };
 use crate::splitter::{Axis as SplitterAxis, Gesture as SplitterGesture};
 
+fn orchestrator_profile_supported(
+    profile: &embedded_terminal::shell::ShellProfile,
+    config: &forge_config::TerminalConfig,
+) -> bool {
+    #[cfg(unix)]
+    {
+        crate::orchestrator_launch::Controller::detect(profile, config).is_some()
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = (profile, config);
+        false
+    }
+}
+
 impl App {
     fn activity_action(&mut self, action: ActivityAction) {
         match action {
@@ -71,6 +86,8 @@ impl App {
             // Discovery is independent of the policy for new launches.
             self.discover_live_runtime_tabs();
         }
+        #[cfg(unix)]
+        self.sync_created_runtime_tabs();
         if !self.agent_session_ids().is_empty() {
             self.select_agent_session();
         } else if !self.terminals.saved_tabs(self.files.root()).is_empty() {
@@ -161,6 +178,125 @@ impl App {
 
     pub(super) fn open_agent_profiles(&mut self) {
         self.open_profiles(false, true);
+    }
+
+    pub(super) fn open_orchestrator_profiles(&mut self) {
+        self.open_profiles(false, true);
+        let root = terminal_sessions::TerminalSessions::root_key(self.files.root());
+        let anchor = self.agent_hits.iter().find_map(|(area, action)| {
+            (*action == desktop::AgentAction::NewOrchestrator).then_some((area.x, area.bottom()))
+        });
+        if let Some(menu) = &mut self.session.context_menu {
+            menu.target = ContextTarget::OrchestratorProfiles { root };
+            if let Some((x, y)) = anchor {
+                menu.anchor_x = x;
+                menu.anchor_y = y;
+            }
+        }
+        self.filter_orchestrator_profiles();
+    }
+
+    fn filter_orchestrator_profiles(&mut self) {
+        if let Some(menu) = &mut self.session.context_menu {
+            let profiles = self.shell_profiles.as_ref();
+            for item in &mut menu.items {
+                if let ContextAction::ShellProfile(index) = item.action {
+                    item.enabled = profiles
+                        .and_then(|p| p.get(index))
+                        .is_some_and(|p| orchestrator_profile_supported(p, &self.config.terminal));
+                    if let Some(profile) = profiles.and_then(|p| p.get(index)) {
+                        menu.labels.insert(
+                            item.action,
+                            if item.enabled {
+                                format!("Orchestrator · {}", profile.name)
+                            } else {
+                                format!("{} · not supported yet", profile.name)
+                            },
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    pub(super) fn choose_orchestrator_profile(&mut self, root: PathBuf, index: usize) {
+        if root != terminal_sessions::TerminalSessions::root_key(self.files.root()) {
+            return;
+        }
+        let Some(mut profile) = self
+            .shell_profiles
+            .as_ref()
+            .and_then(|p| p.get(index))
+            .filter(|p| orchestrator_profile_supported(p, &self.config.terminal))
+            .cloned()
+        else {
+            return;
+        };
+        if !embedded_terminal::EmbeddedTerminal::persistent_enabled(
+            self.config.terminal_persistence,
+            true,
+        ) {
+            self.session.status =
+                "Orchestrator requires persistent Agent sessions (Settings)".into();
+            return;
+        }
+        let name = (1..=self.config.max_live_sessions.max(64))
+            .map(|n| {
+                if n == 1 {
+                    "Orchestrator".to_owned()
+                } else {
+                    format!("Orchestrator {n}")
+                }
+            })
+            .find(|name| self.terminals.group_id(&root, name).is_none());
+        let Some(name) = name else {
+            return;
+        };
+        #[cfg(unix)]
+        if let Err(error) =
+            crate::orchestrator_launch::Controller::detect(&profile, &self.config.terminal)
+                .expect("validated controller profile")
+                .configure(&mut profile, &root)
+                .and_then(|_| {
+                    crate::session_ops::apply_model(
+                        &mut profile,
+                        &self.config.terminal.leader_models,
+                        None,
+                    )
+                })
+        {
+            self.session.status = format!("Cannot configure Orchestrator: {error:#}");
+            return;
+        }
+        // Runtime identity is independent from model context and privileges.
+        profile
+            .env
+            .insert("FORGE_ROLE".into(), "orchestrator".into());
+        profile.env.insert("FORGE_GROUP_NAME".into(), name.clone());
+        if self.open_terminal_at(Some(&profile), None) {
+            if let Some(id) = self.terminals.active.as_ref().map(|t| t.id) {
+                self.rename_agent_session(id, &name);
+                self.set_session_group(id, &name);
+                self.session.status = match self
+                    .config
+                    .terminal
+                    .profiles
+                    .get(&profile.id)
+                    .and_then(|p| p.leader_args.as_deref())
+                {
+                    Some([]) => format!(
+                        "Created {name} · Ask the Agent to run forge skill show orchestrator"
+                    ),
+                    Some(_) => format!("Created {name} · supplied role via launch arguments"),
+                    None => match profile.id.as_str() {
+                        "agent:codex" | "agent:agy" => {
+                            format!("Created {name} · role configured; no prompt sent")
+                        }
+                        _ => format!("Created {name}"),
+                    },
+                };
+            }
+        }
     }
 
     pub(super) fn open_group_agent_profiles(&mut self, id: u64) {
@@ -307,6 +443,12 @@ impl App {
                 enabled: true,
             });
         }
+        if agent_only {
+            items.push(ContextMenuItem {
+                action: ContextAction::AddAgent,
+                enabled: true,
+            });
+        }
         items.push(ContextMenuItem {
             action: ContextAction::ShellConfigure,
             enabled: true,
@@ -356,9 +498,9 @@ impl App {
             let pending = self.session.context_menu.as_ref().and_then(|menu| {
                 let (set_default, agent_only) = match &menu.target {
                     ContextTarget::TerminalProfiles { set_default } => (*set_default, false),
-                    ContextTarget::AgentProfiles | ContextTarget::GroupAgentProfiles { .. } => {
-                        (false, true)
-                    }
+                    ContextTarget::AgentProfiles
+                    | ContextTarget::GroupAgentProfiles { .. }
+                    | ContextTarget::OrchestratorProfiles { .. } => (false, true),
                     _ => return None,
                 };
                 Some((
@@ -370,12 +512,16 @@ impl App {
             });
             if let Some((set_default, agent_only, anchor, target)) = pending {
                 self.render_shell_profiles_menu(set_default, agent_only, Some(anchor));
-                if matches!(target, ContextTarget::GroupAgentProfiles { .. }) {
+                let orchestrator = matches!(target, ContextTarget::OrchestratorProfiles { .. });
+                if orchestrator || matches!(target, ContextTarget::GroupAgentProfiles { .. }) {
                     if let Some(menu) = &mut self.session.context_menu {
                         menu.target = target;
                         menu.anchor_x = anchor.0;
                         menu.anchor_y = anchor.1;
                     }
+                }
+                if orchestrator {
+                    self.filter_orchestrator_profiles();
                 }
             }
         }
@@ -611,8 +757,96 @@ impl App {
     fn discover_live_runtime_tabs(&mut self) {
         let root = terminal_sessions::TerminalSessions::root_key(self.files.root());
         match embedded_terminal::EmbeddedTerminal::persistent_sessions() {
-            Ok(sessions) => self.terminals.merge_runtime_descriptors(&root, sessions),
-            Err(error) => self.session.status = format!("Cannot discover runtime: {error}"),
+            Ok(sessions) => {
+                self.terminals.set_runtime_listing(Some(&sessions));
+                self.terminals.merge_runtime_descriptors(&root, sessions);
+            }
+            Err(error) => {
+                self.terminals.set_runtime_listing(None);
+                self.session.status = format!("Cannot discover runtime: {error}");
+            }
+        }
+    }
+
+    #[cfg(unix)]
+    pub(super) fn sync_created_runtime_tabs(&mut self) {
+        match embedded_terminal::EmbeddedTerminal::persistent_sessions() {
+            Ok(sessions) => self.sync_created_runtime_snapshot(sessions),
+            Err(_) => self.terminals.set_runtime_listing(None),
+        }
+    }
+
+    /// Attach newly created child sessions without stealing terminal focus.
+    #[cfg(unix)]
+    pub(super) fn sync_created_runtime_snapshot(
+        &mut self,
+        sessions: Vec<forge_runtime::SessionInfo>,
+    ) {
+        if !self.agent_desktop() {
+            return;
+        }
+        let root = terminal_sessions::TerminalSessions::root_key(self.files.root());
+        self.terminals.set_runtime_listing(Some(&sessions));
+        self.terminals
+            .merge_runtime_descriptors(&root, sessions.clone());
+        let children: Vec<_> = sessions
+            .into_iter()
+            .filter(|s| {
+                s.workspace.as_deref() == Some(root.as_path())
+                    && !self.terminals.runtime_was_closed(&s.id)
+                    && s.exit_code.is_none()
+                    && !s.finishing()
+                    && matches!(
+                        s.coordination,
+                        Some(forge_runtime::Coordination::Child { .. })
+                    )
+            })
+            .collect();
+        if children.is_empty() {
+            return;
+        }
+        let previous = self.terminals.active.as_ref().map(|t| t.id);
+        let mut attached = false;
+        for info in children {
+            if self.terminals.manually_detached(&root, &info.id) {
+                continue;
+            }
+            let Some(index) = self
+                .terminals
+                .saved_tabs(&root)
+                .iter()
+                .position(|t| t.runtime_id.as_deref() == Some(info.id.as_str()))
+            else {
+                continue;
+            };
+            let group = info
+                .coordination
+                .as_ref()
+                .and_then(|c| self.terminals.coordination_group(&root, c));
+            match embedded_terminal::EmbeddedTerminal::attach_persistent(
+                info,
+                self.terminal_notify.clone(),
+            ) {
+                Ok(mut term) => {
+                    let tab = self
+                        .terminals
+                        .take_saved(&root, index)
+                        .expect("child runtime descriptor");
+                    term.sidebar_rank = tab.sidebar_rank;
+                    term.sidebar_group = tab.sidebar_group.or(group);
+                    term.set_session_alias(tab.session_alias.as_deref().unwrap_or(""));
+                    self.terminals.install(term);
+                    attached = true;
+                }
+                Err(error) => self.session.status = format!("Cannot attach created Agent: {error}"),
+            }
+        }
+        if attached {
+            if let Some(id) = previous {
+                self.terminals.activate(id);
+            }
+            self.reconcile_terminal_focus();
+            self.save_workspace_state();
         }
     }
 
@@ -622,10 +856,12 @@ impl App {
         let sessions = match embedded_terminal::EmbeddedTerminal::persistent_sessions() {
             Ok(sessions) => sessions,
             Err(error) => {
+                self.terminals.set_runtime_listing(None);
                 self.session.status = format!("Cannot discover runtime: {error}");
                 return;
             }
         };
+        self.terminals.set_runtime_listing(Some(&sessions));
         self.terminals
             .merge_runtime_descriptors(&root, sessions.clone());
         let preferred = self.terminals.preferred_rank(&root);
@@ -648,6 +884,7 @@ impl App {
                 &info.id == id
                     && info.workspace.as_deref() == Some(root.as_path())
                     && info.exit_code.is_none()
+                    && !info.finishing()
             }) else {
                 index += 1;
                 continue;
@@ -714,7 +951,11 @@ impl App {
         let root = self.files.root().to_path_buf();
         let mut items = Vec::new();
         let mut labels = std::collections::HashMap::new();
+        let key = terminal_sessions::TerminalSessions::root_key(&root);
         for (index, tab) in self.terminals.saved_tabs(&root).iter().enumerate() {
+            if self.terminals.dormant_kind(&key, tab) == terminal_sessions::DormantKind::Stale {
+                continue;
+            }
             let action = ContextAction::RestoreTerminal(index);
             items.push(forge_ui::ContextMenuItem {
                 action,
@@ -756,6 +997,29 @@ impl App {
                 self.save_workspace_state();
                 self.session.status =
                     "Saved launch records forgotten; runtime sessions retained".into();
+            }
+            ContextAction::CloseRetainedTerminal(index) => {
+                if let Some(tab) = self
+                    .terminals
+                    .saved_tabs(&root)
+                    .get(index)
+                    .cloned()
+                    .filter(|tab| tab.runtime_id.is_some())
+                {
+                    let title: String = tab
+                        .session_alias
+                        .as_deref()
+                        .unwrap_or(&tab.label)
+                        .chars()
+                        .filter(|c| !c.is_control())
+                        .take(70)
+                        .collect();
+                    self.confirm(
+                        tools::Operation::CloseRetainedSession { root, expected: Box::new(tab) },
+                        format!("Close {title}? A running process and its terminal jobs will be stopped."),
+                        None,
+                    );
+                }
             }
             ContextAction::ForgetSavedTerminal(index) => {
                 if let Some(tab) = self.terminals.saved_tabs(&root).get(index).cloned() {
@@ -825,6 +1089,56 @@ impl App {
         }
         self.save_workspace_state();
         self.session.status = "Saved record forgotten".into();
+    }
+
+    pub(super) fn close_retained_terminal(
+        &mut self,
+        root: PathBuf,
+        expected: &embedded_terminal::RestorableTab,
+    ) {
+        #[cfg(not(unix))]
+        {
+            let _ = (root, expected);
+            self.session.status = "Cannot close session: runtime unavailable".into();
+        }
+        #[cfg(unix)]
+        {
+            use terminal_sessions::TerminalSessions;
+            let root = TerminalSessions::root_key(&root);
+            let Some(id) = expected.runtime_id.as_deref() else {
+                return;
+            };
+            let index = self
+                .terminals
+                .saved_tabs(&root)
+                .iter()
+                .position(|tab| tab == expected);
+            let Some(index) =
+                index.filter(|_| root == TerminalSessions::root_key(self.files.root()))
+            else {
+                self.session.status = "Session changed; reopen its menu to close it".into();
+                return;
+            };
+            let close = || -> anyhow::Result<()> {
+                let sessions = embedded_terminal::EmbeddedTerminal::persistent_sessions()?;
+                anyhow::ensure!(
+                    sessions.iter().any(|session| session.id == id
+                        && session.workspace.as_deref() == Some(root.as_path())),
+                    "runtime no longer lists this session in this workspace"
+                );
+                embedded_terminal::EmbeddedTerminal::terminate_retained(id)
+            };
+            if let Err(error) = close() {
+                self.session.status = format!("Cannot close session: {error}");
+                self.sync_created_runtime_tabs();
+                return;
+            }
+            self.terminals.note_runtime_closed(id);
+            self.terminals.take_saved(&root, index);
+            self.terminals.mark_reattached(&root, id);
+            self.save_workspace_state();
+            self.session.status = "Closed retained session".into();
+        }
     }
 
     pub(super) fn reconnect_agent_session(&mut self, id: u64) {
@@ -1180,9 +1494,15 @@ impl App {
 
     pub(super) fn close_terminal_tab_now(&mut self, id: u64) {
         if let Some(term) = self.terminals.get(id) {
+            #[cfg(unix)]
+            let runtime_id = term.persistent_id().map(str::to_owned);
             if let Err(error) = term.terminate_persistent() {
                 self.session.status = format!("Cannot terminate runtime session: {error}");
                 return;
+            }
+            #[cfg(unix)]
+            if let Some(runtime_id) = runtime_id {
+                self.terminals.note_runtime_closed(&runtime_id);
             }
         }
         let was_detached = self.detached_terminal_id() == Some(id);
@@ -1584,18 +1904,25 @@ impl App {
         let both = key
             .modifiers
             .contains(KeyModifiers::CONTROL | KeyModifiers::SHIFT);
+        let close_with_w = matches!(key.code, KeyCode::Char('W' | 'w'))
+            && key.modifiers == (KeyModifiers::CONTROL | KeyModifiers::SHIFT);
+        if (close_with_w || (key.code == KeyCode::F(8) && key.modifiers == KeyModifiers::CONTROL))
+            && self.agent_desktop()
+            && self
+                .terminals
+                .active
+                .as_ref()
+                .is_some_and(|t| self.agent_session_ids().contains(&t.id))
+        {
+            if key.kind == crossterm::event::KeyEventKind::Press {
+                self.close_terminal_tab();
+            }
+            return;
+        }
         if both {
             match key.code {
                 KeyCode::Char('N' | 'n') => {
                     self.open_terminal_tab();
-                    return;
-                }
-                KeyCode::Char('W' | 'w')
-                    if self.terminals.active.as_ref().is_some_and(|t| {
-                        self.agent_desktop() && self.agent_session_ids().contains(&t.id)
-                    }) =>
-                {
-                    self.close_terminal_tab();
                     return;
                 }
                 KeyCode::Char('M' | 'm')
@@ -4645,7 +4972,29 @@ changed
         );
         app.handle_key(esc());
         assert_eq!(app.terminals.active.as_ref().unwrap().id, id);
-        app.close_terminal_tab_by_id(id);
+        app.handle_key(KeyEvent::new(KeyCode::F(8), KeyModifiers::CONTROL));
+        assert!(matches!(
+            app.tools.panel.as_ref().map(|p| &p.kind),
+            Some(tools::PanelKind::Confirm(tools::Operation::CloseSession(target))) if *target == id
+        ));
+        app.handle_key(esc());
+        app.handle_key(KeyEvent::new(KeyCode::Char('w'), KeyModifiers::ALT));
+        assert!(app.tools.panel.is_none());
+        assert_eq!(app.terminals.active.as_ref().unwrap().id, id);
+        app.handle_key(KeyEvent::new(
+            KeyCode::Char('W'),
+            KeyModifiers::ALT | KeyModifiers::SHIFT,
+        ));
+        assert!(app.tools.panel.is_none());
+        app.handle_key(KeyEvent::new(KeyCode::Char('„'), KeyModifiers::NONE));
+        assert!(app.tools.panel.is_none());
+        app.handle_key(KeyEvent::new(KeyCode::Char('w'), KeyModifiers::CONTROL));
+        assert!(app.tools.panel.is_none());
+        app.handle_key(close);
+        assert!(matches!(
+            app.tools.panel.as_ref().map(|p| &p.kind),
+            Some(tools::PanelKind::Confirm(tools::Operation::CloseSession(target))) if *target == id
+        ));
         app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
         assert!(app.terminals.get(id).is_none());
     }

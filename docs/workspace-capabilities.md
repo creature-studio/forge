@@ -150,11 +150,11 @@ Antigravity CLI (AGY): Forge handles the OSC 7501 root status record and capabil
 
 ### Agent 会话生命周期
 
-Agent 侧栏在已有会话下方显示可折叠的 SAVED 区域。Reattach 尝试连接原 Runtime PTY；Relaunch 明确启动新进程，不代表恢复模型上下文。有 Runtime ID 不保证进程仍存活，连接失败保留记录并在底栏显示错误。右键持久化且尚未退出的会话可 Detach (keep running)，原有进程不退出，手动分离标记随工作区保存，Auto 恢复不自动重新连接该会话。普通本地 PTY 不允许分离。Forget saved launch records 仅清除无 Runtime ID 的历史启动记录，不删除持久化会话引用。
+Agent 侧栏在已有会话下方显示可折叠的 SAVED 区域。Reattach 尝试连接原 Runtime PTY；Relaunch 明确启动新进程，不代表恢复模型上下文。有 Runtime ID 不保证进程仍存活，连接失败保留记录并在底栏显示错误。关闭会话或标签页会结束对应任务；无法确认清理时保留记录并报告错误。退出 Forge 是独立动作：持久会话继续运行，普通本地会话停止；重开后按恢复设置自动连接或手动 Reattach。Forget saved launch records 仅清除无 Runtime ID 的历史启动记录，不删除持久化会话引用。
 
 Agent 菜单新增 Duplicate session、Restart session（先创建替代进程，再确认结束原进程；取消保留两个会话）、Session details；右侧会话头部提供同一操作菜单。+ Group 可创建独立空分组，组内可新建任意 Agent Profile，已有会话可拖入空组，非空组标题可整体拖动。Find 支持按状态、名称、Profile、分组和当前项目保存记录查询。自动恢复按保存的活动会话位置选择。详情显示 Native OSC / Screen inference / Unknown 与观察时间（非真实任务耗时）。
 
-已退出但仍保留的 Runtime 归档可显式打开查看，关闭归档才释放该记录；已结束的会话不计入新版 Runtime 的 16 个活动会话限制，总保留记录仍限制为 80。保存记录右键可确认 Forget saved record，但必须先验证 Runtime 中不存在相应会话，不能借删除记录终止或隐藏存活进程。Find 可输入 attention 查看已检测到等待输入、失败和完成的 Agent。
+已退出但仍保留的 Runtime 归档可显式打开查看，关闭归档才释放该记录。已结束的会话不计入活动会话限制。Runtime 每次创建会话时读取 `max_live_sessions`，默认 16，范围 1 到 64，总保留记录仍限制为 80。调低上限不会关闭现有会话。保存记录右键可确认 Forget saved record，但必须先验证 Runtime 中不存在相应会话，不能借删除记录终止或隐藏存活进程。Find 可输入 attention 查看已检测到等待输入、失败和完成的 Agent。
 
 ### Embedded terminal dynamic colors
 

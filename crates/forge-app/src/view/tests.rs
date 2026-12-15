@@ -189,10 +189,13 @@ fn fixture(root: &Path) -> App {
 }
 
 fn text(buffer: &ratatui::buffer::Buffer) -> String {
+    visible_text(buffer.content())
+}
+
+fn visible_text(cells: &[ratatui::buffer::Cell]) -> String {
     use unicode_width::UnicodeWidthStr;
     let mut skip = 0;
-    buffer
-        .content()
+    cells
         .iter()
         .filter_map(|cell| {
             if skip > 0 {
@@ -851,6 +854,28 @@ async fn files_view_omits_sidebar_count_and_footer_position() {
     assert!(!screen.contains("Files  1 /"), "{screen}");
 }
 
+#[test]
+fn semantic_chrome_surfaces_preserve_preview_and_terminal_colors() {
+    for name in [
+        "current",
+        "vscode-dark",
+        "vscode-black",
+        "github-dark",
+        "nord",
+    ] {
+        let p = theme_palette(Some(name));
+        let header = pane_palette(p, PaneKind::Header);
+        let sidebar = pane_palette(p, PaneKind::Sidebar);
+        assert_ne!(header.bg, p.bg, "{name}");
+        assert_ne!(sidebar.bg, p.bg, "{name}");
+        assert_eq!(sidebar, pane_palette(p, PaneKind::AgentSidebar));
+        assert_eq!(p, pane_palette(p, PaneKind::Preview));
+        assert_eq!(p, pane_palette(p, PaneKind::Terminal));
+        assert_eq!(sidebar.selection, p.selection);
+        assert_eq!(header.accent, p.accent);
+    }
+}
+
 #[tokio::test]
 async fn workspace_uses_one_divider_and_neutral_full_width_selection() {
     let dir = tempfile::tempdir().unwrap();
@@ -870,7 +895,10 @@ async fn workspace_uses_one_divider_and_neutral_full_width_selection() {
         palette.accent,
         buffer[(0, 2)].fg
     );
-    assert_eq!(buffer[(1, 3)].bg, palette.bg);
+    assert_eq!(
+        buffer[(1, 3)].bg,
+        pane_palette(palette, PaneKind::ActivityBar).bg
+    );
     assert_eq!(buffer[(35, 4)].symbol(), "│", "single Sidebar divider");
     assert!(
         screen.contains('›'),
@@ -1202,6 +1230,8 @@ async fn agent_hover_highlights_both_session_rows_and_only_that_session() {
     let second_rows = regions(&app, second);
     assert_eq!(first_rows.len(), 2);
     assert_eq!(second_rows.len(), 2);
+    assert_eq!(second_rows[0].y + 1, second_rows[1].y);
+    let rail = mix_surface(palette.selection, palette.accent, 70);
     for hovered in &first_rows {
         app.agent_hits.hover_at(hovered.x + 3, hovered.y);
         paint(&mut terminal, &mut app);
@@ -1217,7 +1247,13 @@ async fn agent_hover_highlights_both_session_rows_and_only_that_session() {
             );
         }
         for rect in &second_rows {
+            let rail_cell = &buf[(rect.x, rect.y)];
+            assert_eq!(rail_cell.symbol(), " ");
+            assert_eq!(rail_cell.bg, rail);
             assert_eq!(buf[(rect.x + 3, rect.y)].bg, palette.selection);
+        }
+        for rect in &first_rows {
+            assert_ne!(buf[(rect.x, rect.y)].bg, rail);
         }
     }
     app.agent_hits.clear_hover();
@@ -1701,6 +1737,100 @@ async fn compact_commands_and_narrow_tab_hint() {
 }
 
 #[tokio::test]
+async fn command_modal_surface_is_elevated_in_every_theme() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut app = fixture(dir.path());
+    app.open_tools(tools::PanelKind::Commands);
+    let area = Rect::new(5, 2, 70, 18);
+    for name in [
+        "current",
+        "vscode-dark",
+        "vscode-black",
+        "github-dark",
+        "nord",
+    ] {
+        let p = theme_palette(Some(name));
+        let modal = dialog::modal_palette(p);
+        assert_ne!(modal.bg, p.bg, "{name}");
+        assert_ne!(modal.border, p.border, "{name}");
+        if let (Color::Rgb(r, g, b), Color::Rgb(mr, mg, mb)) = (p.bg, modal.bg) {
+            assert!(
+                mr >= r.saturating_add(20)
+                    && mg >= g.saturating_add(20)
+                    && mb >= b.saturating_add(20),
+                "{name}"
+            );
+        }
+        let mut terminal =
+            ratatui::Terminal::new(ratatui::backend::TestBackend::new(90, 24)).unwrap();
+        terminal
+            .draw(|frame| {
+                frame.render_widget(
+                    Block::default().style(Style::default().bg(p.bg)),
+                    frame.area(),
+                );
+                draw_tools(frame, area, &mut app, p);
+            })
+            .unwrap();
+        let buffer = terminal.backend().buffer();
+        assert_eq!(buffer[(area.x - 1, area.y + 1)].bg, p.bg);
+        assert_eq!(buffer[(area.x + 1, area.y + 1)].bg, modal.bg);
+        assert_eq!(buffer[(area.x, area.y + 1)].fg, modal.border);
+    }
+}
+
+#[tokio::test]
+async fn padded_command_list_uses_rendered_mouse_bounds() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut app = fixture(dir.path());
+    let mut panel = tools::Panel::new(tools::PanelKind::Commands, "View");
+    panel.rows = (0..20)
+        .map(|i| tools::ToolRow {
+            label: format!("View command {i}"),
+            value: tools::RowValue::Command(tools::Command::ToggleInlineBlame),
+        })
+        .collect();
+    app.tools.panel = Some(panel);
+    let mut terminal = ratatui::Terminal::new(ratatui::backend::TestBackend::new(100, 26)).unwrap();
+    let area = Rect::new(5, 2, 80, 20);
+    terminal
+        .draw(|frame| draw_tools(frame, area, &mut app, Palette::default()))
+        .unwrap();
+    let list = app.tools.panel.as_ref().unwrap().list_area;
+    assert_eq!(list.x, area.x + 3);
+    assert_eq!(list.right(), area.right() - 3);
+    assert!(list.y > area.y + 1);
+    assert!(list.bottom() < area.bottom() - 1);
+    assert!(list.height > 2);
+    let click = |app: &mut App, column, row| {
+        app.handle_tools_mouse(MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Left),
+            column,
+            row,
+            modifiers: KeyModifiers::NONE,
+        });
+    };
+    click(&mut app, list.x - 1, list.y + 1);
+    assert_eq!(app.tools.panel.as_ref().unwrap().selected, 0);
+    click(&mut app, list.x, list.y + 1);
+    assert_eq!(app.tools.panel.as_ref().unwrap().selected, 1);
+    app.handle_tools_mouse(MouseEvent {
+        kind: MouseEventKind::ScrollDown,
+        column: list.x,
+        row: list.y,
+        modifiers: KeyModifiers::NONE,
+    });
+    let offset = app.tools.panel.as_ref().unwrap().list_offset;
+    assert!(offset > 0);
+    terminal
+        .draw(|frame| draw_tools(frame, area, &mut app, Palette::default()))
+        .unwrap();
+    assert_eq!(app.tools.panel.as_ref().unwrap().list_offset, offset);
+    click(&mut app, list.x, list.y);
+    assert_eq!(app.tools.panel.as_ref().unwrap().selected, offset);
+}
+
+#[tokio::test]
 async fn collapsing_sidebar_expands_preview_without_removing_activity_bar() {
     let dir = tempfile::tempdir().unwrap();
     let visible = fixture(dir.path());
@@ -1708,10 +1838,9 @@ async fn collapsing_sidebar_expands_preview_without_removing_activity_bar() {
     collapsed.set_sidebar_visible(false);
     let visible_buffer = render_frames(element!(Workspace(initial: Some(visible))), 120, 30, 3);
     let collapsed_buffer = render_frames(element!(Workspace(initial: Some(collapsed))), 120, 30, 3);
-    let line = |buffer: &ratatui::buffer::Buffer, y| {
-        (0..120)
-            .map(|x| buffer[(x, y)].symbol())
-            .collect::<String>()
+    let line = |buffer: &ratatui::buffer::Buffer, y: usize| {
+        let width = usize::from(buffer.area.width);
+        visible_text(&buffer.content()[y * width..(y + 1) * width])
     };
     assert!(line(&visible_buffer, 1).contains("EXPLORER"));
     assert!(!line(&collapsed_buffer, 1).contains("EXPLORER"));
@@ -2709,7 +2838,73 @@ async fn agent_compact_shell_and_visible_menu_are_clickable() {
     assert!(
         matches!(app.session.context_menu.as_ref().map(|m|&m.target),Some(forge_ui::ContextTarget::AgentSession{id,group:false}) if *id==active)
     );
+    let menu = app.session.context_menu.as_ref().unwrap();
+    assert!(
+        menu.items
+            .iter()
+            .any(|i| i.action == ContextAction::CloseSession && i.enabled)
+    );
+    assert!(
+        !menu.items
+            .iter()
+            .any(|i| i.action.label().contains("Detach"))
+    );
     assert_eq!(app.terminals.active.as_ref().unwrap().id, active);
+}
+
+#[tokio::test]
+async fn selected_agent_session_has_a_separate_quick_close_button() {
+    use desktop::AgentAction;
+    let dir = tempfile::tempdir().unwrap();
+    let mut app = fixture(dir.path());
+    app.open_terminal_tab();
+    app.open_terminal_tab();
+    app.config.confirm_session_close = true;
+    let active = app.terminals.active.as_ref().unwrap().id;
+    let mut term = ratatui::Terminal::new(ratatui::backend::TestBackend::new(40, 18)).unwrap();
+    app.agent_hits.clear();
+    term.draw(|f| draw_agent_sidebar(f, Rect::new(0, 0, 40, 18), &mut app, workspace_palette()))
+        .unwrap();
+
+    let menu = app
+        .agent_hits
+        .iter()
+        .find(|(_, action)| *action == AgentAction::Menu(active, false))
+        .unwrap()
+        .0;
+    let close = app
+        .agent_hits
+        .iter()
+        .find(|(_, action)| *action == AgentAction::Close(active))
+        .unwrap()
+        .0;
+    assert_eq!(menu.y, close.y);
+    assert_eq!(
+        menu.right(),
+        close.x,
+        "close must sit immediately after the menu"
+    );
+    assert_eq!(close.width, 3);
+    assert_eq!(
+        app.agent_hits.action_at(close.x + 1, close.y),
+        Some(AgentAction::Close(active))
+    );
+    assert_eq!(
+        term.backend().buffer()[(close.x + 1, close.y)].symbol(),
+        "×"
+    );
+
+    app.handle_mouse(MouseEvent {
+        kind: MouseEventKind::Down(MouseButton::Left),
+        column: close.x + 1,
+        row: close.y,
+        modifiers: KeyModifiers::NONE,
+    });
+    assert!(matches!(
+        app.tools.panel.as_ref().map(|panel| &panel.kind),
+        Some(tools::PanelKind::Confirm(tools::Operation::CloseSession(id))) if *id == active
+    ));
+    assert!(app.terminals.get(active).is_some());
 }
 
 #[tokio::test]
@@ -2719,7 +2914,7 @@ async fn agent_launch_toolbar_has_separate_stable_hit_targets() {
     let mut app = fixture(dir.path());
     app.switch_desktop(desktop::Desktop::Agent);
     let mut term = ratatui::Terminal::new(ratatui::backend::TestBackend::new(50, 20)).unwrap();
-    for width in [21, 25, 40] {
+    for width in [21, 24, 25, 26, 39, 40] {
         app.agent_hits.clear();
         term.draw(|f| {
             draw_agent_sidebar(f, Rect::new(0, 0, width, 20), &mut app, workspace_palette())
@@ -2728,10 +2923,48 @@ async fn agent_launch_toolbar_has_separate_stable_hit_targets() {
         let at = |action| app.agent_hits.iter().find(|(_, a)| *a == action).unwrap().0;
         let agent = at(AgentAction::NewAgent);
         let shell = at(AgentAction::NewShell);
+        let orchestrator = at(AgentAction::NewOrchestrator);
+        let group = at(AgentAction::NewGroup);
         let find = at(AgentAction::Goto);
+        assert_eq!(orchestrator.y, group.y);
+        assert!(orchestrator.right() < group.x);
+        assert_eq!(
+            app.agent_hits.action_at(group.x + group.width / 2, group.y),
+            Some(AgentAction::NewGroup)
+        );
         assert_eq!(agent.y, shell.y);
         assert!(agent.right() < shell.x);
+        assert_eq!(agent.width, shell.width);
+        assert_eq!(agent.width, orchestrator.width);
+        assert_eq!(agent.width, group.width);
+        assert_eq!(agent.x, orchestrator.x);
+        assert_eq!(shell.x, group.x);
+        assert_eq!(shell.x - agent.right(), 1);
+        for button in [agent, shell, orchestrator, group] {
+            let buffer = term.backend().buffer();
+            assert_eq!(buffer[(button.x, button.y)].symbol(), " ");
+            assert_eq!(
+                buffer[(button.x + 1, button.y)].symbol(),
+                "+",
+                "all button labels start at the same one-cell inset"
+            );
+        }
+        assert_eq!(app.agent_hits.action_at(agent.right(), agent.y), None);
+        assert_eq!(
+            app.agent_hits
+                .action_at(orchestrator.right(), orchestrator.y),
+            None
+        );
+        let label: String = (orchestrator.x..orchestrator.right())
+            .map(|x| term.backend().buffer()[(x, orchestrator.y)].symbol())
+            .collect();
+        assert!(label.trim().starts_with("+ Orch"), "{label:?}");
         assert!(find.y < agent.y);
+        assert!(orchestrator.y > agent.y);
+        assert_eq!(
+            app.agent_hits.action_at(orchestrator.x + 2, orchestrator.y),
+            Some(AgentAction::NewOrchestrator)
+        );
         assert_eq!(
             app.agent_hits.action_at(agent.x + agent.width / 2, agent.y),
             Some(AgentAction::NewAgent)
@@ -2741,6 +2974,279 @@ async fn agent_launch_toolbar_has_separate_stable_hit_targets() {
             Some(AgentAction::NewShell)
         );
     }
+}
+
+#[tokio::test]
+async fn agent_launch_buttons_have_visible_surfaces_in_every_theme() {
+    use desktop::AgentAction;
+    let dir = tempfile::tempdir().unwrap();
+    let mut app = fixture(dir.path());
+    app.switch_desktop(desktop::Desktop::Agent);
+    let mut term = ratatui::Terminal::new(ratatui::backend::TestBackend::new(40, 25)).unwrap();
+    for name in [
+        "current",
+        "vscode-dark",
+        "vscode-black",
+        "github-dark",
+        "nord",
+    ] {
+        let p = pane_palette(theme_palette(Some(name)), PaneKind::AgentSidebar);
+        app.agent_hits.clear_hover();
+        app.agent_hits.clear();
+        let paint = |term: &mut ratatui::Terminal<ratatui::backend::TestBackend>, app: &mut App| {
+            term.draw(|f| draw_agent_sidebar(f, Rect::new(0, 0, 40, 25), app, p))
+                .unwrap();
+        };
+        paint(&mut term, &mut app);
+        let at = |action| app.agent_hits.iter().find(|(_, a)| *a == action).unwrap().0;
+        let agent = at(AgentAction::NewAgent);
+        let shell = at(AgentAction::NewShell);
+        let orch = at(AgentAction::NewOrchestrator);
+        let group = at(AgentAction::NewGroup);
+        let find = at(AgentAction::Goto);
+        let buf = term.backend().buffer();
+        for r in [agent, shell, orch, group, find] {
+            let bg = buf[(r.x, r.y)].bg;
+            assert_ne!(bg, p.bg, "{name}: button must be filled");
+            assert!((r.x..r.right()).all(|x| buf[(x, r.y)].bg == bg));
+            if let (Color::Rgb(r, g, b), Color::Rgb(br, bg, bb)) = (p.bg, bg) {
+                assert!(
+                    r.abs_diff(br).max(g.abs_diff(bg)).max(b.abs_diff(bb)) >= 25,
+                    "{name}: button background must not blend into sidebar"
+                );
+            }
+        }
+        assert_eq!(orch.y, agent.y + 2);
+        assert_eq!(buf[(agent.x, agent.y + 1)].bg, p.bg);
+        assert_eq!(app.agent_hits.action_at(agent.x, agent.y + 1), None);
+        let idle = buf[(shell.x, shell.y)].bg;
+        app.agent_hits.hover_at(shell.x + 1, shell.y);
+        app.agent_hits.clear();
+        paint(&mut term, &mut app);
+        assert_ne!(
+            term.backend().buffer()[(shell.x, shell.y)].bg,
+            idle,
+            "{name}: hover"
+        );
+    }
+}
+
+#[tokio::test]
+async fn prune_exited_sessions_preserves_group_lead_live_and_unrelated_tabs() {
+    use desktop::AgentAction;
+    use forge_ui::ContextAction;
+    let dir = tempfile::tempdir().unwrap();
+    let mut app = fixture(dir.path());
+    app.config.terminal_persistence = forge_config::TerminalPersistence::Off;
+    app.workspace_storage = None;
+    app.switch_desktop(desktop::Desktop::Agent);
+    let root = terminal_sessions::TerminalSessions::root_key(app.files.root());
+    let mut ids = Vec::new();
+    for name in ["Team", "Team", "Team", "Other", "Team"] {
+        app.open_terminal_tab();
+        let id = app.terminals.active.as_ref().unwrap().id;
+        assert!(app.set_session_group(id, name));
+        ids.push(id);
+    }
+    let group = app.terminals.group_id(&root, "Team").unwrap();
+    app.terminals.get_mut(ids[0]).unwrap().is_controller = true;
+    for id in &ids[..4] {
+        let term = app.terminals.get(*id).unwrap();
+        term.ended.store(true, std::sync::atomic::Ordering::Release);
+    }
+    assert_eq!(app.terminals.prunable_members(&root, group).len(), 2);
+    app.open_agent_context(AgentAction::Group(group), 2, 4);
+    app.apply_context_action(ContextAction::PruneExitedSessions);
+    assert!(app.terminals.get(ids[1]).is_none());
+    assert!(app.terminals.get(ids[2]).is_none());
+    assert!(app.terminals.get(ids[0]).is_some());
+    assert!(app.terminals.get(ids[3]).is_some());
+    assert_eq!(app.terminals.active.as_ref().unwrap().id, ids[4]);
+    assert!(app.terminals.group(&root, group).is_some());
+    app.open_agent_context(AgentAction::Group(group), 2, 4);
+    let menu = &app.session.context_menu.as_ref().unwrap().items;
+    assert!(menu
+        .iter()
+        .any(|i| i.action == ContextAction::PruneExitedSessions && !i.enabled));
+}
+
+#[tokio::test]
+async fn close_agent_group_confirms_once_and_refuses_a_changed_scope() {
+    use desktop::AgentAction;
+    use forge_ui::ContextAction;
+    let dir = tempfile::tempdir().unwrap();
+    let mut app = fixture(dir.path());
+    app.config.terminal_persistence = forge_config::TerminalPersistence::Off;
+    app.config.confirm_session_close = false;
+    app.workspace_storage = None;
+    app.switch_desktop(desktop::Desktop::Agent);
+    let root = terminal_sessions::TerminalSessions::root_key(app.files.root());
+    let mut ids = Vec::new();
+    for _ in 0..3 {
+        app.open_terminal_tab();
+        ids.push(app.terminals.active.as_ref().unwrap().id);
+    }
+    let (a, b, outside) = (ids[0], ids[1], ids[2]);
+    assert!(app.set_session_group(a, "Shutdown fixture"));
+    assert!(app.set_session_group(b, "Shutdown fixture"));
+    assert!(app.set_session_group(outside, "Other"));
+    let group = app.terminals.group_id(&root, "Shutdown fixture").unwrap();
+    let request = |app: &mut App| {
+        app.open_agent_context(AgentAction::Group(group), 2, 4);
+        let menu = &app.session.context_menu.as_ref().unwrap().items;
+        assert!(menu
+            .iter()
+            .any(|i| i.action == ContextAction::DissolveSessionGroup));
+        assert!(menu
+            .iter()
+            .any(|i| i.action == ContextAction::CloseSessionGroup && i.enabled));
+        app.apply_context_action(ContextAction::CloseSessionGroup);
+        assert!(matches!(
+            app.tools.panel.as_ref().map(|p| &p.kind),
+            Some(tools::PanelKind::Confirm(
+                tools::Operation::CloseSessionGroup(_)
+            ))
+        ));
+    };
+    request(&mut app);
+    app.handle_tools_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+    assert!(ids.iter().all(|id| app.terminals.get(*id).is_some()));
+    request(&mut app);
+    assert!(app.set_session_group(b, "Other"));
+    app.handle_tools_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+    assert!(app.session.status.contains("membership changed"));
+    assert!(ids.iter().all(|id| app.terminals.get(*id).is_some()));
+    assert!(app.set_session_group(b, "Shutdown fixture"));
+    request(&mut app);
+    app.handle_tools_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+    assert!(app.terminals.group(&root, group).is_none());
+    assert!(app.terminals.get(a).is_none() && app.terminals.get(b).is_none());
+    assert!(app.terminals.get(outside).is_some());
+    assert!(app.terminals.group_id(&root, "Other").is_some());
+}
+
+#[tokio::test]
+async fn agent_sidebar_group_spacing_has_no_pointer_hit_and_status_aligns_right() {
+    use desktop::AgentAction;
+    let dir = tempfile::tempdir().unwrap();
+    let mut app = fixture(dir.path());
+    app.config.terminal_persistence = forge_config::TerminalPersistence::Off;
+    app.switch_desktop(desktop::Desktop::Agent);
+    let root = terminal_sessions::TerminalSessions::root_key(app.files.root());
+    assert!(app.create_agent_group("First"));
+    assert!(app.create_agent_group("Second"));
+    app.open_terminal_tab();
+    let lead = app.terminals.active.as_ref().unwrap().id;
+    assert!(app.set_session_group(lead, "Second"));
+    let active = app.terminals.active.as_mut().unwrap();
+    active.name = "Codex".into();
+    active.is_controller = true;
+    assert!(active.set_session_alias("Second"));
+    let group = app.terminals.group_id(&root, "Second").unwrap();
+    let status = app
+        .terminals
+        .active
+        .as_ref()
+        .unwrap()
+        .agent_status()
+        .label();
+    let mut term = ratatui::Terminal::new(ratatui::backend::TestBackend::new(32, 25)).unwrap();
+    app.agent_hits.clear();
+    term.draw(|f| draw_agent_sidebar(f, Rect::new(0, 0, 32, 25), &mut app, workspace_palette()))
+        .unwrap();
+    let group_row = app
+        .agent_hits
+        .iter()
+        .find(|(_, a)| *a == AgentAction::Group(group))
+        .unwrap()
+        .0;
+    assert!(group_row.y > 0);
+    assert_eq!(app.agent_hits.action_at(3, group_row.y - 1), None);
+    let regions: Vec<_> = app
+        .agent_hits
+        .iter()
+        .filter(|(_, a)| *a == AgentAction::Select(lead))
+        .map(|(r, _)| *r)
+        .collect();
+    assert_eq!(
+        regions.len(),
+        1,
+        "status-only detail row must be eliminated"
+    );
+    let row = regions[0];
+    let line: String = (row.x..row.right())
+        .map(|x| term.backend().buffer()[(x, row.y)].symbol())
+        .collect();
+    assert!(line.contains("Lead · Codex"), "{line:?}");
+    assert!(line.ends_with(&format!("{status} ")), "{line:?}");
+    let count_line: String = (0..28)
+        .map(|x| term.backend().buffer()[(x, group_row.y)].symbol())
+        .collect();
+    assert!(count_line.trim_end().ends_with("1"), "{count_line:?}");
+    assert_eq!(
+        app.agent_hits.action_at(row.right() - 2, row.y),
+        Some(AgentAction::Select(lead))
+    );
+    assert_eq!(row.x, 1, "list content should have a left inset");
+    assert_eq!(term.backend().buffer()[(row.x + 1, row.y)].symbol(), "│");
+    assert_eq!(app.agent_hits.action_at(0, row.y), None);
+    assert_eq!(
+        term.backend().buffer()[(0, row.y)].bg,
+        workspace_palette().bg
+    );
+}
+
+#[tokio::test]
+async fn controller_sidebar_distinguishes_the_lead_and_quiet_empty_groups() {
+    use desktop::AgentAction;
+    let dir = tempfile::tempdir().unwrap();
+    let mut app = fixture(dir.path());
+    app.config.terminal_persistence = forge_config::TerminalPersistence::Off;
+    app.switch_desktop(desktop::Desktop::Agent);
+    let root = terminal_sessions::TerminalSessions::root_key(app.files.root());
+    assert!(app.create_agent_group("Empty"));
+    app.open_terminal_tab();
+    let lead = app.terminals.active.as_ref().unwrap().id;
+    assert!(app.set_session_group(lead, "Orchestrator 3"));
+    let active = app.terminals.active.as_mut().unwrap();
+    active.name = "Codex".into();
+    active.is_controller = true;
+    assert!(active.set_session_alias("Orchestrator 3"));
+
+    let empty = app.terminals.group_id(&root, "Empty").unwrap();
+    let mut output = ratatui::Terminal::new(ratatui::backend::TestBackend::new(25, 16)).unwrap();
+    let paint = |terminal: &mut ratatui::Terminal<ratatui::backend::TestBackend>, app: &mut App| {
+        app.agent_hits.clear();
+        terminal
+            .draw(|f| draw_agent_sidebar(f, Rect::new(0, 0, 25, 16), app, workspace_palette()))
+            .unwrap();
+    };
+    paint(&mut output, &mut app);
+    let frame = output.backend().buffer();
+    let screen = (0..16)
+        .map(|y| (0..25).map(|x| frame[(x, y)].symbol()).collect::<String>())
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(screen.contains("Lead · Codex"), "{screen}");
+    assert_eq!(screen.matches("Orchestrator 3").count(), 1, "{screen}");
+    assert!(!screen.contains("Empty (0)"), "{screen}");
+    assert!(!app
+        .agent_hits
+        .iter()
+        .any(|(_, a)| *a == AgentAction::Menu(empty, true)));
+
+    let empty_row = app
+        .agent_hits
+        .iter()
+        .find(|(_, a)| *a == AgentAction::Group(empty))
+        .unwrap()
+        .0;
+    app.agent_hits.hover_at(empty_row.x + 2, empty_row.y);
+    paint(&mut output, &mut app);
+    assert!(app
+        .agent_hits
+        .iter()
+        .any(|(_, a)| *a == AgentAction::Menu(empty, true)));
 }
 
 #[tokio::test]
@@ -2802,6 +3308,7 @@ async fn agent_profile_menu_stays_under_sidebar_button_after_discovery() {
         [
             ContextAction::ShellProfile(1),
             ContextAction::ShellProfile(3),
+            ContextAction::AddAgent,
             ContextAction::ShellConfigure
         ]
     );
@@ -2877,9 +3384,9 @@ async fn agent_launch_ignores_saved_descriptor_count_and_preserves_history() {
     assert_eq!(app.terminals.live_count(), 2);
 }
 
+#[cfg(unix)]
 #[tokio::test]
-async fn agent_saved_sidebar_exposes_relaunch_and_reattach_without_starting_on_render() {
-    use desktop::AgentAction;
+async fn agent_sidebar_separates_history_unknown_and_confirmed_stale_records() {
     let dir = tempfile::tempdir().unwrap();
     let mut app = fixture(dir.path());
     app.workspace_storage = None;
@@ -2912,35 +3419,85 @@ async fn agent_saved_sidebar_exposes_relaunch_and_reattach_without_starting_on_r
             .unwrap();
     };
     paint(&mut term, &mut app);
-    let screen: String = term
+    app.terminals.set_runtime_listing(None);
+    paint(&mut term, &mut app);
+    let unknown: String = term
         .backend()
         .buffer()
         .content()
         .iter()
         .map(|c| c.symbol())
         .collect();
-    assert!(
-        screen.contains("SAVED (2)") && screen.contains("Relaunch") && screen.contains("Reattach")
+    assert!(unknown.contains("Status unknown") && unknown.contains("retained task"));
+    assert!(!unknown.contains("Recent") && !unknown.contains("old shell"));
+    let root = terminal_sessions::TerminalSessions::root_key(dir.path());
+    let info = forge_runtime::SessionInfo {
+        id: "missing-fixture-id".into(),
+        workspace: Some(root.clone()),
+        profile_id: None,
+        name: None,
+        is_agent: true,
+        coordination: None,
+        pid: None,
+        cwd: root.clone(),
+        rows: 24,
+        cols: 80,
+        exit_code: Some(0),
+        eof: Some(true),
+        archive_bytes: Some(1),
+        checkpoint_bytes: None,
+    };
+    for (exit_code, eof) in [(Some(0), false), (None, true)] {
+        let draining = forge_runtime::SessionInfo {
+            exit_code,
+            eof: Some(eof),
+            archive_bytes: None,
+            ..info.clone()
+        };
+        let listing = std::slice::from_ref(&draining);
+        assert_eq!(app.terminals.live_process_count(listing), 1);
+        app.terminals.set_runtime_listing(Some(listing));
+        paint(&mut term, &mut app);
+        let text: String = term
+            .backend()
+            .buffer()
+            .content()
+            .iter()
+            .map(|c| c.symbol())
+            .collect();
+        assert!(text.contains("Finishing") && !text.contains("Recent"));
+    }
+    assert_eq!(
+        app.terminals
+            .live_process_count(std::slice::from_ref(&info)),
+        0
     );
-    assert_eq!(app.terminals.live_count(), 0);
-    app.handle_agent_action(AgentAction::SavedHeader);
+    app.terminals.set_runtime_listing(Some(&[info]));
     paint(&mut term, &mut app);
-    assert!(!app
-        .agent_hits
+    let archived: String = term
+        .backend()
+        .buffer()
+        .content()
         .iter()
-        .any(|(_, a)| matches!(a, AgentAction::Saved(_))));
-    app.handle_agent_action(AgentAction::SavedHeader);
+        .map(|c| c.symbol())
+        .collect();
+    assert!(archived.contains("Recent (1)") && archived.contains("Read-only output"));
+    app.terminals.set_runtime_listing(Some(&[]));
     paint(&mut term, &mut app);
-    app.handle_agent_action(AgentAction::Saved(0));
+    let confirmed: String = term
+        .backend()
+        .buffer()
+        .content()
+        .iter()
+        .map(|c| c.symbol())
+        .collect();
+    assert!(!confirmed.contains("Recent") && !confirmed.contains("retained task"));
+    assert_eq!(app.terminals.live_count(), 0);
+    // Launch records still work through the explicit terminal restore menu.
+    let menu_root = app.files.root().to_path_buf();
+    app.apply_saved_terminal_action(menu_root, ContextAction::RestoreTerminal(0));
     assert_eq!(app.terminals.live_count(), 1);
     assert_eq!(app.terminals.saved_tabs(dir.path()).len(), 1);
-    let active = app.terminals.active.as_ref().unwrap().id;
-    app.apply_agent_context(active, false, forge_ui::ContextAction::DetachSession);
-    assert_eq!(
-        app.terminals.live_count(),
-        1,
-        "local shells must not be killed by detach"
-    );
 }
 
 #[tokio::test]

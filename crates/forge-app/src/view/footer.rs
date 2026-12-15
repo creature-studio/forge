@@ -160,9 +160,14 @@ impl FooterModel {
         let notice = if result_dialog_open {
             None
         } else {
-            model.session.write_status.as_deref().or_else(|| {
-                error_status(&model.session.status).then_some(model.session.status.as_str())
-            })
+            model
+                .session
+                .write_status
+                .as_deref()
+                .or_else(|| {
+                    error_status(&model.session.status).then_some(model.session.status.as_str())
+                })
+                .or_else(|| model.training.notice())
         };
         let notice = model.session.persistence_error.as_deref().or(notice);
         let is_error =

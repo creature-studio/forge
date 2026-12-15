@@ -306,13 +306,18 @@ pub struct TerminalConfig {
     pub default_profile: Option<String>,
     /// Explicit default for context-driven agent sessions; never a shell fallback.
     pub default_agent_profile: Option<String>,
+    /// Native model IDs by built-in client name, scoped to new orchestrated sessions.
+    pub leader_models: std::collections::BTreeMap<String, String>,
+    pub worker_models: std::collections::BTreeMap<String, String>,
     pub agent_response_language: Language,
     pub profiles: std::collections::BTreeMap<String, ShellProfileConfig>,
 }
 
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct ShellProfileConfig {
+    /// Leader-only suffix. Empty selects manual loading, absent keeps native discovery.
+    pub leader_args: Option<Vec<String>>,
     #[serde(alias = "title")]
     pub name: Option<String>,
     /// Explicit classification; absent retains executable-name discovery.
@@ -412,6 +417,31 @@ impl Config {
 
     /// Preserve unrelated TOML keys when changing preferences.
     pub fn save(&self) -> Result<(), String> {
+        self.save_change(None)
+    }
+
+    /// Update one profile without serializing unrelated in-memory settings.
+    pub fn update_agent(
+        &mut self,
+        id: &str,
+        profile: Option<ShellProfileConfig>,
+    ) -> Result<(), String> {
+        self.save_change(Some((id, profile.as_ref())))?;
+        if let Some(profile) = profile {
+            self.terminal.profiles.insert(id.to_owned(), profile);
+        } else {
+            self.terminal.profiles.remove(id);
+            if self.terminal.default_agent_profile.as_deref() == Some(id) {
+                self.terminal.default_agent_profile = None;
+            }
+        }
+        Ok(())
+    }
+
+    fn save_change(
+        &self,
+        change: Option<(&str, Option<&ShellProfileConfig>)>,
+    ) -> Result<(), String> {
         let path = Self::path().ok_or("Forge home directory is unavailable")?;
         let mut table: toml::Table = match std::fs::read_to_string(&path) {
             Ok(content) => toml::from_str(&content)
@@ -419,6 +449,10 @@ impl Config {
             Err(e) if e.kind() == io::ErrorKind::NotFound => toml::Table::new(),
             Err(e) => return Err(e.to_string()),
         };
+        if let Some((id, profile)) = change {
+            self.patch_profile(&mut table, id, profile)?;
+            return Self::write_table(path, table);
+        }
         table.insert(
             "ui_language".into(),
             toml::Value::try_from(self.ui_language).map_err(|e| e.to_string())?,
@@ -525,6 +559,58 @@ impl Config {
             toml::Value::try_from(self.terminal.agent_response_language)
                 .map_err(|e| e.to_string())?,
         );
+        Self::write_table(path, table)
+    }
+
+    fn patch_profile(
+        &self,
+        table: &mut toml::Table,
+        id: &str,
+        profile: Option<&ShellProfileConfig>,
+    ) -> Result<(), String> {
+        let terminal = table
+            .entry("terminal")
+            .or_insert_with(|| toml::Value::Table(Default::default()))
+            .as_table_mut()
+            .ok_or("Invalid terminal configuration")?;
+        let profiles = terminal
+            .entry("profiles")
+            .or_insert_with(|| toml::Value::Table(Default::default()))
+            .as_table_mut()
+            .ok_or("Invalid profiles")?;
+        let existing = profiles
+            .get(id)
+            .cloned()
+            .map(toml::Value::try_into::<ShellProfileConfig>)
+            .transpose()
+            .map_err(|e| e.to_string())?;
+        if existing.as_ref() != self.terminal.profiles.get(id) {
+            return Err("Profile changed on disk. Reload config before editing.".into());
+        }
+        if let Some(profile) = profile {
+            let item = profiles
+                .entry(id)
+                .or_insert_with(|| toml::Value::Table(Default::default()))
+                .as_table_mut()
+                .ok_or("Invalid profile")?;
+            item.remove("title");
+            item.remove("leader_args");
+            let value = toml::Value::try_from(profile).map_err(|e| e.to_string())?;
+            item.extend(value.as_table().ok_or("Invalid profile")?.clone());
+        } else {
+            profiles.remove(id);
+            if terminal
+                .get("default_agent_profile")
+                .and_then(|v| v.as_str())
+                == Some(id)
+            {
+                terminal.remove("default_agent_profile");
+            }
+        }
+        Ok(())
+    }
+
+    fn write_table(path: PathBuf, table: toml::Table) -> Result<(), String> {
         let text = toml::to_string_pretty(&table).map_err(|e| e.to_string())?;
         let parent = path.parent().ok_or("Invalid configuration path")?;
         std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
@@ -541,6 +627,41 @@ impl Config {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn edits_preserve_other_settings_and_reject_stale_profile_changes() {
+        let source = r#"
+            [terminal]
+            default_agent_profile = "demo"
+            [terminal.profiles.demo]
+            agent = true
+            title = "Demo"
+            command = "sample"
+            leader_args = ["--role", "{prompt}"]
+            plugin_flag = true
+            [terminal.profiles.demo.env]
+            LANG = "C"
+            [terminal.profiles.other]
+            command = "other"
+        "#;
+        let mut table: toml::Table = toml::from_str(source).unwrap();
+        let config: Config = toml::from_str(source).unwrap();
+        let mut edit = config.terminal.profiles["demo"].clone();
+        edit.name = Some("Renamed".into());
+        edit.leader_args = None;
+        config
+            .patch_profile(&mut table, "demo", Some(&edit))
+            .unwrap();
+        let demo = &table["terminal"]["profiles"]["demo"];
+        assert_eq!(demo["plugin_flag"].as_bool(), Some(true));
+        assert_eq!(demo["env"]["LANG"].as_str(), Some("C"));
+        assert!(demo.get("leader_args").is_none());
+        assert!(config.patch_profile(&mut table, "demo", None).is_err());
+        let latest: Config = table.clone().try_into().unwrap();
+        latest.patch_profile(&mut table, "demo", None).unwrap();
+        assert!(table["terminal"].get("default_agent_profile").is_none());
+        assert!(table["terminal"]["profiles"].get("other").is_some());
+    }
+
     #[test]
     fn agent_language_preferences_are_independent_and_backward_compatible() {
         let defaults = Config::parse("").unwrap();

@@ -28,9 +28,15 @@ with tempfile.TemporaryDirectory(prefix='forge-settings-') as folder:
         return tm('capture-pane','-pt','ux')
     def select(label):
         send('Home')
-        for _ in range(25):
-            if '› '+label in screen(): return
-            send('Down')
+        for _ in range(40):
+            current = tm('capture-pane','-pt','ux')
+            if '› '+label in current: return
+            tm('send-keys', '-t', 'ux', 'Down')
+            deadline = time.monotonic() + 1
+            while time.monotonic() < deadline:
+                time.sleep(.05)
+                if tm('capture-pane','-pt','ux') != current:
+                    break
         raise AssertionError(f'Cannot select {label}: {screen()}')
     try:
         tm('-f','/dev/null','new-session','-d','-s','ux','-x','105','-y','31',
@@ -42,7 +48,8 @@ with tempfile.TemporaryDirectory(prefix='forge-settings-') as folder:
         s=screen()
         print('SETTINGS SCREEN:\n'+'\n'.join(s.splitlines()[7:24]))
         assert 'Settings' in s and 'Tree Sticky Scroll' in s and 'Show hidden files' in s
-        assert '[ On ]' in s and '[ Off ]' in s and 'Keyboard shortcuts' in s
+        # Keyboard shortcuts is below the fold and exercised by select() below.
+        assert '[ On ]' in s and '[ Off ]' in s
         send('Down')
         assert 'Compact Folders' in screen()
         send('Down')

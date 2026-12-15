@@ -38,6 +38,11 @@ integration tests plus the PTY byte-equivalence benchmark. Remove the patch
 if the upstream backend or toolkit provides equivalent batching.
 
 
+The vt100 grid cancels pending wrap on explicit cursor up and down (CUU
+and CUD). After a full row, the next print starts in the last physical
+column of the target row. Keep the vertical motion regression in
+forge-runtime's checkpoint tests when updating the parser.
+
 The vt100 parser also has a printable-ASCII fast path in screen.rs and
 cell.rs. It bypasses Unicode width lookup for U+0020..U+007E and writes
 within a single drawing row. The original general path still handles all

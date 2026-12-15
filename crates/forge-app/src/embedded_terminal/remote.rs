@@ -20,6 +20,10 @@ pub(super) fn list() -> Result<Vec<SessionInfo>> {
     SessionClient::list(&endpoint.socket())
 }
 
+pub(super) fn terminate_retained(id: &str) -> Result<()> {
+    SessionClient::connect(&endpoint()?.socket(), id)?.terminate()
+}
+
 #[derive(Clone)]
 pub(super) struct Handle {
     shared: Arc<Shared>,
@@ -112,7 +116,18 @@ impl Handle {
         self.enqueue(Control::Resize(size.rows, size.cols))?;
         Ok(())
     }
-    pub fn terminate(&self) -> Result<()> {
+    pub fn terminate(&self, ended: bool) -> Result<()> {
+        // An external runtime terminate can remove the registry entry before
+        // the user closes the remaining tab. Never stop a still-live process
+        // solely because its output stream reached EOF.
+        if ended {
+            let sessions = SessionClient::list(&self.shared.socket)?;
+            let Some(info) = sessions.iter().find(|info| info.id == self.id()) else {
+                self.detach();
+                return Ok(());
+            };
+            anyhow::ensure!(info.exit_code.is_some(), "session has not exited yet");
+        }
         SessionClient::connect(&self.shared.socket, self.id())?.terminate()?;
         self.detach();
         Ok(())
@@ -222,6 +237,11 @@ pub(super) fn start(
             profile_id: profile.map(|p| p.id.clone()),
             name: Some(name),
             is_agent: profile.is_some_and(|p| p.is_agent),
+            coordination: profile
+                .and_then(|p| p.env.get("FORGE_GROUP_NAME"))
+                .map(|group| forge_runtime::Coordination::Controller {
+                    group: group.clone(),
+                }),
             rows: height.max(1),
             cols: width.max(1),
         },
@@ -332,6 +352,13 @@ fn attach_at(
     let read_sync_update = sync_update.clone();
     let read_sync_state = sync_state.clone();
     let read_clipboard = pending_clipboard.clone();
+    let trace = trace::Trace::open_for(
+        info.profile_id.as_deref(),
+        info.name.as_deref(),
+        cols,
+        rows,
+    );
+    let read_trace = trace.clone();
     if sync_update.load(Ordering::Acquire) {
         spawn_sync_watchdog(
             sync_state.clone(),
@@ -417,6 +444,8 @@ fn attach_at(
                     let mut parser = read_parser.lock().unwrap();
                     let mut sync = read_sync_state.0.lock().unwrap();
                     let mut commit = true;
+                    let mut raw_chunks: Vec<(usize, usize)> = Vec::new();
+                    let mut resized: Option<(u16, u16)> = None;
                     match packet.kind {
                         StreamKind::Data => {
                             anyhow::ensure!(
@@ -432,6 +461,9 @@ fn attach_at(
                                 let end = offset + len as usize;
                                 commit = sync.gate.accept(&bytes[offset..end]);
                                 protocol.output(&mut parser, owner, &bytes[offset..end]);
+                                if read_trace.is_some() {
+                                    raw_chunks.push((offset, end));
+                                }
                                 offset = end;
                             }
                         }
@@ -452,6 +484,7 @@ fn attach_at(
                                 NonZeroU16::new(rows).context("zero rows")?,
                                 NonZeroU16::new(cols).context("zero cols")?,
                             );
+                            resized = Some((cols, rows));
                         }
                         StreamKind::Eof => {
                             eof = true;
@@ -460,7 +493,16 @@ fn attach_at(
                         StreamKind::Idle | StreamKind::Gap => unreachable!(),
                     }
                     after = packet.next;
-                    read_parser_revision.fetch_add(1, Ordering::Release);
+                    let parsed_revision =
+                        read_parser_revision.fetch_add(1, Ordering::Release) + 1;
+                    if let Some(trace) = &read_trace {
+                        for (start, end) in raw_chunks {
+                            trace.raw(&bytes[start..end], parsed_revision);
+                        }
+                        if let Some((cols, rows)) = resized {
+                            trace.resize(cols, rows, parsed_revision);
+                        }
+                    }
                     read_sync_update.store(sync.gate.active, Ordering::Release);
                     if sync.gate.active && !watchdog {
                         watchdog = true;
@@ -501,7 +543,7 @@ fn attach_at(
             read_notify.notify_one();
         })?;
     Ok(EmbeddedTerminal {
-        trace: None,
+        trace,
         id: NEXT_TERMINAL_ID.fetch_add(1, Ordering::Relaxed),
         visible: true,
         focused: true,
@@ -541,6 +583,10 @@ fn attach_at(
         sidebar_rank: None,
         sidebar_group: None,
         session_alias: None,
+        is_controller: matches!(
+            info.coordination,
+            Some(forge_runtime::Coordination::Controller { .. })
+        ),
         is_agent: info.is_agent,
         agent_observation: Mutex::default(),
     })
@@ -646,6 +692,7 @@ os.read(0,1)
                 profile_id: Some("agent:droid".into()),
                 name: Some("clipboard fixture".into()),
                 is_agent: true,
+                coordination: None,
             },
         )
         .unwrap();
@@ -727,6 +774,7 @@ os.read(0,1)
                 profile_id: Some("agent:agy".into()),
                 name: Some("raw fixture".into()),
                 is_agent: true,
+                coordination: None,
             },
         )
         .unwrap();
@@ -835,6 +883,9 @@ os.read(0,1)
             .contents()
             .contains("NORMAL-TAIL"));
         assert!(term.parser.lock().unwrap().screen().scrollback_len() > 0);
+        // Simulate an orchestrator terminating the worker before tab cleanup.
+        fixture.host.terminate(&info.id).unwrap();
+        wait(|| term.ended.load(Ordering::Acquire));
         term.terminate_persistent().unwrap();
         drop(term);
         drop(fixture);

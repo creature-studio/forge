@@ -1,12 +1,17 @@
 //! Modal Git commit composer: safe two-step confirmation and multiline draft.
 use super::*;
 
+#[path = "commit_surface.rs"]
+mod surface;
+use surface::CommitSurface;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Field {
     Subject,
     Body,
 }
 
+#[derive(Clone)]
 struct Draft {
     subject: tui_input::Input,
     body: Vec<tui_input::Input>,
@@ -114,6 +119,7 @@ impl Draft {
             }
         }
     }
+    #[cfg(test)]
     fn body_display(&self) -> String {
         let first = self.cursor_line.saturating_sub(4);
         self.body
@@ -142,7 +148,6 @@ impl Draft {
 #[component]
 pub(super) fn CommitEditor(mut hooks: Hooks) -> impl Into<AnyElement<'static>> {
     let app = *hooks.use_context::<State<App>>();
-    let palette = hooks.use_palette();
     let draft = hooks.use_state(Draft::default);
     hooks.use_event_handler(EventScope::Current, EventPriority::Normal, move |event| {
         match event {
@@ -284,69 +289,23 @@ pub(super) fn CommitEditor(mut hooks: Hooks) -> impl Into<AnyElement<'static>> {
         }
         EventResult::Consumed
     });
-    let staged = app.read().scm.status().as_ref().map(|s| s.staged.clone());
-    let count = staged.as_ref().map_or(0, Vec::len);
-    let filenames = staged
-        .as_ref()
-        .map(|files| {
-            files
-                .iter()
-                .take(4)
-                .map(|entry| format!("  • {}", entry.path))
-                .chain((files.len() > 4).then(|| format!("  … {} more files", files.len() - 4)))
-                .collect::<Vec<_>>()
-                .join("\n")
-        })
-        .unwrap_or_else(|| "  Git status loading · verify staged changes before confirming".into());
-    let state = draft.read();
-    let title = if state.cancel_pending {
-        " Discard Commit Draft? "
-    } else if state.confirming {
-        " Confirm Commit "
-    } else {
-        " Commit Composer "
-    };
-    let subject_hint = format!(
-        "SUBJECT  ({} characters; recommended ≤72)",
-        state.subject.value().chars().count()
-    );
-    let body = if state.confirming {
-        let lines = state
-            .body
-            .iter()
-            .map(|line| line.value())
-            .collect::<Vec<_>>()
-            .join("\n");
-        if lines.trim().is_empty() {
-            "(no body)".to_owned()
-        } else {
-            lines
+    let (staged_count, files) = {
+        let model = app.read();
+        match model.scm.status().as_ref() {
+            Some(status) => (
+                Some(status.staged.len()),
+                status
+                    .staged
+                    .iter()
+                    .take(2)
+                    .map(|entry| entry.path.to_string())
+                    .collect::<Vec<_>>(),
+            ),
+            None => (None, Vec::new()),
         }
-    } else {
-        state.body_display()
     };
-    let footer = if state.cancel_pending {
-        "D DISCARD draft · Esc / Enter keep editing"
-    } else if state.confirming {
-        "Enter CONFIRM · Esc return to editing"
-    } else {
-        "Tab field · Enter newline · Ctrl+S / Ctrl+Enter review · Esc cancel"
-    };
-    let feedback = if state.error.is_empty() {
-        app.read().session.status.clone()
-    } else {
-        state.error.clone()
-    };
-    element!(Border(top_title: Line::from(title), flex_direction: Direction::Vertical) {
-        View(height: Constraint::Length(1)) { Text(text: format!("STAGED  ·  {} files  ·  commits ALL staged changes", count), style: Style::default().fg(palette.accent)) }
-        View(height: Constraint::Length(5)) { Text(text: filenames, style: Style::default().fg(palette.fg_dim)) }
-        View(height: Constraint::Length(1)) { Text(text: subject_hint, style: Style::default().fg(palette.fg)) }
-        View(height: Constraint::Length(1)) { Input(input: state.subject.clone(), placeholder: "fix(ui): prevent preview overflow") }
-        View(height: Constraint::Length(1)) { Text(text: "BODY  (optional; up to 32 lines)", style: Style::default().fg(palette.fg_dim)) }
-        View(height: Constraint::Length(5)) { Text(text: body, style: Style::default().fg(palette.fg)) }
-        View(height: Constraint::Length(1)) { Text(text: footer, style: Style::default().fg(palette.accent)) }
-        View(height: Constraint::Length(1)) { Text(text: feedback, style: Style::default().fg(palette.warning)) }
-    })
+    let snapshot = draft.read().clone();
+    element!(CommitSurface(draft: snapshot, files: files, staged_count: staged_count))
 }
 
 #[cfg(test)]

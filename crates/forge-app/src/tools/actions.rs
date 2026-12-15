@@ -260,6 +260,7 @@ impl App {
             }
             Settings => self.open_tools(PanelKind::Settings),
             ConfigureProfiles => self.configure_shell_profiles(),
+            AddAgent => self.prompt(PromptAction::AgentId, "Add Agent · Profile ID", String::new(), "Unique ID for forge session create --profile · letters, digits, - or _"),
             SelectDefaultAgent => { self.close_tools(); self.open_default_agent_menu(); }
             CycleAgentUiLanguage | CycleAgentReplyLanguage => {
                 let mut next = self.config.clone();
@@ -486,6 +487,17 @@ impl App {
 
     pub(crate) fn submit_prompt(&mut self, action: PromptAction, value: String) {
         use PromptAction::*;
+        if matches!(
+            action,
+            AgentId | AgentName(_) | AgentLaunch(..) | AgentLeader(..) | DeleteAgent(_)
+        ) {
+            if let Err(message) = self.submit_agent_profile(action, &value) {
+                if let Some(panel) = &mut self.tools.panel {
+                    panel.message = message;
+                }
+            }
+            return;
+        }
         if let PasteImageFile(id) = &action {
             let id = *id;
             let path = self.files.root().join(value.trim());
@@ -924,6 +936,11 @@ impl App {
             self.session.should_quit = true;
             return;
         }
+        if let Operation::CloseRetainedSession { root, expected } = operation {
+            self.close_tools();
+            self.close_retained_terminal(root, &expected);
+            return;
+        }
         if let Operation::ForgetSavedSession {
             root,
             index,
@@ -946,6 +963,11 @@ impl App {
         if let Operation::RestartSession(id) = operation {
             self.close_tools();
             self.relaunch_agent_session(id, true);
+            return;
+        }
+        if let Operation::CloseSessionGroup(plan) = operation {
+            self.close_tools();
+            self.apply_confirmed_group_close(*plan);
             return;
         }
         if let Operation::CloseSession(id) = operation {
@@ -976,8 +998,10 @@ impl App {
                 let message = match operation {
                     Operation::Quit
                     | Operation::CloseSession(_)
+                    | Operation::CloseSessionGroup(_)
                     | Operation::RestartSession(_)
                     | Operation::FinishRestart { .. }
+                    | Operation::CloseRetainedSession { .. }
                     | Operation::ForgetSavedSession { .. } => {
                         unreachable!("session lifecycle is handled synchronously")
                     }

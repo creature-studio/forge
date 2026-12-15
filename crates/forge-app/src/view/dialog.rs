@@ -74,11 +74,26 @@ impl DialogSize {
             PanelKind::PathPicker(_) => (82, (row_count + 9).clamp(16, 24)),
             PanelKind::Git(_) | PanelKind::Filters => (86, compact),
         };
+        // Preserve the existing visible row budget when adding breathing room.
+        let h = if !panel.rows.is_empty()
+            && matches!(
+                &panel.kind,
+                PanelKind::Commands
+                    | PanelKind::Files
+                    | PanelKind::Sessions
+                    | PanelKind::Filters
+                    | PanelKind::Settings
+                    | PanelKind::Git(_)
+            ) {
+            h.saturating_add(2)
+        } else {
+            h
+        };
         Self::bounded(screen, (w, h))
     }
 
     pub(super) fn commit(screen: (u16, u16)) -> Self {
-        Self::bounded(screen, (92, 20))
+        Self::bounded(screen, (78, 20))
     }
 }
 
@@ -177,6 +192,50 @@ mod tests {
             assert_eq!(panel.scroll, panel.scroll_limit);
         }
     }
+}
+
+/// Inset list content, not the modal chrome. Reduce padding on tiny terminals
+/// so navigation remains usable. The returned rect is also the hit-test basis.
+pub(super) fn list_body(inner: Rect) -> Rect {
+    let x = if inner.width >= 24 {
+        2
+    } else {
+        u16::from(inner.width >= 8)
+    };
+    let y = u16::from(inner.height >= 8);
+    Rect::new(
+        inner.x.saturating_add(x),
+        inner.y.saturating_add(y),
+        inner.width.saturating_sub(x * 2),
+        inner.height.saturating_sub(y * 2),
+    )
+}
+
+/// Elevate the modal surface above the workspace without changing its theme.
+pub(crate) fn modal_palette(mut p: Palette) -> Palette {
+    let elevated = |base: u8, surface: u8| base.saturating_add(20).max(surface);
+    p.bg = match (p.bg, p.surface) {
+        (Color::Rgb(r, g, b), Color::Rgb(sr, sg, sb)) => {
+            Color::Rgb(elevated(r, sr), elevated(g, sg), elevated(b, sb))
+        }
+        (Color::Rgb(r, g, b), _) => Color::Rgb(
+            r.saturating_add(20),
+            g.saturating_add(20),
+            b.saturating_add(20),
+        ),
+        (_, Color::Reset) => Color::Rgb(36, 38, 44),
+        (_, surface) => surface,
+    };
+    p.border = match p.border {
+        Color::Rgb(r, g, b) => Color::Rgb(
+            r.saturating_add(36),
+            g.saturating_add(36),
+            b.saturating_add(36),
+        ),
+        Color::Reset | Color::DarkGray => Color::Rgb(91, 98, 109),
+        border => border,
+    };
+    p
 }
 
 /// Identical shell for tool lists, settings and interactive form dialogs.
@@ -310,9 +369,14 @@ impl FormMode {
                 )),
             ) => "Delete",
             (Self::Confirm, tools::PanelKind::Confirm(tools::Operation::Quit)) => "Exit",
-            (Self::Confirm, tools::PanelKind::Confirm(tools::Operation::CloseSession(_))) => {
-                "Close"
-            }
+            (
+                Self::Confirm,
+                tools::PanelKind::Confirm(
+                    tools::Operation::CloseSession(_)
+                    | tools::Operation::CloseSessionGroup(_)
+                    | tools::Operation::CloseRetainedSession { .. },
+                ),
+            ) => "Close",
             (Self::Confirm, tools::PanelKind::Confirm(tools::Operation::FinishRestart { .. })) => {
                 "Replace"
             }

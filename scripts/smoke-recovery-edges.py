@@ -49,7 +49,7 @@ with tempfile.TemporaryDirectory(prefix="forge-recovery-edges-") as tmp:
         wait(lambda: "marker.txt" in screen(), "workspace")
 
     def quit():
-        key("q")
+        key("C-q", "Enter")
         deadline = time.monotonic() + 8
         while time.monotonic() < deadline:
             if tm("has-session", "-t", "ui", check=False).returncode:
@@ -62,8 +62,8 @@ with tempfile.TemporaryDirectory(prefix="forge-recovery-edges-") as tmp:
         key("F8")
         literal("printf 'EXITED_HISTORY_%s\\n' marker; exit")
         key("Enter")
-        wait(lambda: "EXITED_HISTORY_marker" in screen() and any("!" in row and " / " in row for row in screen().splitlines()), "ended PTY with retained output")
-        rows = [(i, row.index(" / ")) for i, row in enumerate(screen().splitlines()) if " / " in row and " ? " in row]
+        wait(lambda: "EXITED_HISTORY_marker" in screen() and any("×" in row[:24] for row in screen().splitlines()), "ended PTY with retained output")
+        rows = [(i, row.index(" / ")) for i, row in enumerate(screen().splitlines()) if " / " in row and row.rstrip().endswith(" ?")]
         assert rows, screen()
         y, x = rows[-1]
         click(x+1, y)

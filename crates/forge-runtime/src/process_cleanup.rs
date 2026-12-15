@@ -46,7 +46,12 @@ fn signal(fd: &OwnedFd, signal: i32) -> io::Result<()> {
     }
 }
 
-fn members(leader: i32) -> io::Result<Vec<OwnedFd>> {
+pub(crate) struct Member {
+    pid: i32,
+    fd: OwnedFd,
+}
+
+fn members(leader: i32) -> io::Result<Vec<Member>> {
     let mut result = Vec::new();
     for entry in fs::read_dir("/proc")? {
         let Ok(entry) = entry else {
@@ -70,51 +75,148 @@ fn members(leader: i32) -> io::Result<Vec<OwnedFd>> {
         // Recheck after opening the stable handle. If the original process
         // disappeared, signaling the old handle can only return ESRCH.
         if session_id(pid) == Some(leader) {
-            result.push(fd);
+            result.push(Member { pid, fd });
         }
     }
     Ok(result)
 }
 
-/// Returns false when this kernel/sandbox does not support safe session-wide
-/// cleanup. The caller still terminates its direct Child with portable-pty.
-/// Never scan a session after its direct leader has already been reaped.
-pub(crate) fn terminate(leader: i32) -> io::Result<bool> {
-    if leader <= 1
-        || unsafe { libc::getsid(leader) } != leader
-        || unsafe { libc::getsid(0) } == leader
-        || session_id(leader) != Some(leader)
-    {
-        return Ok(false);
-    }
-    let root = match pidfd(leader) {
-        Ok(fd) => fd,
-        Err(e)
-            if matches!(
-                e.raw_os_error(),
-                Some(libc::ENOSYS | libc::EPERM | libc::EINVAL | libc::ESRCH)
-            ) =>
-        {
-            return Ok(false)
+/// The wait lock serializes this state with Child::try_wait. Never
+/// rediscover jobs by numeric SID after reap, or signal by numeric PID.
+#[derive(Default)]
+pub(crate) enum Cleanup {
+    #[default]
+    Leader,
+    Pinned(Vec<Member>),
+    Unverified,
+    Closed,
+}
+
+fn is_leader(leader: i32) -> bool {
+    leader > 1
+        && unsafe { libc::getsid(leader) } == leader
+        && unsafe { libc::getsid(0) } != leader
+        && session_id(leader) == Some(leader)
+}
+
+impl Cleanup {
+    /// A pidfd exit notification arrives *before* try_wait reaps the
+    /// leader. Retain handles, not a zombie. Detach must never signal jobs.
+    pub(crate) fn pin_before_reap(&mut self, pid: Option<i32>) {
+        if matches!(self, Self::Leader) {
+            *self = pid
+                .filter(|p| is_leader(*p))
+                .and_then(|p| members(p).ok())
+                .map_or(Self::Unverified, Self::Pinned);
         }
-        Err(e) => return Err(e),
-    };
-    let initial = members(leader)?;
-    // Give shells and their foreground/background jobs a chance to exit
-    // cleanly, including jobs currently stopped by job control.
-    for fd in initial.iter().chain(std::iter::once(&root)) {
-        signal(fd, libc::SIGHUP)?;
-        signal(fd, libc::SIGCONT)?;
     }
-    std::thread::sleep(Duration::from_millis(100));
-    // Include jobs forked during the grace period. The root is deliberately
-    // still unreaped under the caller's lock, even if it is now a zombie.
-    let late = members(leader)?;
-    for fd in initial.iter().chain(late.iter()) {
-        signal(fd, libc::SIGKILL)?;
+
+    pub(crate) fn reaped(&mut self) {
+        if matches!(self, Self::Leader) {
+            // Portable fallback reaped without an exit notification.
+            *self = Self::Unverified;
+        }
     }
-    signal(&root, libc::SIGKILL)?;
-    Ok(true)
+
+    pub(crate) fn close(&mut self, pid: Option<i32>) -> io::Result<bool> {
+        let Some(leader) = pid else {
+            return Ok(false);
+        };
+        let (initial, root) = match self {
+            Self::Closed => return Ok(true),
+            Self::Unverified => return Ok(false),
+            Self::Pinned(jobs) => (&**jobs, None),
+            Self::Leader => {
+                if !is_leader(leader) {
+                    return Ok(false);
+                }
+                let root = match pidfd(leader) {
+                    Ok(fd) => fd,
+                    Err(e)
+                        if matches!(
+                            e.raw_os_error(),
+                            Some(libc::ENOSYS | libc::EPERM | libc::EINVAL | libc::ESRCH)
+                        ) =>
+                    {
+                        return Ok(false)
+                    }
+                    Err(e) => return Err(e),
+                };
+                (&members(leader)?[..], Some(root))
+            }
+        };
+        // A pinned process can leave the session (setsid) before the
+        // explicit Close. Revalidate it before each signal. A recycled PID
+        // cannot redirect the signal, which only targets the original pidfd.
+        let owned = |m: &&Member| session_id(m.pid) == Some(leader);
+        for fd in initial
+            .iter()
+            .filter(owned)
+            .map(|m| &m.fd)
+            .chain(root.iter())
+        {
+            signal(fd, libc::SIGHUP)?;
+            signal(fd, libc::SIGCONT)?;
+        }
+        if !initial.is_empty() || root.is_some() {
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        // Only a still-unreaped leader can authorize a second scan.
+        let late = if root.is_some() {
+            members(leader)?
+        } else {
+            Vec::new()
+        };
+        let mut signalled = Vec::new();
+        for fd in initial
+            .iter()
+            .chain(&late)
+            .filter(owned)
+            .map(|m| &m.fd)
+            .chain(root.iter())
+        {
+            signal(fd, libc::SIGKILL)?;
+            signalled.push(fd);
+        }
+        confirm_exit(signalled)?;
+        *self = Self::Closed;
+        Ok(true)
+    }
+}
+
+fn confirm_exit(handles: Vec<&OwnedFd>) -> io::Result<()> {
+    let deadline = std::time::Instant::now() + Duration::from_secs(2);
+    for fd in handles {
+        let mut pollfd = libc::pollfd {
+            fd: fd.as_raw_fd(),
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        loop {
+            let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+            let timeout = remaining.as_millis() as i32;
+            // SAFETY: pollfd holds a live pidfd and a single writable record.
+            let result = unsafe { libc::poll(&mut pollfd, 1, timeout) };
+            if result > 0 && pollfd.revents & (libc::POLLIN | libc::POLLHUP) != 0 {
+                break;
+            }
+            if result < 0
+                && io::Error::last_os_error().kind() == io::ErrorKind::Interrupted
+                && timeout > 0
+            {
+                continue;
+            }
+            return Err(if result < 0 {
+                io::Error::last_os_error()
+            } else {
+                io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    "terminal job did not exit after termination",
+                )
+            });
+        }
+    }
+    Ok(())
 }
 
 /// Wait without periodic wakeups. A pidfd remains bound to the original

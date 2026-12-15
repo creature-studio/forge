@@ -40,7 +40,7 @@ with tempfile.TemporaryDirectory(prefix="forge-keys-") as folder:
         wait("original")
 
     def quit():
-        key("q")
+        key("C-q", "Enter")
         for _ in range(80):
             if tm("has-session", "-t", "ui", check=False).returncode:
                 return

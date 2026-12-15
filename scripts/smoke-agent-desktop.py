@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Real PTY, deterministic CLI fixture: explicit agent launch, session list, Git review."""
 from pathlib import Path
+import json
 import os
 import subprocess
 import tempfile
@@ -103,6 +104,34 @@ with tempfile.TemporaryDirectory(prefix="forge-agent-sidebar-") as tmp:
             terminal.send(f"\x1b[<2;5;{y+1}M".encode())
             terminal.send(f"\x1b[<2;5;{y+1}m".encode())
         right_sidebar("Custom Agent")
+        hit("Model training")
+        wait(lambda s: "No samples yet" in s and "Ready alerts (all)   Off" in s, "manual defaults")
+        hit("Ready alerts (all)")
+        learning = cfg / "learning"
+        wait(lambda s: "Ready alerts (all)   On" in s, "opt-in reminders")
+        assert (learning / "ready-alerts").read_text() == "on"
+        assert not (learning / "config.json").exists()
+        if os.environ.get("FORGE_SMOKE_TRAIN") == "1":
+            with (learning / "observations.jsonl").open("w") as log:
+                for i in range(300):
+                    print(json.dumps(dict(schema=1, type="frame", profile="custom",
+                        sample_id=str(i), session_id=str(i // 30), features=[i, 1000+i%5],
+                        label=["idle","working","waiting","done","failed"][i%5],
+                        label_source="native_osc")), file=log)
+            wait(lambda s: "No samples yet" in s or "Ready for manual training" in s, "audit done")
+            hit("Refresh progress")
+            wait(lambda s: "Ready for manual training" in s and "Training ready · custom" in s, "manual eligibility and footer alert")
+            assert not (learning / "candidates").exists()
+            hit("Train candidate")
+            wait(lambda s: "Last candidate F1" in s, "manual training completion")
+            assert len(list(learning.glob("candidates/*/*/weights.npz"))) == 1
+            print("PASS: eligible audit did not fit until manual click")
+        hit("Ready alerts (all)")
+        wait(lambda s: "Ready alerts (all)   Off" in s, "disable reminders")
+        terminal.send(b"\x1b")
+        wait(lambda s: "Ready alerts (all)" not in s, "close training menu")
+        print("PASS: manual training menu and persistent reminders independent of collection")
+        right_sidebar("Custom Agent")
         hit("Move to group")
         wait(lambda s: "New group" in s, "create group")
         terminal.send(b"Review\r")
@@ -131,7 +160,8 @@ with tempfile.TemporaryDirectory(prefix="forge-agent-sidebar-") as tmp:
         hit("Custom Agent", True)
         print("PASS: group context menu, existing group selection, collapse/expand, non-destructive ungroup")
         terminal.send(b"export FORGE_AGENT_TEST=retained\r")
-        hit("Review changes", True)
+        # A narrow sidebar clips the beginning of the review label.
+        hit("changes (1/0)", True)
         wait(lambda s: "CHANGES" in s and "EXPLORER" not in s and "alpha.txt" in s, "Git review desktop")
         terminal.send(b"\x1b[1;4C")
         wait(lambda s: "AGENT SESSIONS" in s and "Custom Agent" in s, "agent desktop restored")

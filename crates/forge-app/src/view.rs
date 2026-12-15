@@ -19,7 +19,7 @@ use tui_input::backend::crossterm::EventHandler;
 mod activity_bar;
 mod agent_sidebar;
 pub(crate) mod commit_detail;
-mod dialog;
+pub(crate) mod dialog;
 mod terminal_tabs;
 #[cfg(test)]
 use agent_sidebar::agent_hover_surface;
@@ -32,9 +32,19 @@ pub(crate) fn workspace_palette() -> Palette {
     // Never inherit the terminal profile background. Ubuntu's default purple
     // otherwise leaks through empty header/footer/sidebar cells, while code
     // panes paint their own dark background.
-    palette.bg = Color::Rgb(16, 18, 24);
-    palette.selection = Color::DarkGray;
-    palette.on_accent = Color::White;
+    palette.bg = Color::Rgb(18, 22, 25);
+    palette.surface = Color::Rgb(41, 50, 54);
+    palette.fg = Color::Rgb(218, 228, 223);
+    palette.fg_dim = Color::Rgb(145, 161, 155);
+    palette.accent = Color::Rgb(134, 203, 164);
+    palette.border = Color::Rgb(53, 65, 65);
+    palette.border_active = palette.accent;
+    palette.selection = Color::Rgb(49, 69, 60);
+    palette.on_accent = Color::Rgb(208, 235, 218);
+    palette.success = Color::Rgb(134, 203, 164);
+    palette.warning = Color::Rgb(211, 183, 128);
+    palette.error = Color::Rgb(226, 130, 130);
+    palette.info = Color::Rgb(128, 174, 202);
     palette
 }
 
@@ -93,7 +103,7 @@ fn scrollbar_thumb(model: &App, palette: Palette, area: Rect, target: ScrollbarT
 /// Keep the original palette as the backwards-compatible default.
 fn theme_palette(name: Option<&str>) -> Palette {
     let mut p = workspace_palette();
-    let (bg, _surface, fg, dim, accent, border, selection) = match name.unwrap_or("current") {
+    let (bg, surface, fg, dim, accent, border, selection) = match name.unwrap_or("current") {
         "vscode-dark" => (
             0x1e1e1e, 0x252526, 0xd4d4d4, 0x858585, 0x569cd6, 0x3c3c3c, 0x264f78,
         ),
@@ -110,6 +120,7 @@ fn theme_palette(name: Option<&str>) -> Palette {
     };
     let color = |hex: u32| Color::Rgb((hex >> 16) as u8, (hex >> 8) as u8, hex as u8);
     p.bg = color(bg);
+    p.surface = color(surface);
     p.fg = color(fg);
     p.fg_dim = color(dim);
     p.accent = color(accent);
@@ -127,6 +138,7 @@ fn theme_palette(name: Option<&str>) -> Palette {
 
 #[derive(Default, Props)]
 pub struct WorkspaceProps {
+    pub(super) reports: Option<ReportReader>,
     pub color_mode: ColorMode,
     pub(super) initial: Option<App>,
     pub(super) keyboard_enhancement: Option<std::sync::Arc<super::KeyboardEnhancement>>,
@@ -247,6 +259,9 @@ pub fn Workspace(props: &mut WorkspaceProps, mut hooks: Hooks) -> impl Into<AnyE
             if notice_app.read().terminal_copy_notice_expired() {
                 notice_app.write().expire_terminal_copy_notice();
             }
+            if notice_app.read().training.needs_tick() {
+                notice_app.write().tick_training();
+            }
         }
     });
     // The edge timer sleeps completely when there is no host drag.
@@ -277,6 +292,99 @@ pub fn Workspace(props: &mut WorkspaceProps, mut hooks: Hooks) -> impl Into<AnyE
             }
         }
     });
+    // Report visibility is independent of PTY readiness and host wake support.
+    let reports = props.reports;
+    let report_app = app;
+    hooks.use_future(async move {
+        let Some(read) = reports else { return };
+        loop {
+            tokio::time::sleep(Duration::from_secs(2)).await;
+            let root = {
+                let model = report_app.read();
+                if !model.agent_desktop() || model.agent_session_ids().is_empty() {
+                    continue;
+                }
+                model.files.root().to_path_buf()
+            };
+            let path = root.clone();
+            let Ok(Ok(snapshot)) = tokio::task::spawn_blocking(move || read(&path)).await else {
+                continue;
+            };
+            let changed = {
+                let model = report_app.read();
+                model.agent_desktop()
+                    && model.files.root() == root
+                    && model.desktop.reports != snapshot
+            };
+            if changed {
+                report_app.write().desktop.reports = snapshot;
+            }
+        }
+    });
+    // One background registry subscription. A detached thread avoids blocking
+    // Tokio shutdown while the server is waiting for a membership change.
+    #[cfg(unix)]
+    {
+        let created_app = app;
+        hooks.use_future(async move {
+            use forge_runtime::launcher::Endpoint;
+            let Some(home) = forge_config::user_directory() else {
+                return;
+            };
+            let Ok(endpoint) = Endpoint::new(&home) else {
+                return;
+            };
+            let (tx, mut rx) = tokio::sync::mpsc::channel(1);
+            std::thread::spawn(move || {
+                let mut after = None;
+                let mut offline_reported = false;
+                let mut last_absent = false;
+                while !tx.is_closed() {
+                    let result = (|| -> anyhow::Result<Option<Vec<forge_runtime::SessionInfo>>> {
+                        let Some(mut client) = endpoint.connect_existing()? else {
+                            return Ok(Some(Vec::new()));
+                        };
+                        while !tx.is_closed() {
+                            let snapshot = client.registry(after.clone(), 20_000)?;
+                            if after.as_ref() != Some(&snapshot.cursor) {
+                                after = Some(snapshot.cursor);
+                                offline_reported = false;
+                                if tx.blocking_send(Some(snapshot.sessions)).is_err() {
+                                    break;
+                                }
+                            }
+                        }
+                        Ok(None)
+                    })();
+                    if tx.is_closed() {
+                        break;
+                    }
+                    after = None;
+                    let update = result.unwrap_or_default();
+                    // send once per offline state (absent vs unreachable)
+                    let absent = update.is_some();
+                    if !offline_reported || last_absent != absent {
+                        offline_reported = true;
+                        last_absent = absent;
+                        if tx.blocking_send(update).is_err() {
+                            break;
+                        }
+                    }
+                    std::thread::sleep(Duration::from_secs(2));
+                }
+            });
+            while let Some(sessions) = rx.recv().await {
+                let mut app = created_app.write();
+                match sessions {
+                    Some(sessions) if app.agent_desktop() => {
+                        app.sync_created_runtime_snapshot(sessions)
+                    }
+                    Some(sessions) => app.terminals.set_runtime_listing(Some(&sessions)),
+                    None => app.terminals.set_runtime_listing(None),
+                }
+            }
+        });
+    }
     // A PTY output event schedules the first frame immediately. Coalesce
     // subsequent output to 30 FPS, with no idle timer or hidden-panel redraw.
     let terminal_app = app;
@@ -957,6 +1065,32 @@ enum PaneKind {
     Blame,
 }
 
+// Semantic chrome surfaces, derived from the active theme once per pane.
+// Preview and PTY cells retain their original background and content colors.
+fn pane_palette(mut p: Palette, kind: PaneKind) -> Palette {
+    let strength = match kind {
+        PaneKind::ActivityBar => 24,
+        PaneKind::Sidebar | PaneKind::AgentSidebar => 44,
+        PaneKind::Header => 60,
+        PaneKind::Footer => 52,
+        _ => return p,
+    };
+    p.bg = mix_surface(p.bg, p.surface, strength);
+    p
+}
+
+fn mix_surface(base: Color, surface: Color, percent: u16) -> Color {
+    match (base, surface) {
+        (Color::Rgb(r, g, b), Color::Rgb(sr, sg, sb)) => {
+            let blend = |a: u8, b: u8| {
+                ((u16::from(a) * (100 - percent) + u16::from(b) * percent) / 100) as u8
+            };
+            Color::Rgb(blend(r, sr), blend(g, sg), blend(b, sb))
+        }
+        _ => base,
+    }
+}
+
 #[derive(Default, Props)]
 struct NativePaneProps {
     kind: PaneKind,
@@ -1074,7 +1208,8 @@ impl Component for NativePane {
         };
         let mut model = app.write_no_update();
         let mut area = drawer.area;
-        let theme = bridge_theme(self.palette);
+        let p = pane_palette(self.palette, self.kind);
+        let theme = bridge_theme(p);
         let cache_area = area.intersection(drawer.frame.area());
         let cache_backdrop = model.editing.active()
             && matches!(
@@ -1104,28 +1239,23 @@ impl Component for NativePane {
         // Ratatui Reset is transparent to terminal background. Paint every
         // cell owned by a pane before drawing text, including blank rows.
         // This keeps all panels consistent across terminal color profiles.
-        drawer.frame.buffer_mut().set_style(
-            area,
-            Style::default().bg(self.palette.bg).fg(self.palette.fg),
-        );
+        drawer
+            .frame
+            .buffer_mut()
+            .set_style(area, Style::default().bg(p.bg).fg(p.fg));
         match self.kind {
             PaneKind::Header => {
-                draw_workspace_header(drawer.frame, area, &mut model, self.palette);
+                draw_workspace_header(drawer.frame, area, &mut model, p);
                 model.layout_state.geometry.header = area;
             }
             PaneKind::AgentSidebar => {
-                draw_agent_sidebar(drawer.frame, area, &mut model, self.palette);
+                draw_agent_sidebar(drawer.frame, area, &mut model, p);
             }
             PaneKind::ActivityBar => {
-                activity_bar::draw_activity_bar(drawer.frame, area, &mut model, self.palette);
+                activity_bar::draw_activity_bar(drawer.frame, area, &mut model, p);
             }
             PaneKind::Sidebar => {
-                area = activity_bar::draw_sidebar_heading(
-                    drawer.frame,
-                    area,
-                    &mut model,
-                    self.palette,
-                );
+                area = activity_bar::draw_sidebar_heading(drawer.frame, area, &mut model, p);
                 model.layout_state.geometry.list = area;
                 if model.in_git_sidebar() {
                     let mut scroll = model.scm.scroll_scm;
@@ -1221,8 +1351,8 @@ impl Component for NativePane {
                             .layout_state
                             .splitter
                             .highlighted(SplitterAxis::GitHistory),
-                        self.palette.border,
-                        self.palette.accent,
+                        p.border,
+                        p.accent,
                     );
                     let lane = Rect::new(
                         bottom.right().saturating_sub(1),
@@ -1243,9 +1373,9 @@ impl Component for NativePane {
                     };
                     bar.draw(
                         drawer.frame,
-                        self.palette.bg,
-                        self.palette.border,
-                        scrollbar_thumb(&model, self.palette, lane, ScrollbarTarget::GitHistory),
+                        p.bg,
+                        p.border,
+                        scrollbar_thumb(&model, p, lane, ScrollbarTarget::GitHistory),
                     );
                 } else {
                     let mut scroll = model.files.scroll;
@@ -1270,7 +1400,7 @@ impl Component for NativePane {
                     model.layout_state.geometry.list_inner = inner;
                     model.files.scroll = scroll;
                 }
-                draw_marks(drawer.frame, &model, self.palette);
+                draw_marks(drawer.frame, &model, p);
                 let (first, total) = if model.in_git_sidebar() {
                     (
                         model.scm.scroll_scm,
@@ -1298,9 +1428,9 @@ impl Component for NativePane {
                 };
                 bar.draw(
                     drawer.frame,
-                    self.palette.bg,
-                    self.palette.border,
-                    scrollbar_thumb(&model, self.palette, lane, ScrollbarTarget::Sidebar),
+                    p.bg,
+                    p.border,
+                    scrollbar_thumb(&model, p, lane, ScrollbarTarget::Sidebar),
                 );
             }
             PaneKind::Preview => {
@@ -1310,9 +1440,9 @@ impl Component for NativePane {
                 // previous file, diff, or wrap setting.
                 model.layout_state.geometry.preview_horizontal_scrollbar = Rect::default();
                 model.layout_state.geometry.preview_horizontal_max = 0;
-                area = draw_workspace_tab_strip(drawer.frame, area, &mut model, self.palette);
-                area = draw_preview_heading(drawer.frame, area, &mut model, self.palette);
-                if commit_detail::draw(drawer.frame, area, &mut model, self.palette) {
+                area = draw_workspace_tab_strip(drawer.frame, area, &mut model, p);
+                area = draw_preview_heading(drawer.frame, area, &mut model, p);
+                if commit_detail::draw(drawer.frame, area, &mut model, p) {
                     model.layout_state.geometry.overview_ruler = Rect::default();
                     model.layout_state.geometry.preview_scrollbar = Rect::default();
                     model.layout_state.geometry.file_find_rect = Rect::default();
@@ -1426,9 +1556,9 @@ impl Component for NativePane {
                     );
                     model.layout_state.geometry.preview_inner = inner;
                     if let Some(bar) = blame_bar {
-                        draw_inline_blame(drawer.frame, inner, bar, &model, self.palette);
+                        draw_inline_blame(drawer.frame, inner, bar, &model, p);
                     }
-                    workspace::draw_hunk_explain(drawer.frame, inner, &mut model, self.palette);
+                    workspace::draw_hunk_explain(drawer.frame, inner, &mut model, p);
                     model.draw_inline_diff(drawer.frame, inner);
                     model.layout_state.geometry.file_find_rect = Rect::default();
                     if model.preview_state.find.open {
@@ -1439,12 +1569,7 @@ impl Component for NativePane {
                             &theme,
                         );
                         model.layout_state.geometry.file_find_rect =
-                            super::file_find_ui::draw_file_find_bar(
-                                drawer.frame,
-                                inner,
-                                &model,
-                                self.palette,
-                            );
+                            super::file_find_ui::draw_file_find_bar(drawer.frame, inner, &model, p);
                     }
                     if let Some(ruler) = ruler_area {
                         // Clear the dedicated lane, then show search/Git locations and viewport.
@@ -1452,10 +1577,10 @@ impl Component for NativePane {
                             for x in ruler.x..ruler.right() {
                                 drawer.frame.buffer_mut()[(x, y)]
                                     .set_symbol(" ")
-                                    .set_style(Style::default().bg(self.palette.bg));
+                                    .set_style(Style::default().bg(p.bg));
                             }
                         }
-                        draw_file_overview(drawer.frame, ruler, &model, self.palette);
+                        draw_file_overview(drawer.frame, ruler, &model, p);
                         if let Some((source_total, _)) = model.overview_git_data() {
                             let first_line = model
                                 .preview_state
@@ -1466,27 +1591,17 @@ impl Component for NativePane {
                                 .saturating_sub(1);
                             VerticalScrollbar::new(ruler, first_line, source_total).draw(
                                 drawer.frame,
-                                self.palette.bg,
-                                self.palette.border,
-                                scrollbar_thumb(
-                                    &model,
-                                    self.palette,
-                                    ruler,
-                                    ScrollbarTarget::Preview,
-                                ),
+                                p.bg,
+                                p.border,
+                                scrollbar_thumb(&model, p, ruler, ScrollbarTarget::Preview),
                             );
                         } else {
                             VerticalScrollbar::new(ruler, scroll, model.preview_total_lines())
                                 .draw(
                                     drawer.frame,
-                                    self.palette.bg,
-                                    self.palette.border,
-                                    scrollbar_thumb(
-                                        &model,
-                                        self.palette,
-                                        ruler,
-                                        ScrollbarTarget::Preview,
-                                    ),
+                                    p.bg,
+                                    p.border,
+                                    scrollbar_thumb(&model, p, ruler, ScrollbarTarget::Preview),
                                 );
                         }
                         model.layout_state.geometry.overview_ruler = ruler;
@@ -1504,14 +1619,9 @@ impl Component for NativePane {
                                 model.layout_state.geometry.preview_scrollbar = lane;
                                 VerticalScrollbar::new(lane, scroll, total).draw(
                                     drawer.frame,
-                                    self.palette.bg,
-                                    self.palette.border,
-                                    scrollbar_thumb(
-                                        &model,
-                                        self.palette,
-                                        lane,
-                                        ScrollbarTarget::Preview,
-                                    ),
+                                    p.bg,
+                                    p.border,
+                                    scrollbar_thumb(&model, p, lane, ScrollbarTarget::Preview),
                                 );
                             } else {
                                 model.layout_state.geometry.preview_scrollbar = Rect::default();
@@ -1531,14 +1641,9 @@ impl Component for NativePane {
                             model.layout_state.geometry.preview_horizontal_max = max_x;
                             scrollbar.draw(
                                 drawer.frame,
-                                self.palette.bg,
-                                self.palette.border,
-                                scrollbar_thumb(
-                                    &model,
-                                    self.palette,
-                                    bar,
-                                    ScrollbarTarget::PreviewHorizontal,
-                                ),
+                                p.bg,
+                                p.border,
+                                scrollbar_thumb(&model, p, bar, ScrollbarTarget::PreviewHorizontal),
                             );
                         }
                     }
@@ -1554,8 +1659,8 @@ impl Component for NativePane {
                         .layout_state
                         .splitter
                         .highlighted(SplitterAxis::Vertical),
-                    self.palette.border,
-                    self.palette.accent,
+                    p.border,
+                    p.accent,
                 );
             }
             PaneKind::TerminalDivider => {
@@ -1570,36 +1675,24 @@ impl Component for NativePane {
                     area,
                     axis,
                     model.layout_state.splitter.highlighted(axis),
-                    self.palette.border,
-                    self.palette.accent,
+                    p.border,
+                    p.accent,
                 );
             }
             PaneKind::Terminal | PaneKind::MainTerminal => {
                 let inner = if matches!(self.kind, PaneKind::MainTerminal) {
-                    let body =
-                        draw_workspace_tab_strip(drawer.frame, area, &mut model, self.palette);
+                    let body = draw_workspace_tab_strip(drawer.frame, area, &mut model, p);
                     if model.detached_terminal_id().is_some() {
                         body
                     } else {
-                        terminal_tabs::draw_terminal_bar(
-                            drawer.frame,
-                            body,
-                            &mut model,
-                            self.palette,
-                            false,
-                        )
+                        terminal_tabs::draw_terminal_bar(drawer.frame, body, &mut model, p, false)
                     }
                 } else {
                     let window = drawer.frame.area();
                     if model.agent_desktop() && window.width >= 80 && window.height >= 20 {
-                        terminal_tabs::draw_agent_session_header(
-                            drawer.frame,
-                            area,
-                            &mut model,
-                            self.palette,
-                        )
+                        terminal_tabs::draw_agent_session_header(drawer.frame, area, &mut model, p)
                     } else {
-                        terminal_tabs::draw_tab_strip(drawer.frame, area, &mut model, self.palette)
+                        terminal_tabs::draw_tab_strip(drawer.frame, area, &mut model, p)
                     }
                 };
                 // Cursor ownership follows exactly the normal text-input route;
@@ -1623,7 +1716,7 @@ impl Component for NativePane {
                         Paragraph::new(
                             "No sessions in this project.  + / F8: New shell  |  ▾: Choose profile",
                         )
-                        .style(Style::default().fg(self.palette.fg_dim)),
+                        .style(Style::default().fg(p.fg_dim)),
                         inner,
                     );
                 }
@@ -1643,12 +1736,12 @@ impl Component for NativePane {
                         owns_keyboard,
                     );
                 }
-                terminal_tabs::draw_copy_notice(drawer.frame, inner, &model, self.palette);
-                terminal_tabs::draw_tab_tooltip(drawer.frame, area, &model, self.palette);
+                terminal_tabs::draw_copy_notice(drawer.frame, inner, &model, p);
+                terminal_tabs::draw_tab_tooltip(drawer.frame, area, &model, p);
             }
             PaneKind::DetachedTerminal => {
                 if let Some(id) = model.detached_terminal_id() {
-                    let p = self.palette;
+                    let p = p;
                     let focused = model
                         .terminals
                         .active
@@ -1725,31 +1818,41 @@ impl Component for NativePane {
                         .unwrap_or(&model.session.status);
                     let failure = model.session.persistence_error.is_some()
                         || status.starts_with("Cannot launch ")
+                        || status.starts_with("Cannot close group:")
+                        || status.starts_with("Cannot close session:")
+                        || status.starts_with("Session changed; reopen its menu")
+                        || status.starts_with("Cannot configure Orchestrator:")
+                        || status.starts_with("Orchestrator requires persistent")
                         || status.starts_with("Terminal:")
                         || status.starts_with("Global live session limit:")
                         || status.starts_with("Cannot restore terminal:")
-                        || status.starts_with("Cannot detach:")
                         || status.starts_with("Cannot reattach")
                         || status.starts_with("Cannot discover runtime")
                         || status.starts_with("Cannot terminate runtime")
                         || status.starts_with("Cannot forget saved record");
-                    let lifecycle_notice = status.starts_with("Session detached")
-                        || status.starts_with("Session restarted")
+                    let lifecycle_notice = status.starts_with("Session restarted")
                         || status.starts_with("Session duplicated")
                         || status.starts_with("Saved record forgotten")
                         || status.starts_with("Opened retained terminal archive")
                         || status.starts_with("Reattached original terminal")
-                        || status.starts_with("Replacement created");
-                    let footer = if failure || lifecycle_notice {
+                        || status.starts_with("Closed group ")
+                        || status.starts_with("Closed retained session")
+                        || status.starts_with("Replacement created")
+                        || status.ends_with("· role configured; no prompt sent");
+                    let footer = if failure {
+                        fit_label(&format!(" {status}"), area.width as usize, false)
+                    } else if let Some(notice) = model.training.notice() {
+                        fit_label(&format!(" {notice}"), area.width as usize, false)
+                    } else if lifecycle_notice {
                         fit_label(&format!(" {status}"), area.width as usize, false)
                     } else {
-                        " Alt+Shift+Left / F8: Files  |  + New  |  Alt+1..8: Switch".into()
+                        " Alt+Shift+Left / F8: Files  |  + New  |  Ctrl+Shift+W: Close  |  Alt+1..8: Switch".into()
                     };
                     drawer.frame.render_widget(
                         Paragraph::new(footer).style(Style::default().fg(if failure {
-                            self.palette.warning
+                            p.warning
                         } else {
-                            self.palette.fg_dim
+                            p.fg_dim
                         })),
                         area,
                     );
@@ -1769,10 +1872,8 @@ impl Component for NativePane {
                                             drawer.frame,
                                             anchor,
                                             drawer.frame.area(),
-                                            Style::default()
-                                                .fg(self.palette.fg)
-                                                .bg(self.palette.bg),
-                                            Style::default().fg(self.palette.border),
+                                            Style::default().fg(p.fg).bg(p.bg),
+                                            Style::default().fg(p.border),
                                         );
                                 }
                             }
@@ -1780,8 +1881,7 @@ impl Component for NativePane {
                     }
                     return;
                 }
-                let (branch, sync) =
-                    draw_workspace_footer(drawer.frame, area, &model, self.palette);
+                let (branch, sync) = draw_workspace_footer(drawer.frame, area, &model, p);
                 model.layout_state.geometry.git_branch_status = branch;
                 model.layout_state.geometry.git_sync_status = sync;
                 model.layout_state.geometry.footer = area;
@@ -1791,7 +1891,7 @@ impl Component for NativePane {
                     area.width,
                     area.height.min(1),
                 );
-                activity_bar::draw_workspace_tooltip(drawer.frame, &model, self.palette);
+                activity_bar::draw_workspace_tooltip(drawer.frame, &model, p);
             }
             PaneKind::Menu => {
                 if let Some(menu) = &mut model.session.context_menu {
@@ -1801,14 +1901,14 @@ impl Component for NativePane {
             }
             PaneKind::Help => {
                 if model.keys.open {
-                    keybindings::draw(drawer.frame, area, &model.keys, self.palette);
+                    keybindings::draw(drawer.frame, area, &model.keys, p);
                     return;
                 }
-                draw_help_guide(drawer.frame, area, &mut model, self.palette);
+                draw_help_guide(drawer.frame, area, &mut model, p);
             }
-            PaneKind::Tools => draw_tools(drawer.frame, area, &mut model, self.palette),
-            PaneKind::Editor => editor::draw_editor(drawer.frame, area, &mut model, self.palette),
-            PaneKind::Blame => draw_blame_popup(drawer.frame, area, &mut model, self.palette),
+            PaneKind::Tools => draw_tools(drawer.frame, area, &mut model, p),
+            PaneKind::Editor => editor::draw_editor(drawer.frame, area, &mut model, p),
+            PaneKind::Blame => draw_blame_popup(drawer.frame, area, &mut model, p),
         }
         model.layout_state.geometry.window = drawer.frame.area();
         model.layout_state.geometry.dual_pane = drawer.frame.area().width >= 80;
@@ -1823,12 +1923,12 @@ impl Component for NativePane {
             for x in area.x..area.right() {
                 let cell = &mut buffer[(x, y)];
                 if cell.bg == base_bg {
-                    cell.set_bg(self.palette.bg);
+                    cell.set_bg(p.bg);
                 }
                 if cell.bg == selection_bg && cell.fg == selection_fg {
-                    cell.set_fg(self.palette.on_accent);
+                    cell.set_fg(p.on_accent);
                 } else if cell.fg == base_fg {
-                    cell.set_fg(self.palette.fg);
+                    cell.set_fg(p.fg);
                 }
             }
         }

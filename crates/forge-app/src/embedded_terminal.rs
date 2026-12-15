@@ -357,6 +357,7 @@ pub struct EmbeddedTerminal {
     pub(super) sidebar_rank: Option<u64>,
     pub(super) sidebar_group: Option<String>,
     pub(super) session_alias: Option<String>,
+    pub(super) is_controller: bool,
     tab_title: Arc<Mutex<TabTitle>>,
     search: search::Search,
     workspace_origin: Option<PathBuf>,
@@ -392,7 +393,7 @@ impl EmbeddedTerminal {
     pub(super) fn terminate_persistent(&self) -> anyhow::Result<()> {
         #[cfg(unix)]
         if let TerminalChild::Remote(h) = &self.child {
-            return h.terminate();
+            return h.terminate(self.ended.load(Ordering::Acquire));
         }
         Ok(())
     }
@@ -424,10 +425,15 @@ impl EmbeddedTerminal {
         remote::list()
     }
     #[cfg(unix)]
+    pub(super) fn terminate_retained(id: &str) -> anyhow::Result<()> {
+        remote::terminate_retained(id)
+    }
+    #[cfg(unix)]
     pub(super) fn attach_persistent(
         info: forge_runtime::SessionInfo,
         notify: Arc<tokio::sync::Notify>,
     ) -> anyhow::Result<Self> {
+        crate::agent_shadow::learning::initialize();
         remote::attach(info, notify)
     }
 
@@ -498,6 +504,7 @@ impl EmbeddedTerminal {
         profile: Option<&shell::ShellProfile>,
         history: Option<&HistorySnapshot>,
     ) -> anyhow::Result<Self> {
+        crate::agent_shadow::learning::initialize();
         let imported = history.and_then(|h| h.import_text().map(|text| (h.width(), text)));
         let cols = imported.as_ref().map_or(width.max(1), |(width, _)| *width);
         let rows = height.max(1);
@@ -708,6 +715,7 @@ impl EmbeddedTerminal {
             sidebar_rank: None,
             sidebar_group: None,
             session_alias: None,
+            is_controller: false,
             is_agent: profile.is_some_and(|p| p.is_agent),
             agent_observation: Mutex::default(),
         })
@@ -719,6 +727,12 @@ impl EmbeddedTerminal {
 
     pub(super) fn is_agent(&self) -> bool {
         self.is_agent
+    }
+
+    pub(super) fn learning_profile(&self) -> Option<&str> {
+        self.launch_profile
+            .as_deref()
+            .filter(|p| self.is_agent && !p.is_empty())
     }
 
     /// Sample only committed, live terminal screens, never scrolled history.
@@ -742,12 +756,16 @@ impl EmbeddedTerminal {
                 let revision = self.parser_revision.load(Ordering::Acquire);
                 let screen = parser.screen();
                 if observation.needs_sample(revision) && !self.sync_update.load(Ordering::Acquire) {
-                    if observation.sample_native(
-                        parser.callbacks().program_status,
-                        revision,
-                        self.is_visible(),
-                    ) {
-                        return observation.status(self.is_visible());
+                    let native_report = parser.callbacks().program_status;
+                    if observation.sample_native(native_report, revision, self.is_visible()) {
+                        let status = observation.status(self.is_visible());
+                        observation.capture_native_learning(
+                            profile,
+                            revision,
+                            screen,
+                            native_report.phase,
+                        );
+                        return status;
                     }
                     if !supports_screen {
                         observation.sample(profile, revision, "", self.is_visible());
@@ -763,6 +781,76 @@ impl EmbeddedTerminal {
             }
         }
         observation.status(self.is_visible())
+    }
+
+    pub(super) fn has_learning_sample(&self) -> bool {
+        self.agent_observation
+            .lock()
+            .map(|observation| observation.has_learning_sample())
+            .unwrap_or(false)
+    }
+
+    pub(super) fn record_learning_feedback(
+        &self,
+        label: crate::agent_shadow::learning::Label,
+    ) -> bool {
+        self.agent_observation
+            .lock()
+            .map(|observation| observation.label_latest_learning_sample(label))
+            .unwrap_or(false)
+    }
+
+    /// Optional second opinion for presentation. Never used by input,
+    /// permission, dispatch, or lifecycle decisions.
+    // The sidebar can paint before the terminal pane in the same frame.
+    // A newer pane snapshot must not acknowledge an older neural prediction.
+    pub(super) fn neural_hint_stale(&self) -> bool {
+        use crate::agent_shadow::mode;
+        if !self.is_agent
+            || !mode().is_ml()
+            || self.sync_update.load(Ordering::Acquire)
+            || self.ended.load(Ordering::Acquire)
+            || self.disconnected()
+        {
+            return false;
+        }
+        self.agent_observation.lock().is_ok_and(|observation| {
+            observation
+                .shadow
+                .needs_refresh(self.parser_revision.load(Ordering::Acquire))
+        })
+    }
+
+    pub(super) fn agent_shadow_hint(&self) -> Option<String> {
+        use crate::agent_shadow;
+        let mode = agent_shadow::mode();
+        if mode == agent_shadow::Mode::Off
+            || !self.is_agent
+            || self.disconnected()
+            || self.ended.load(Ordering::Acquire)
+        {
+            return None;
+        }
+        let mut observation = self.agent_observation.lock().ok()?;
+        let revision = self.parser_revision.load(Ordering::Acquire);
+        if observation.shadow.revision != Some(revision) {
+            if self.sync_update.load(Ordering::Acquire) {
+                return None;
+            }
+            let parser = self.parser.try_lock().ok()?;
+            let revision = self.parser_revision.load(Ordering::Acquire);
+            if self.sync_update.load(Ordering::Acquire) || parser.screen().scrollback() != 0 {
+                return None;
+            }
+            observation.shadow.observe(
+                self.launch_profile.as_deref().unwrap_or(""),
+                revision,
+                parser.screen(),
+                mode.suppresses(parser.callbacks().program_status.phase.is_some()),
+                mode == agent_shadow::Mode::Rules,
+            );
+        }
+        mode.label(observation.shadow.hint)
     }
 
     pub(super) fn agent_status_details(

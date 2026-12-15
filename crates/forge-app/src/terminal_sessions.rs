@@ -44,6 +44,16 @@ pub(super) struct RestorableGroup {
     pub(super) next_group_id: u64,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum DormantKind {
+    Background,
+    Finishing,
+    Unverified,
+    Archive,
+    Launch,
+    Stale,
+}
+
 #[derive(Default)]
 pub(super) struct TerminalSessions {
     // The workbench may route input and render the active PTY; all tab
@@ -51,6 +61,10 @@ pub(super) struct TerminalSessions {
     pub(super) active: Option<EmbeddedTerminal>,
     inactive: Vec<EmbeddedTerminal>,
     dormant: BTreeMap<PathBuf, RestorableGroup>,
+    #[cfg(unix)]
+    recently_closed_runtime: std::collections::VecDeque<String>,
+    // Only successful, complete runtime listings may mark a record stale.
+    runtime_listing: Option<BTreeMap<String, (PathBuf, DormantKind)>>,
 }
 
 impl TerminalSessions {
@@ -160,6 +174,57 @@ impl TerminalSessions {
             .map_or(&[], |group| group.tabs.as_slice())
     }
 
+    #[cfg(unix)]
+    pub(super) fn coordination_group(
+        &self,
+        root: &Path,
+        coordination: &forge_runtime::Coordination,
+    ) -> Option<String> {
+        use forge_runtime::Coordination;
+        match coordination {
+            Coordination::Controller { group } => Some(group.clone()),
+            Coordination::Child {
+                controller, group, ..
+            } => self
+                .inactive
+                .iter()
+                .chain(self.active.iter())
+                .find(|t| {
+                    t.workspace_origin() == Some(root)
+                        && t.persistent_id() == Some(controller.as_str())
+                })
+                .and_then(|t| t.sidebar_group.clone())
+                .or_else(|| {
+                    self.saved_tabs(root)
+                        .iter()
+                        .find(|t| t.runtime_id.as_deref() == Some(controller.as_str()))
+                        .and_then(|t| t.sidebar_group.clone())
+                })
+                .or_else(|| Some(group.clone())),
+        }
+    }
+
+    // A daemon subscription can deliver a pre-close snapshot after a
+    // synchronous terminate reply. Runtime IDs include their generation and
+    // are not reused. Keep a bounded history for the few queued snapshots.
+    #[cfg(unix)]
+    pub(super) fn note_runtime_closed(&mut self, id: &str) {
+        const RECENT_CAP: usize = 512;
+        if !self.runtime_was_closed(id) {
+            if self.recently_closed_runtime.len() >= RECENT_CAP {
+                self.recently_closed_runtime.pop_front();
+            }
+            self.recently_closed_runtime.push_back(id.to_owned());
+        }
+    }
+
+    #[cfg(unix)]
+    pub(super) fn runtime_was_closed(&self, id: &str) -> bool {
+        self.recently_closed_runtime
+            .iter()
+            .any(|closed| closed == id)
+    }
+
     /// The daemon registry is authoritative for live PTYs. Recover a session
     /// created just before a frontend crash even if terminals.json was never saved.
     #[cfg(unix)]
@@ -188,11 +253,19 @@ impl TerminalSessions {
         });
         for session in sessions {
             if session.workspace.as_deref() != Some(root.as_path())
+                || self.runtime_was_closed(&session.id)
                 || !known.insert(session.id.clone())
             {
                 continue;
             }
             let rank = self.next_rank(&root);
+            let group = session
+                .coordination
+                .as_ref()
+                .and_then(|c| self.coordination_group(&root, c));
+            if let Some(name) = &group {
+                self.insert_group(&root, name, rank);
+            }
             self.dormant
                 .entry(root.clone())
                 .or_default()
@@ -201,7 +274,7 @@ impl TerminalSessions {
                     runtime_id: Some(session.id),
                     profile_id: session.profile_id,
                     sidebar_rank: Some(rank),
-                    sidebar_group: None,
+                    sidebar_group: group,
                     session_alias: None,
                     label: session.name.unwrap_or_else(|| "Shell".into()),
                     initial_cwd: session.cwd,
@@ -211,6 +284,57 @@ impl TerminalSessions {
                 });
         }
     }
+    pub(super) fn remove_group_saved(&mut self, root: &Path, name: &str, runtime: Option<&str>) {
+        if let Some(group) = self.dormant.get_mut(&Self::root_key(root)) {
+            group.tabs.retain(|tab| {
+                let remove = tab.sidebar_group.as_deref() == Some(name)
+                    && runtime.is_none_or(|id| tab.runtime_id.as_deref() == Some(id));
+                if remove {
+                    if let Some(id) = &tab.runtime_id {
+                        group.manually_detached.remove(id);
+                    }
+                }
+                !remove
+            });
+        }
+    }
+
+    #[cfg(unix)]
+    pub(super) fn set_runtime_listing(&mut self, sessions: Option<&[forge_runtime::SessionInfo]>) {
+        self.runtime_listing = sessions.map(|sessions| {
+            sessions
+                .iter()
+                .filter_map(|s| {
+                    let kind = if s.archived() {
+                        DormantKind::Archive
+                    } else if s.finishing() {
+                        DormantKind::Finishing
+                    } else {
+                        DormantKind::Background
+                    };
+                    Some((s.id.clone(), (s.workspace.clone()?, kind)))
+                })
+                .collect()
+        });
+    }
+
+    pub(super) fn dormant_kind(&self, root: &Path, tab: &RestorableTab) -> DormantKind {
+        let Some(id) = &tab.runtime_id else {
+            return if tab.directory().is_dir() {
+                DormantKind::Launch
+            } else {
+                DormantKind::Stale
+            };
+        };
+        let Some(listing) = &self.runtime_listing else {
+            return DormantKind::Unverified;
+        };
+        match listing.get(id) {
+            Some((workspace, kind)) if workspace == root => *kind,
+            _ => DormantKind::Stale,
+        }
+    }
+
     pub(super) fn take_saved(&mut self, root: &Path, index: usize) -> Option<RestorableTab> {
         let tabs = &mut self.dormant.get_mut(&Self::root_key(root))?.tabs;
         (index < tabs.len()).then(|| tabs.remove(index))
@@ -253,6 +377,11 @@ impl TerminalSessions {
         let runtime_id = tab.runtime_id.clone().unwrap();
         if !self.close_by_id(id) {
             return false;
+        }
+        if let Some(listing) = &mut self.runtime_listing {
+            listing
+                .entry(runtime_id.clone())
+                .or_insert_with(|| (root.clone(), DormantKind::Background));
         }
         let group = self.dormant.entry(root).or_default();
         group.manually_detached.insert(runtime_id.clone());
@@ -466,6 +595,17 @@ impl TerminalSessions {
             })
             .collect()
     }
+    pub(super) fn prunable_members(&self, root: &Path, id: u64) -> Vec<u64> {
+        self.group_members(root, id)
+            .into_iter()
+            .filter(|id| {
+                self.get(*id).is_some_and(|term| {
+                    !term.is_controller && term.ended.load(std::sync::atomic::Ordering::Acquire)
+                })
+            })
+            .collect()
+    }
+
     pub(super) fn set_group(&mut self, root: &Path, id: u64, name: Option<String>) -> bool {
         let Some(term) = self.get(id).filter(|t| t.workspace_origin() == Some(root)) else {
             return false;
@@ -542,7 +682,7 @@ impl TerminalSessions {
             })
             .collect()
     }
-    fn member_blocks(&self, root: &Path, id: u64) -> Vec<SidebarBlock> {
+    pub(super) fn member_blocks(&self, root: &Path, id: u64) -> Vec<SidebarBlock> {
         let Some(g) = self.group(root, id) else {
             return vec![];
         };
@@ -788,7 +928,7 @@ impl TerminalSessions {
             .chain(self.active.iter())
             .filter(|t| t.persistent_id().is_none() && !t.ended.load(Ordering::Acquire))
             .count();
-        local + runtime.iter().filter(|s| s.exit_code.is_none()).count()
+        local + runtime.iter().filter(|s| !s.archived()).count()
     }
 
     pub(super) fn can_open(&self, limit: usize) -> bool {
@@ -934,6 +1074,39 @@ impl TerminalSessions {
 mod tests {
     use super::*;
     use std::sync::Arc;
+
+    #[test]
+    fn closed_runtime_snapshot_cannot_resurrect_a_removed_group() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = TerminalSessions::root_key(dir.path());
+        let mut state = TerminalSessions::default();
+        state.note_runtime_closed("generation-3");
+        let info = |id: &str| forge_runtime::SessionInfo {
+            id: id.into(),
+            workspace: Some(root.clone()),
+            profile_id: None,
+            name: None,
+            is_agent: true,
+            coordination: Some(forge_runtime::Coordination::Child {
+                parent: "parent".into(),
+                controller: "parent".into(),
+                group: "Review".into(),
+            }),
+            pid: Some(12),
+            cwd: root.clone(),
+            rows: 24,
+            cols: 80,
+            exit_code: None,
+            eof: Some(false),
+            archive_bytes: None,
+            checkpoint_bytes: None,
+        };
+        state.merge_runtime_descriptors(&root, vec![info("generation-3")]);
+        assert!(state.group_id(&root, "Review").is_none());
+        assert!(state.saved_tabs(&root).is_empty());
+        state.merge_runtime_descriptors(&root, vec![info("generation-4")]);
+        assert_eq!(state.saved_tabs(&root).len(), 1);
+    }
 
     #[test]
     fn ended_background_session_does_not_consume_live_budget() {

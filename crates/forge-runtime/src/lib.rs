@@ -30,11 +30,35 @@ pub use raw::{CheckpointInfo, StreamInfo, StreamKind};
 pub use state::{decode_frame, Cell, FrameInfo, FrameRequest, Row, ViewInfo, ViewRequest};
 
 // Active parsers/PTYs and compressed archives have different costs.
-const MAX_LIVE_SESSIONS: usize = 16;
+const MAX_LIVE_SESSIONS: usize = 64;
 const MAX_RETAINED_SESSIONS: usize = 80;
 pub const MAX_DATA: usize = 64 * 1024;
 // (1000 retained + 512 visible) x 512 cells, up to 32 bytes per cell.
 pub const MAX_FRAME: usize = 32 * 1024 * 1024;
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub enum Coordination {
+    Controller {
+        group: String,
+    },
+    Child {
+        parent: String,
+        controller: String,
+        group: String,
+    },
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct RegistryCursor {
+    pub generation: String,
+    pub revision: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RegistrySnapshot {
+    pub cursor: RegistryCursor,
+    pub sessions: Vec<SessionInfo>,
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Launch {
@@ -50,6 +74,7 @@ pub struct Launch {
     pub name: Option<String>,
     #[serde(default)]
     pub is_agent: bool,
+    pub coordination: Option<Coordination>,
     pub cwd: PathBuf,
     pub rows: u16,
     pub cols: u16,
@@ -66,15 +91,31 @@ pub struct SessionInfo {
     pub name: Option<String>,
     #[serde(default)]
     pub is_agent: bool,
+    pub coordination: Option<Coordination>,
     pub pid: Option<u32>,
     pub cwd: PathBuf,
     pub rows: u16,
     pub cols: u16,
     pub exit_code: Option<u32>,
+    /// None only for a host predating lifecycle notifications.
+    #[serde(default)]
+    pub eof: Option<bool>,
     #[serde(default)]
     pub archive_bytes: Option<usize>,
     #[serde(default)]
     pub checkpoint_bytes: Option<usize>,
+}
+
+impl SessionInfo {
+    /// EOF and the leader's exit can arrive in either order. The runtime
+    /// releases a live slot only when both have been observed.
+    pub fn archived(&self) -> bool {
+        self.exit_code.is_some() && self.eof.unwrap_or(true)
+    }
+
+    pub fn finishing(&self) -> bool {
+        self.eof.is_some_and(|eof| eof != self.exit_code.is_some())
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -117,7 +158,27 @@ impl Buffer {
 }
 
 type Output = Arc<(Mutex<Buffer>, Condvar)>;
-type Process = Arc<Mutex<Box<dyn Child + Send + Sync>>>;
+struct Process {
+    child: Box<dyn Child + Send + Sync>,
+    #[cfg(target_os = "linux")]
+    cleanup: process_cleanup::Cleanup,
+}
+
+impl Process {
+    fn poll(&mut self, _notified: bool) -> std::io::Result<Option<portable_pty::ExitStatus>> {
+        #[cfg(target_os = "linux")]
+        if _notified {
+            self.cleanup
+                .pin_before_reap(self.child.process_id().and_then(|id| id.try_into().ok()));
+        }
+        let status = self.child.try_wait()?;
+        #[cfg(target_os = "linux")]
+        if status.is_some() {
+            self.cleanup.reaped();
+        }
+        Ok(status)
+    }
+}
 pub(crate) enum InputPacket {
     Bytes(Vec<u8>),
     Mouse { bytes: Vec<u8>, owner: i32 },
@@ -161,8 +222,9 @@ struct Session {
     pid: Option<u32>,
     master: Arc<Mutex<Option<Box<dyn MasterPty + Send>>>>,
     io_closed: Arc<AtomicBool>,
+    input_epoch: Mutex<u64>,
     writer: SyncSender<InputPacket>,
-    process: Process,
+    process: Arc<Mutex<Process>>,
     output: Output,
     stream: Arc<raw::Stream>,
     producer: Arc<Mutex<raw::Producer>>,
@@ -182,7 +244,12 @@ fn size(rows: u16, cols: u16) -> Result<PtySize> {
     })
 }
 impl Session {
-    fn start(mut launch: Launch, active: Arc<AtomicUsize>) -> Result<Self> {
+    fn start(
+        mut launch: Launch,
+        active: Arc<AtomicUsize>,
+        id: &str,
+        changed: LifecycleWatch,
+    ) -> Result<Self> {
         ensure!(
             launch.cwd.is_absolute() && launch.cwd.is_dir(),
             "invalid cwd"
@@ -210,10 +277,42 @@ impl Session {
             }
         }
         command.env("TERM", "xterm-256color");
+        // Override any inherited ID; each child belongs to exactly this PTY.
+        command.env("FORGE_SESSION_ID", id);
+        // Role is derived from authoritative launch metadata, never inherited.
+        for key in [
+            "FORGE_ROLE",
+            "FORGE_GROUP_NAME",
+            "FORGE_PARENT_SESSION_ID",
+            "FORGE_GROUP_ID",
+        ] {
+            command.env_remove(key);
+        }
+        match &launch.coordination {
+            Some(Coordination::Controller { group }) => {
+                command.env("FORGE_ROLE", "orchestrator");
+                command.env("FORGE_GROUP_NAME", group);
+                command.env("FORGE_GROUP_ID", id);
+            }
+            Some(Coordination::Child {
+                parent,
+                controller,
+                group,
+            }) => {
+                command.env("FORGE_PARENT_SESSION_ID", parent);
+                command.env("FORGE_GROUP_ID", controller);
+                command.env("FORGE_GROUP_NAME", group);
+            }
+            None => {}
+        }
         let child = pair.slave.spawn_command(command)?;
         drop(pair.slave);
         let pid = child.process_id();
-        let process = Arc::new(Mutex::new(child));
+        let process = Arc::new(Mutex::new(Process {
+            child,
+            #[cfg(target_os = "linux")]
+            cleanup: process_cleanup::Cleanup::default(),
+        }));
         let master = Arc::new(Mutex::new(Some(pair.master)));
         let io_closed = Arc::new(AtomicBool::new(false));
         let shell_owner = std::path::Path::new(&launch.program)
@@ -277,6 +376,7 @@ impl Session {
             foreground: None,
         }));
         let read_output = output.clone();
+        let parsed = changed.clone();
         let wait_output = output.clone();
         let wait_process = process.clone();
         #[cfg(target_os = "linux")]
@@ -320,6 +420,8 @@ impl Session {
                             b.terminal = None;
                         }
                     }
+                    drop(b);
+                    parsed.notify();
                     break;
                 }
             }
@@ -363,20 +465,22 @@ impl Session {
             #[cfg(target_os = "linux")]
             if let Some(fd) = exit_fd {
                 if process_cleanup::wait_for_exit(&fd).is_ok() {
-                    let result = wait_process.lock().unwrap().try_wait();
+                    let result = wait_process.lock().unwrap().poll(true);
                     if let Ok(Some(status)) = result {
                         wait_output.0.lock().unwrap().exit_code = Some(status.exit_code());
                         wait_output.1.notify_all();
+                        changed.notify();
                         return;
                     }
                 }
             }
             loop {
-                let result = wait_process.lock().unwrap().try_wait();
+                let result = wait_process.lock().unwrap().poll(false);
                 match result {
                     Ok(Some(status)) => {
                         wait_output.0.lock().unwrap().exit_code = Some(status.exit_code());
                         wait_output.1.notify_all();
+                        changed.notify();
                         break;
                     }
                     Ok(None) => thread::sleep(Duration::from_millis(250)),
@@ -390,6 +494,7 @@ impl Session {
             pid,
             master,
             io_closed,
+            input_epoch: Mutex::new(0),
             writer: input,
             process,
             output,
@@ -409,28 +514,62 @@ impl Session {
             profile_id: self.launch.profile_id.clone(),
             name: self.launch.name.clone(),
             is_agent: self.launch.is_agent,
+            coordination: self.launch.coordination.clone(),
             pid: self.pid,
             cwd: self.launch.cwd.clone(),
             rows,
             cols,
             exit_code: buffer.exit_code,
+            eof: Some(buffer.eof),
             archive_bytes: sizes.map(|s| s.0),
             checkpoint_bytes: sizes.map(|s| s.1),
         }
     }
     fn terminate(&self) -> Result<()> {
-        let mut child = self.process.lock().unwrap();
-        if child.try_wait()?.is_none() {
-            #[cfg(target_os = "linux")]
-            if let Some(pid) = self.pid.and_then(|pid| i32::try_from(pid).ok()) {
-                // The wait lock pins the unreaped session leader throughout
-                // the scan; never use its numeric session ID after reaping.
-                process_cleanup::terminate(pid)?;
-            }
-            if child.try_wait()?.is_none() {
-                child.kill()?;
+        let mut process = self.process.lock().unwrap();
+        // Inspect the owned session before the first potentially reaping
+        // operation. A previous waiter may already hold a pinned job set.
+        #[cfg(target_os = "linux")]
+        let verified = process
+            .cleanup
+            .close(self.pid.and_then(|pid| pid.try_into().ok()))?;
+        #[cfg(target_os = "linux")]
+        if !verified {
+            process.cleanup.reaped(); // from here on only the direct Child is safe
+        }
+        if process.child.try_wait()?.is_none() {
+            process.child.kill()?;
+            let deadline = std::time::Instant::now() + Duration::from_secs(2);
+            while process.child.try_wait()?.is_none() {
+                ensure!(
+                    std::time::Instant::now() < deadline,
+                    "terminal child did not exit after termination"
+                );
+                thread::sleep(Duration::from_millis(10));
             }
         }
+        drop(process);
+        #[cfg(target_os = "linux")]
+        ensure!(
+            verified,
+            "session cleanup unverified: safe process handles unavailable; record retained"
+        );
+        // Even a confirmed child and a confirmed set of jobs do not imply
+        // that the slave is closed. An unowned session or a late fork may
+        // still hold it. Keep the record for retry; don't broaden the kill.
+        let (buffer, _) = self
+            .output
+            .1
+            .wait_timeout_while(
+                self.output.0.lock().unwrap(),
+                Duration::from_millis(700),
+                |b| !b.eof,
+            )
+            .unwrap();
+        ensure!(
+            buffer.eof,
+            "session cleanup unverified: PTY still open; record retained for retry"
+        );
         Ok(())
     }
 }
@@ -448,17 +587,48 @@ pub struct HostInfo {
     pub shutting_down: bool,
     #[serde(default)]
     pub raw_protocol: u16,
+    /// Only an explicit positive capability permits wake-enabled dispatch.
+    #[serde(default)]
+    pub agent_wake: bool,
+    #[serde(default)]
+    pub guarded_input: bool,
 }
 struct Registry {
     shutting_down: bool,
     next: u64,
+    revision: u64,
     sessions: BTreeMap<String, Arc<Session>>,
+}
+
+/// The registry owns the sessions, never the other way around. Publish
+/// terminal transitions after dropping the output lock: admission acquires
+/// registry before output. Do not wake subscribers on every output packet.
+#[derive(Clone)]
+struct LifecycleWatch {
+    registry: std::sync::Weak<Mutex<Registry>>,
+    changed: Arc<Condvar>,
+    id: String,
+}
+
+impl LifecycleWatch {
+    fn notify(&self) {
+        if let Some(registry) = self.registry.upgrade() {
+            let mut reg = registry.lock().unwrap();
+            if reg.sessions.contains_key(&self.id) {
+                reg.revision += 1;
+                self.changed.notify_all();
+            }
+        }
+    }
 }
 
 /// One host can own sessions for many workspaces. Dropping clients has no effect.
 pub struct Host {
+    live_limit: fn() -> Result<usize>,
+    agent_wake: AtomicBool,
     generation: String,
-    registry: Mutex<Registry>,
+    registry: Arc<Mutex<Registry>>,
+    registry_changed: Arc<Condvar>,
     active_parsers: Arc<AtomicUsize>,
 }
 impl Default for Host {
@@ -468,17 +638,32 @@ impl Default for Host {
             .unwrap_or_default()
             .as_nanos();
         Self {
+            live_limit: || Ok(16),
             generation: format!("{:x}-{:x}", std::process::id(), stamp),
+            agent_wake: AtomicBool::new(false),
             active_parsers: Arc::new(AtomicUsize::new(0)),
-            registry: Mutex::new(Registry {
+            registry_changed: Arc::new(Condvar::new()),
+            registry: Arc::new(Mutex::new(Registry {
                 shutting_down: false,
                 next: 0,
+                revision: 0,
                 sessions: BTreeMap::new(),
-            }),
+            })),
         }
     }
 }
 impl Host {
+    pub fn with_live_limit(read: fn() -> Result<usize>) -> Self {
+        Self {
+            live_limit: read,
+            ..Self::default()
+        }
+    }
+
+    pub fn set_agent_wake(&self, running: bool) {
+        self.agent_wake.store(running, Ordering::Release);
+    }
+
     pub fn status(&self) -> HostInfo {
         let reg = self.registry.lock().unwrap();
         HostInfo {
@@ -487,6 +672,8 @@ impl Host {
             sessions: reg.sessions.len(),
             shutting_down: reg.shutting_down,
             raw_protocol: 1,
+            agent_wake: self.agent_wake.load(Ordering::Acquire),
+            guarded_input: true,
         }
     }
     pub fn request_shutdown(&self) -> Result<()> {
@@ -496,6 +683,7 @@ impl Host {
             "runtime has retained sessions; terminate them explicitly first"
         );
         reg.shutting_down = true;
+        self.registry_changed.notify_all();
         Ok(())
     }
     #[cfg(unix)]
@@ -511,7 +699,10 @@ impl Host {
             .cloned()
             .ok_or_else(|| anyhow!("unknown session"))
     }
-    pub fn create(&self, launch: Launch) -> Result<SessionInfo> {
+    pub fn create(&self, mut launch: Launch) -> Result<SessionInfo> {
+        // Read configuration outside the registry lock. Admission and insertion
+        // share the lock, so concurrent clients cannot reserve the same slot.
+        let limit = (self.live_limit)()?.clamp(1, MAX_LIVE_SESSIONS);
         let mut reg = self.registry.lock().unwrap();
         ensure!(!reg.shutting_down, "runtime is shutting down");
         let live = reg
@@ -522,18 +713,111 @@ impl Host {
                 !(buffer.eof && buffer.exit_code.is_some())
             })
             .count();
-        ensure!(
-            live < MAX_LIVE_SESSIONS,
-            "runtime live session limit reached (16)"
-        );
+        ensure!(live < limit, "runtime live session limit reached ({limit})");
         ensure!(reg.sessions.len() < MAX_RETAINED_SESSIONS, "runtime retained session limit reached (80); close exited session archives to free space");
-        let session = Arc::new(Session::start(launch, self.active_parsers.clone())?);
-        reg.next += 1;
-        let id = format!("{}-{}", self.generation, reg.next);
+        if let Some(coordination) = &mut launch.coordination {
+            ensure!(
+                launch.is_agent && launch.workspace.is_some(),
+                "coordination requires an Agent workspace"
+            );
+            match coordination {
+                Coordination::Controller { group } => {
+                    ensure!(
+                        !group.is_empty()
+                            && group.chars().count() <= 80
+                            && !group.chars().any(char::is_control),
+                        "invalid controller group"
+                    );
+                }
+                Coordination::Child {
+                    parent,
+                    controller,
+                    group,
+                } => {
+                    let owner = reg
+                        .sessions
+                        .get(parent)
+                        .ok_or_else(|| anyhow!("unknown parent session"))?;
+                    ensure!(
+                        owner.launch.is_agent
+                            && owner.launch.workspace == launch.workspace
+                            && owner.output.0.lock().unwrap().exit_code.is_none(),
+                        "parent must be a live Agent in the same workspace"
+                    );
+                    match &owner.launch.coordination {
+                        Some(Coordination::Controller { group: name }) => {
+                            *controller = parent.clone();
+                            *group = name.clone();
+                        }
+                        Some(Coordination::Child {
+                            controller: root,
+                            group: name,
+                            ..
+                        }) => {
+                            *controller = root.clone();
+                            *group = name.clone();
+                        }
+                        None => anyhow::bail!("parent is not an orchestrator session"),
+                    }
+                }
+            }
+        }
+        let next = reg.next + 1;
+        let id = format!("{}-{}", self.generation, next);
+        let changed = LifecycleWatch {
+            registry: Arc::downgrade(&self.registry),
+            changed: self.registry_changed.clone(),
+            id: id.clone(),
+        };
+        let session = Arc::new(Session::start(
+            launch,
+            self.active_parsers.clone(),
+            &id,
+            changed,
+        )?);
+        reg.next = next;
         let info = session.info(id.clone());
         reg.sessions.insert(id, session);
+        reg.revision += 1;
+        self.registry_changed.notify_all();
         Ok(info)
     }
+    /// Wait for membership and lifecycle changes; no per-session scans on idle timeout.
+    pub fn registry_snapshot(
+        &self,
+        after: Option<RegistryCursor>,
+        wait_ms: u64,
+    ) -> RegistrySnapshot {
+        let reg = self.registry.lock().unwrap();
+        let (reg, _) = self
+            .registry_changed
+            .wait_timeout_while(reg, Duration::from_millis(wait_ms.min(20_000)), |r| {
+                !r.shutting_down
+                    && after.as_ref().is_some_and(|c| {
+                        c.generation == self.generation && c.revision == r.revision
+                    })
+            })
+            .unwrap();
+        let revision = reg.revision;
+        let cursor = RegistryCursor {
+            generation: self.generation.clone(),
+            revision,
+        };
+        let sessions: Vec<_> = if after.as_ref() == Some(&cursor) {
+            Vec::new()
+        } else {
+            reg.sessions
+                .iter()
+                .map(|(id, session)| (id.clone(), session.clone()))
+                .collect()
+        };
+        drop(reg);
+        RegistrySnapshot {
+            cursor,
+            sessions: sessions.into_iter().map(|(id, s)| s.info(id)).collect(),
+        }
+    }
+
     pub fn list(&self) -> Vec<SessionInfo> {
         let sessions: Vec<_> = self
             .registry
@@ -549,6 +833,39 @@ impl Host {
             .map(|(id, session)| session.info(id))
             .collect()
     }
+    /// Read before sampling a frame. Any intervening input invalidates the sample.
+    pub fn input_epoch(&self, id: &str) -> Result<u64> {
+        Ok(*self.session(id)?.input_epoch.lock().unwrap())
+    }
+
+    /// Check both input and terminal revisions under the same locks as enqueue.
+    pub fn input_if_unchanged(
+        &self,
+        id: &str,
+        epoch: u64,
+        revision: u64,
+        data: &[u8],
+    ) -> Result<bool> {
+        ensure!(data.len() <= MAX_DATA, "input too large");
+        let session = self.session(id)?;
+        let mut current = session.input_epoch.lock().unwrap();
+        let buffer = session.output.0.lock().unwrap();
+        if *current != epoch
+            || buffer.eof
+            || buffer.exit_code.is_some()
+            || session.io_closed.load(Ordering::Acquire)
+            || buffer.terminal.as_ref().map(|t| t.revision()) != Some(revision)
+        {
+            return Ok(false);
+        }
+        session
+            .writer
+            .try_send(InputPacket::Bytes(data.to_vec()))
+            .map_err(|e| anyhow!("PTY input queue: {e}"))?;
+        *current += 1;
+        Ok(true)
+    }
+
     pub fn input(&self, id: &str, data: &[u8]) -> Result<()> {
         ensure!(data.len() <= MAX_DATA, "input too large");
         let session = self.session(id)?;
@@ -556,6 +873,8 @@ impl Host {
             !session.io_closed.load(Ordering::Acquire),
             "PTY output closed"
         );
+        let mut epoch = session.input_epoch.lock().unwrap();
+        *epoch += 1;
         session
             .writer
             .try_send(InputPacket::Bytes(data.to_vec()))
@@ -572,6 +891,8 @@ impl Host {
             .as_deref()
             .and_then(foreground);
         if current == Some(owner) {
+            let mut epoch = session.input_epoch.lock().unwrap();
+            *epoch += 1;
             session
                 .writer
                 .try_send(InputPacket::Mouse {
@@ -675,7 +996,11 @@ impl Host {
     pub fn terminate(&self, id: &str) -> Result<()> {
         let session = self.session(id)?;
         session.terminate()?;
-        self.registry.lock().unwrap().sessions.remove(id);
+        let mut reg = self.registry.lock().unwrap();
+        if reg.sessions.remove(id).is_some() {
+            reg.revision += 1;
+            self.registry_changed.notify_all();
+        }
         Ok(())
     }
 }
@@ -686,3 +1011,38 @@ pub mod client;
 pub mod launcher;
 #[cfg(unix)]
 pub mod unix;
+
+#[cfg(all(test, target_os = "linux"))]
+mod cleanup_tests {
+    use super::*;
+
+    #[test]
+    fn unavailable_handles_do_not_claim_success_or_erase_the_session() {
+        let host = Host::default();
+        let info = host
+            .create(Launch {
+                program: "/bin/sh".into(),
+                args: vec!["-c".into(), "read -r go".into()],
+                env: None,
+                workspace: None,
+                profile_id: None,
+                name: None,
+                is_agent: false,
+                coordination: None,
+                cwd: std::env::temp_dir(),
+                rows: 8,
+                cols: 40,
+            })
+            .unwrap();
+        let session = host.session(&info.id).unwrap();
+        session.process.lock().unwrap().cleanup = process_cleanup::Cleanup::Unverified;
+        assert!(host
+            .terminate(&info.id)
+            .unwrap_err()
+            .to_string()
+            .contains("unverified"));
+        assert_eq!(host.list()[0].id, info.id);
+        assert!(host.request_shutdown().is_err());
+        assert!(host.terminate(&info.id).is_err());
+    }
+}

@@ -3,6 +3,42 @@ use forge_runtime::{Host, Launch};
 use std::time::{Duration, Instant};
 
 #[test]
+fn concurrent_creates_share_the_last_slot() {
+    let host = Host::with_live_limit(|| Ok(1));
+    let barrier = std::sync::Barrier::new(2);
+    let create = || {
+        barrier.wait();
+        host.create(Launch {
+            program: "/bin/sh".into(),
+            args: vec!["-c".into(), "read -r ignored".into()],
+            env: None,
+            workspace: None,
+            profile_id: None,
+            name: None,
+            is_agent: false,
+            coordination: None,
+            cwd: std::env::temp_dir(),
+            rows: 12,
+            cols: 40,
+        })
+    };
+    let results = std::thread::scope(|scope| {
+        let other = scope.spawn(create);
+        [create(), other.join().unwrap()]
+    });
+    for session in host.list() {
+        host.terminate(&session.id).unwrap();
+    }
+    assert_eq!(results.iter().filter(|r| r.is_ok()).count(), 1);
+    assert!(results
+        .into_iter()
+        .find_map(Result::err)
+        .unwrap()
+        .to_string()
+        .contains("limit reached (1)"));
+}
+
+#[test]
 fn completed_archives_do_not_consume_live_session_capacity() {
     let host = Host::default();
     let dir = std::env::temp_dir();
@@ -14,6 +50,7 @@ fn completed_archives_do_not_consume_live_session_capacity() {
         profile_id: None,
         name: None,
         is_agent: false,
+        coordination: None,
         cwd: dir.clone(),
         rows: 12,
         cols: 40,

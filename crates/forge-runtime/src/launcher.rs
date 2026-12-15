@@ -180,7 +180,11 @@ fn lock(directory: &Path) -> Result<Option<File>> {
 
 /// Hidden same-binary entry point. The lock remains open until the socket
 /// has been removed. The lock inode itself is never unlinked.
-pub fn run_host(directory: PathBuf) -> Result<()> {
+pub fn run_host(
+    directory: PathBuf,
+    host: Host,
+    on_listening: impl FnOnce(&Path, Arc<Host>),
+) -> Result<()> {
     ensure!(
         directory.is_absolute() && directory.file_name().is_some_and(|n| n == "runtime"),
         "invalid runtime directory"
@@ -201,7 +205,9 @@ pub fn run_host(directory: PathBuf) -> Result<()> {
         Err(e) => return Err(e.into()),
     }
     let listener = unix::bind(&socket)?;
-    let result = unix::serve(listener, Arc::new(Host::default()));
+    let host = Arc::new(host);
+    on_listening(&endpoint.directory, host.clone());
+    let result = unix::serve(listener, host);
     fs::remove_file(&socket).context("remove runtime socket")?;
     result
 }

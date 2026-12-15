@@ -10,7 +10,7 @@ struct Model {
     scale: f32,
 }
 
-fn encode(rows: &[String]) -> [bool; 8192] {
+pub(super) fn encode(rows: &[String]) -> [bool; 8192] {
     let mut features = [false; 8192];
     for (row, line) in rows.iter().rev().take(16).enumerate() {
         let bytes = &line.as_bytes()[..line.len().min(512)];

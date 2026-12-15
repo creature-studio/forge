@@ -912,6 +912,13 @@ dependencies = [
  "forge-app",
  "forge-config",
  "forge-runtime",
+ "libc",
+ "notify",
+ "serde",
+ "serde_json",
+ "shell-words",
+ "tempfile",
+ "walkdir",
 ]
 
 [[package]]

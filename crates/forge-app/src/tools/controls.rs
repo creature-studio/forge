@@ -165,6 +165,7 @@ impl App {
 
     pub(crate) fn activate_tool_row(&mut self, kind: PanelKind, value: RowValue) {
         match value {
+            RowValue::AgentProfile(id) => self.edit_agent_profile(id),
             RowValue::Command(c) => {
                 // File commands must never target a hidden Files selection.
                 if self.agent_desktop()

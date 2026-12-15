@@ -150,6 +150,8 @@ The executable is produced at `target/release/forge`.
 - [Practical guide: file browsing, Git staging, comparison and limits](https://forge.runs-on.dev/en/guide/)
 - [Engineering: bounded filesystem events in a Rust Git TUI](https://forge.runs-on.dev/en/engineering/git-refresh/)
 - [Detailed usage and developer reference](docs/usage-reference.md)
+- [Skill-driven Agent coordination (experimental)](docs/agent-controller.md)
+- [Add a custom CLI and configure its Leader instructions](docs/orchestrator-skill.md#adding-a-custom-cli)
 - [Releases and self-update](docs/releasing.md)
 - [Themes](docs/themes.md)
 - [Syntax highlighting](docs/syntax-highlighting.md)

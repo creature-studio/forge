@@ -67,6 +67,7 @@ const AGENT_COMMANDS: &[(&str, &str)] = &[
     ("gemini", "Gemini CLI"),
     ("grok", "Grok"),
     ("grok-build", "Grok Build"),
+    ("droid", "Droid"),
 ];
 
 /// Identify the explicitly launched executable, never its mutable OSC title.
@@ -102,7 +103,7 @@ pub(crate) fn agent_profiles() -> Vec<ShellProfile> {
         .collect()
 }
 
-fn find_exe(name: &str) -> Option<PathBuf> {
+pub(crate) fn find_exe(name: &str) -> Option<PathBuf> {
     let path = Path::new(name);
     if path.is_absolute() {
         return executable(path).then(|| path.to_path_buf());
@@ -199,7 +200,7 @@ pub(crate) fn prompt_template(
         args.clone()
     } else {
         match agent_name(&profile.command)? {
-            "Codex" | "Claude Code" | "Grok" => vec!["{prompt}".into()],
+            "Codex" | "Claude Code" | "Grok" | "Droid" => vec!["{prompt}".into()],
             "Gemini CLI" => vec!["--prompt-interactive".into(), "{prompt}".into()],
             "OpenCode" => vec!["--prompt".into(), "{prompt}".into()],
             _ => return None,
@@ -256,6 +257,8 @@ mod tests {
         assert_eq!(agent_name(Path::new("gemini.cmd")), Some("Gemini CLI"));
         assert_eq!(agent_name(Path::new("grok")), Some("Grok"));
         assert_eq!(agent_name(Path::new("grok-build.exe")), Some("Grok Build"));
+        assert_eq!(agent_name(Path::new("/usr/local/bin/droid")), Some("Droid"));
+        assert_eq!(agent_name(Path::new("droid.exe")), Some("Droid"));
         assert_eq!(agent_name(Path::new("bash")), None);
         let agent = ShellProfile::new("agent:codex", "Codex", PathBuf::from("codex"), &[]);
         let shell = ShellProfile::new("shell", "Shell", PathBuf::from("bash"), &[]);
@@ -317,6 +320,7 @@ mod tests {
             ("codex", None),
             ("claude", None),
             ("grok", None),
+            ("droid", None),
             ("gemini", Some("--prompt-interactive")),
             ("opencode", Some("--prompt")),
         ] {

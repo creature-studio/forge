@@ -208,11 +208,16 @@ pub(super) fn draw_workspace_tab_strip(
         used -= u32::from(tab_width(&group.items[start]));
         start += 1;
     }
-    let normal = Style::default().fg(p.fg_dim).bg(p.bg);
+    let strip_bg = super::mix_surface(p.bg, p.surface, 44);
+    frame.buffer_mut().set_style(
+        Rect::new(area.x, area.y, area.width, 1),
+        Style::default().bg(strip_bg),
+    );
+    let normal = Style::default().fg(p.fg_dim).bg(strip_bg);
     let hover = Style::default().fg(p.on_accent).bg(p.selection);
     let active_style = Style::default()
         .fg(p.accent)
-        .bg(p.selection)
+        .bg(p.bg)
         .add_modifier(Modifier::BOLD);
     let mut x = area.x;
     let limit = area.x + available;

@@ -35,7 +35,7 @@ with tempfile.TemporaryDirectory(prefix="forge-home-") as temp:
             time.sleep(.08)
         else:
             raise AssertionError("Forge startup")
-        tm("send-keys", "-t", "ui", "q")
+        tm("send-keys", "-t", "ui", "C-q", "Enter")
         for _ in range(100):
             if tm("has-session", "-t", "ui", check=False).returncode:
                 return

@@ -26,8 +26,20 @@ pub(super) fn draw_agent_sidebar(frame: &mut Frame<'_>, area: Rect, model: &mut 
     if area.width < 2 || area.height == 0 {
         return;
     }
-    let body = Rect::new(area.x, area.y, area.width - 1, area.height);
-    let divider = Rect::new(body.right(), area.y, 1, area.height);
+    let outer = Rect::new(area.x, area.y, area.width - 1, area.height);
+    let divider = Rect::new(outer.right(), area.y, 1, area.height);
+    // Keep a consistent inset at normal widths, without stealing space from
+    // the compact sidebar. The splitter itself stays at the pane edge.
+    let inset = u16::from(outer.width >= 24);
+    let body = Rect::new(
+        outer.x + inset,
+        outer.y,
+        outer.width.saturating_sub(inset * 2),
+        outer.height,
+    );
+    frame
+        .buffer_mut()
+        .set_style(outer, Style::default().bg(p.bg));
     model.layout_state.geometry.sidebar_divider = divider;
     Splitter::draw(
         frame,
@@ -40,22 +52,41 @@ pub(super) fn draw_agent_sidebar(frame: &mut Frame<'_>, area: Rect, model: &mut 
         p.border,
         p.accent,
     );
+    use unicode_width::UnicodeWidthStr;
     let normal = Style::default().fg(p.fg_dim).bg(p.bg);
+    let heading_bg = super::mix_surface(p.bg, p.surface, 28);
     let hover_bg = agent_hover_surface(p);
     let hover = Style::default().fg(p.fg).bg(hover_bg);
+    // Action surfaces must stand apart from the sidebar even in the black
+    // theme, whose panel surface is almost identical to its background.
+    let secondary = normal.fg(p.fg).bg(super::mix_surface(p.bg, p.fg, 22));
+    let primary = normal
+        .fg(p.fg)
+        .bg(super::mix_surface(p.bg, p.accent, 36))
+        .add_modifier(Modifier::BOLD);
+    let button_hover = normal.fg(p.fg).bg(super::mix_surface(p.bg, p.accent, 48));
+    let close_button_style = Style::default()
+        .fg(p.error)
+        .bg(super::mix_surface(p.bg, p.error, 18))
+        .add_modifier(Modifier::BOLD);
+    let close_button_hover = Style::default()
+        .fg(p.error)
+        .bg(super::mix_surface(p.bg, p.error, 36))
+        .add_modifier(Modifier::BOLD);
     let count = model.agent_session_ids().len();
     let row = |y: u16| Rect::new(body.x, body.y + y, body.width, 1);
     let mut y = 0u16;
-    let header = if body.width >= 24 {
+    let header = if body.width >= 22 {
         format!(" AGENT SESSIONS {count}")
     } else {
         " AGENT SESSIONS".into()
     };
     let find_width = if body.width >= 20 { 5 } else { 0 };
     let header_area = Rect::new(body.x, body.y, body.width.saturating_sub(find_width), 1);
+    frame.buffer_mut().set_style(row(0), normal.bg(heading_bg));
     frame.render_widget(
         Paragraph::new(fit_label(&header, header_area.width as usize, false))
-            .style(normal.fg(p.fg).add_modifier(Modifier::BOLD)),
+            .style(normal.bg(heading_bg).fg(p.fg).add_modifier(Modifier::BOLD)),
         header_area,
     );
     if find_width > 0 {
@@ -64,82 +95,156 @@ pub(super) fn draw_agent_sidebar(frame: &mut Frame<'_>, area: Rect, model: &mut 
             Rect::new(body.right() - find_width, body.y, find_width, 1),
             AgentAction::Goto,
             " Find",
-            normal,
-            hover,
+            secondary,
+            button_hover,
         );
     }
     y += 1;
-    // Two equally weighted launch controls, not two command-like links.
-    // The minimum production sidebar is 20 cells excluding the splitter.
-    if y < body.height {
-        if body.width >= 20 {
-            let left = body.width.saturating_sub(3) / 2;
-            let right = body.width.saturating_sub(3) - left;
-            let button = Style::default().fg(p.fg).bg(hover_bg);
-            let button_hover = Style::default()
-                .fg(p.fg)
-                .bg(p.selection)
-                .add_modifier(Modifier::BOLD);
-            for (x, w, action, label) in [
-                (body.x + 1, left, AgentAction::NewAgent, "+ Agent"),
-                (body.x + 2 + left, right, AgentAction::NewShell, "+ Shell"),
-            ] {
-                let w = w.min(body.right().saturating_sub(x));
-                let r = Rect::new(x, body.y + y, w, 1);
-                let label = format!("{:^width$}", label, width = w as usize);
-                model
-                    .agent_hits
-                    .draw_text(frame, r, action, &label, button, button_hover);
-                if w >= 7 {
-                    let x = r.x + (w - 7) / 2;
-                    frame.buffer_mut()[(x, r.y)].set_fg(p.accent);
-                }
-            }
-            y += 1;
+    // One column geometry for both rows. An odd spare cell stays at the
+    // edge rather than producing unequal buttons or a shifting divider.
+    if body.width >= 20 {
+        let column = (body.width.saturating_sub(3)) / 2;
+        let left = body.x + 1;
+        let right = left + column + 1;
+        let orchestrator = if column >= 15 {
+            "+ Orchestrator"
         } else {
-            for (action, label) in [
-                (AgentAction::NewAgent, " + Agent"),
-                (AgentAction::NewShell, " + Shell"),
-            ] {
-                if y >= body.height {
-                    break;
-                }
-                model
-                    .agent_hits
-                    .draw_text(frame, row(y), action, label, normal.fg(p.fg), hover);
+            "+ Orch."
+        };
+        for (index, pair) in [
+            [
+                (AgentAction::NewAgent, "+ Agent", primary),
+                (AgentAction::NewShell, "+ Shell", secondary),
+            ],
+            [
+                (AgentAction::NewOrchestrator, orchestrator, secondary),
+                (AgentAction::NewGroup, "+ Group", secondary),
+            ],
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            if index > 0 && body.height >= 20 {
                 y += 1;
             }
+            if y >= body.height {
+                break;
+            }
+            for (x, (action, label, idle)) in [left, right].into_iter().zip(pair) {
+                let r = Rect::new(x, body.y + y, column, 1);
+                let label = format!(
+                    " {label:<width$}",
+                    width = column.saturating_sub(1) as usize
+                );
+                model
+                    .agent_hits
+                    .draw_text(frame, r, action, &label, idle, button_hover);
+            }
+            y += 1;
         }
-    }
-    if body.height >= 12 {
-        if y < body.height {
+    } else {
+        for (action, label) in [
+            (AgentAction::NewAgent, " + Agent"),
+            (AgentAction::NewShell, " + Shell"),
+            (AgentAction::NewOrchestrator, " + Orchestrator"),
+            (AgentAction::NewGroup, " + Group"),
+        ] {
+            if y >= body.height.saturating_sub(3) {
+                break;
+            }
             model.agent_hits.draw_text(
                 frame,
                 row(y),
-                AgentAction::NewGroup,
-                " + Group",
-                normal,
-                hover,
-            );
-        }
-        y += 1;
-        if y < body.height {
-            // Inset section rule leaves a little breathing room.
-            let r = Rect::new(body.x + 1, body.y + y, body.width.saturating_sub(2), 1);
-            frame.render_widget(
-                Paragraph::new("─".repeat(r.width as usize)).style(normal.fg(p.border)),
-                r,
+                action,
+                &fit_label(label, body.width as usize, false),
+                if action == AgentAction::NewAgent {
+                    primary
+                } else {
+                    secondary
+                },
+                button_hover,
             );
             y += 1;
         }
+    }
+    if y < body.height.saturating_sub(5) {
+        let r = Rect::new(body.x + 1, body.y + y, body.width.saturating_sub(2), 1);
+        frame.render_widget(
+            Paragraph::new("─".repeat(r.width as usize)).style(normal.fg(p.border)),
+            r,
+        );
+        y += 1;
     }
     let active = model.terminals.active.as_ref().map(|t| t.id);
     model.acknowledge_agent_badges();
     // Flat presentation rows with group headers. Keep the viewport bounded
     // and make all sessions reachable even when the sidebar is short.
     let mut rows: Vec<(AgentAction, String, bool, bool, bool, Status)> = Vec::new();
-    use terminal_sessions::SidebarBlock;
+    // Metadata belongs to the primary row, not to the title string. Keeping
+    // it separate preserves Unicode clipping and a stable menu hit region.
+    let mut right_labels = std::collections::HashMap::<(bool, u64), String>::new();
+    let main_width = body
+        .width
+        .saturating_sub(if body.width >= 15 { 3 } else { 0 }) as usize;
+    use terminal_sessions::{DormantKind, SidebarBlock};
     let root = terminal_sessions::TerminalSessions::root_key(model.files.root());
+    fn push_dormant_rows(
+        rows: &mut Vec<(AgentAction, String, bool, bool, bool, Status)>,
+        index: usize,
+        tab: &embedded_terminal::RestorableTab,
+        kind: DormantKind,
+        grouped: bool,
+    ) {
+        let title: String = tab
+            .session_alias
+            .as_deref()
+            .unwrap_or(&tab.label)
+            .chars()
+            .filter(|c| !c.is_control())
+            .collect();
+        let label = match kind {
+            DormantKind::Background => "Running in background",
+            DormantKind::Finishing => "Finishing",
+            DormantKind::Unverified => "Status unknown",
+            DormantKind::Archive => "Read-only output",
+            DormantKind::Launch => "Launch again · new process",
+            DormantKind::Stale => return,
+        };
+        let indent = if grouped { "   " } else { " " };
+        let action = AgentAction::Saved(index);
+        rows.push((
+            action,
+            format!("{indent}{title}"),
+            false,
+            false,
+            false,
+            Status::Unknown,
+        ));
+        rows.push((
+            action,
+            format!("{indent}{label}"),
+            false,
+            false,
+            true,
+            Status::Unknown,
+        ));
+    }
+    let saved = model.terminals.saved_tabs(&root);
+    let kinds: Vec<_> = saved
+        .iter()
+        .map(|tab| model.terminals.dormant_kind(&root, tab))
+        .collect();
+    let in_place = |i: usize| {
+        matches!(
+            kinds.get(i),
+            Some(DormantKind::Background | DormantKind::Finishing | DormantKind::Unverified)
+        )
+    };
+    let entry_for = |block| match block {
+        SidebarBlock::Session(id) => Some(AgentAction::Select(id)),
+        SidebarBlock::Saved(i) if in_place(i) => Some(AgentAction::Saved(i)),
+        _ => None,
+    };
     let mut entries = Vec::new();
     for block in model.terminals.sidebar_blocks(&root) {
         match block {
@@ -153,14 +258,13 @@ pub(super) fn draw_agent_sidebar(frame: &mut Frame<'_>, area: Rect, model: &mut 
                     entries.extend(
                         model
                             .terminals
-                            .group_members(&root, id)
+                            .member_blocks(&root, id)
                             .into_iter()
-                            .map(AgentAction::Select),
+                            .filter_map(entry_for),
                     );
                 }
             }
-            SidebarBlock::Session(id) => entries.push(AgentAction::Select(id)),
-            SidebarBlock::Saved(_) => {}
+            block => entries.extend(entry_for(block)),
         }
     }
     for entry in entries {
@@ -169,9 +273,24 @@ pub(super) fn draw_agent_sidebar(frame: &mut Frame<'_>, area: Rect, model: &mut 
                 continue;
             };
             let members = model.terminals.group_members(&root, id);
+            let total = model
+                .terminals
+                .member_blocks(&root, id)
+                .into_iter()
+                .filter_map(entry_for)
+                .count();
             let mut counts = [0usize; 4];
+            let mut pending = 0;
             for member in &members {
                 if let Some(t) = model.terminals.get(*member) {
+                    if let Some(owner) = t.persistent_id() {
+                        pending += model
+                            .desktop
+                            .reports
+                            .iter()
+                            .filter(|r| r.controller == owner)
+                            .count();
+                    }
                     if t.disconnected() {
                         counts[0] += 1;
                         continue;
@@ -185,7 +304,9 @@ pub(super) fn draw_agent_sidebar(frame: &mut Frame<'_>, area: Rect, model: &mut 
                     }
                 }
             }
-            let (summary, status) = if counts[0] > 0 {
+            let (summary, status) = if pending > 0 && group.collapsed {
+                (format!(" !{pending}"), Status::Blocked)
+            } else if counts[0] > 0 {
                 (format!(" !{}", counts[0]), Status::Blocked)
             } else if counts[3] > 0 {
                 (format!(" ×{}", counts[3]), Status::Failed)
@@ -196,21 +317,32 @@ pub(super) fn draw_agent_sidebar(frame: &mut Frame<'_>, area: Rect, model: &mut 
             } else {
                 (String::new(), Status::Unknown)
             };
-            let marker = if members.is_empty() {
+            let marker = if total == 0 {
                 "▹"
             } else if group.collapsed {
                 "▸"
             } else {
                 "▾"
             };
-            rows.push((
-                entry,
-                format!(" {marker} {} ({}){summary}", group.name, members.len()),
-                false,
-                false,
-                false,
-                status,
-            ));
+            // Spacers participate in viewport accounting but have no hit target.
+            if total > 0 && body.height >= 20 && !rows.is_empty() {
+                rows.push((entry, String::new(), false, false, false, Status::Unknown));
+            }
+            let title = format!(" {marker} {}", group.name);
+            let label = if total == 0 {
+                title
+            } else if body.width >= 24 {
+                right_labels.insert((true, id), format!("{total}{summary}"));
+                title
+            } else {
+                format!("{title} ({total}){summary}")
+            };
+            rows.push((entry, label, total == 0, false, false, status));
+            continue;
+        }
+        if let AgentAction::Saved(i) = entry {
+            let tab = &saved[i];
+            push_dormant_rows(&mut rows, i, tab, kinds[i], tab.sidebar_group.is_some());
             continue;
         }
         let AgentAction::Select(id) = entry else {
@@ -220,6 +352,24 @@ pub(super) fn draw_agent_sidebar(frame: &mut Frame<'_>, area: Rect, model: &mut 
             continue;
         };
         let (ended, unread, status, disconnected) = App::agent_session_badge(term);
+        let report = term.persistent_id().and_then(|session| {
+            let pending = model
+                .desktop
+                .reports
+                .iter()
+                .filter(|r| r.controller == session)
+                .count();
+            if pending > 0 {
+                Some(format!("{pending} pending"))
+            } else {
+                model
+                    .desktop
+                    .reports
+                    .iter()
+                    .find(|r| r.worker == session)
+                    .map(|r| format!("{} · {}", r.label, r.task))
+            }
+        });
         let title = model
             .desktop
             .agent_titles
@@ -227,7 +377,7 @@ pub(super) fn draw_agent_sidebar(frame: &mut Frame<'_>, area: Rect, model: &mut 
             .cloned()
             .unwrap_or_else(|| term.display_title());
         let grouped = term.sidebar_group.is_some();
-        let marker = if disconnected {
+        let marker = if disconnected || report.is_some() {
             "!"
         } else if ended {
             "×"
@@ -241,11 +391,33 @@ pub(super) fn draw_agent_sidebar(frame: &mut Frame<'_>, area: Rect, model: &mut 
                 _ => "•",
             }
         };
-        let display = title.as_str();
+        // The group already carries its name. For a controller whose
+        // default alias repeats it, show role + native client instead.
+        let repeats_group =
+            term.is_controller && term.sidebar_group.as_deref() == Some(title.as_str());
+        let display = if repeats_group {
+            format!("Lead · {}", term.name)
+        } else {
+            title
+        };
         let indent = if grouped { "  " } else { "" };
+        let main_label = format!("{indent} {marker} {display}");
+        let state = status.label();
+        // Keep room for both neural predictions on the detail row.
+        let hint = term.agent_shadow_hint();
+        let neural = hint.is_some() && crate::agent_shadow::mode().is_ml();
+        let title_space = main_width.saturating_sub(state.width() + 2);
+        let status_on_main = !disconnected
+            && (term.is_agent() || term.is_controller)
+            && ((neural && body.width >= 20 && title_space >= 7)
+                || (body.width >= 24 && main_label.width() <= title_space)
+                || (body.width >= 29 && title_space >= 16));
+        if status_on_main {
+            right_labels.insert((false, id), state.to_owned());
+        }
         rows.push((
             AgentAction::Select(id),
-            format!("{indent} {marker} {display}"),
+            main_label,
             ended,
             unread,
             false,
@@ -262,14 +434,42 @@ pub(super) fn draw_agent_sidebar(frame: &mut Frame<'_>, area: Rect, model: &mut 
         };
         let identity = if disconnected {
             "Disconnected · Reconnect".to_owned()
+        } else if status_on_main {
+            if repeats_group || display == term.name {
+                String::new()
+            } else if term.is_controller {
+                format!("Lead · {identity}")
+            } else {
+                identity.to_owned()
+            }
+        } else if repeats_group {
+            status.label().to_owned()
+        } else if term.is_controller {
+            format!("Lead · {identity} · {}", status.label())
+        } else if term.is_agent() && display == term.name {
+            status.label().to_owned()
         } else if term.is_agent() {
             format!("{identity} · {}", status.label())
         } else {
             identity.to_owned()
         };
+        // In the explicitly enabled experiment the primary badge is unchanged.
+        // On narrow layouts keep the rule and ML opinion next to each other.
+        let identity = if let Some(hint) = hint {
+            if status_on_main {
+                hint
+            } else {
+                format!("{} · {hint}", status.label())
+            }
+        } else {
+            identity
+        };
+        let identity = report.unwrap_or(identity);
         // The second row is useful for actual agents and titled sessions, not
         // for every ordinary shell. Keep simple shells compact.
-        if disconnected || term.is_agent() || display != term.name {
+        if !identity.is_empty()
+            && (disconnected || term.is_agent() || term.is_controller || display != term.name)
+        {
             rows.push((
                 AgentAction::Select(id),
                 format!("{indent}   {identity}"),
@@ -280,58 +480,28 @@ pub(super) fn draw_agent_sidebar(frame: &mut Frame<'_>, area: Rect, model: &mut 
             ));
         }
     }
-    // Saved records share the scrollable viewport, without altering the
-    // order of attached sessions or user groups. A runtime ID is a reconnect
-    // candidate, not proof the daemon process is currently alive.
-    let saved = model.terminals.saved_tabs(model.files.root());
-    if !saved.is_empty() {
+    let recent: Vec<_> = kinds
+        .iter()
+        .enumerate()
+        .filter(|(_, kind)| matches!(kind, DormantKind::Archive))
+        .collect();
+    if !recent.is_empty() {
+        let marker = if model.desktop.saved_collapsed {
+            "▸"
+        } else {
+            "▾"
+        };
         rows.push((
             AgentAction::SavedHeader,
-            format!(
-                " {} SAVED ({})",
-                if model.desktop.saved_collapsed {
-                    "▸"
-                } else {
-                    "▾"
-                },
-                saved.len()
-            ),
+            format!(" {marker} Recent ({})", recent.len()),
             false,
             false,
             false,
             Status::Unknown,
         ));
         if !model.desktop.saved_collapsed {
-            for (index, tab) in saved.iter().enumerate() {
-                let title = tab.session_alias.as_deref().unwrap_or(&tab.label);
-                let title: String = title.chars().filter(|c| !c.is_control()).collect();
-                let action = if tab.runtime_id.is_some() {
-                    "Reattach"
-                } else {
-                    "Relaunch"
-                };
-                rows.push((
-                    AgentAction::Saved(index),
-                    format!("   {title}"),
-                    false,
-                    false,
-                    false,
-                    Status::Unknown,
-                ));
-                rows.push((
-                    AgentAction::Saved(index),
-                    format!(
-                        "   {action}{}",
-                        tab.sidebar_group
-                            .as_ref()
-                            .map(|g| format!(" · {g}"))
-                            .unwrap_or_default()
-                    ),
-                    false,
-                    false,
-                    true,
-                    Status::Unknown,
-                ));
+            for (i, kind) in recent {
+                push_dormant_rows(&mut rows, i, &saved[i], *kind, true);
             }
         }
     }
@@ -351,7 +521,7 @@ pub(super) fn draw_agent_sidebar(frame: &mut Frame<'_>, area: Rect, model: &mut 
         model.desktop.agent_reveal_selection = false;
     }
     model.desktop.agent_list_area =
-        Rect::new(body.x, body.y + y, body.width, limit.saturating_sub(y));
+        Rect::new(outer.x, body.y + y, outer.width, limit.saturating_sub(y));
     let offset = model.desktop.agent_list_offset;
     let visible_rows = rows.iter().skip(offset).take(capacity);
     let hovered_session = visible_rows
@@ -366,12 +536,16 @@ pub(super) fn draw_agent_sidebar(frame: &mut Frame<'_>, area: Rect, model: &mut 
     let pointer = model.scrollbar_pointer;
     let modal = model.modal_open();
     for (action, label, ended, unread, detail, status) in visible_rows {
+        if label.is_empty() {
+            y += 1;
+            continue;
+        }
         if matches!(action, AgentAction::SavedHeader | AgentAction::Saved(_)) {
             let r = row(y);
             let style = if matches!(action, AgentAction::SavedHeader) {
                 normal.add_modifier(Modifier::BOLD)
             } else if *detail {
-                normal.fg(p.accent)
+                normal
             } else {
                 normal.fg(p.fg)
             };
@@ -388,6 +562,8 @@ pub(super) fn draw_agent_sidebar(frame: &mut Frame<'_>, area: Rect, model: &mut 
             continue;
         }
         let group = matches!(action, AgentAction::Group(_));
+        let grouped_session = matches!(action, AgentAction::Select(id)
+            if model.terminals.get(*id).is_some_and(|t| t.sidebar_group.is_some()));
         let selected = matches!(action, AgentAction::Select(id) if Some(*id)==active)
             || matches!(action,AgentAction::Group(id) if model.terminals.group(&root,*id).is_some_and(|g|g.collapsed) && active.and_then(|a|model.terminals.session_group_id(&root,a))==Some(*id));
         let full = row(y);
@@ -408,7 +584,10 @@ pub(super) fn draw_agent_sidebar(frame: &mut Frame<'_>, area: Rect, model: &mut 
                 .bg(p.selection)
                 .fg(if *detail { p.fg_dim } else { p.fg });
         }
-        if group || (selected && !detail) {
+        if group && !selected {
+            style = style.bg(heading_bg);
+        }
+        if (group && !ended) || (selected && !detail) {
             style = style.add_modifier(Modifier::BOLD);
         }
         if session_hovered && !selected {
@@ -430,11 +609,54 @@ pub(super) fn draw_agent_sidebar(frame: &mut Frame<'_>, area: Rect, model: &mut 
             _ if *unread => p.accent,
             _ => p.fg_dim,
         };
-        let menu = !*detail && body.width >= 15 && (group || selected || session_hovered);
+        let menu = !*detail && body.width >= 15 && (selected || session_hovered);
+        let close_button = menu && body.width >= 32 && matches!(action, AgentAction::Select(_));
         // Reserve stable space so hovering does not shift/truncate the title.
-        let reserved = if !*detail && body.width >= 15 { 3 } else { 0 };
+        // Primary session rows reserve both actions; group rows reserve only the menu.
+        let reserved = if !*detail && body.width >= 15 {
+            if body.width >= 32 && matches!(action, AgentAction::Select(_)) {
+                6
+            } else {
+                3
+            }
+        } else {
+            0
+        };
         let label_area = Rect::new(full.x, full.y, full.width.saturating_sub(reserved), 1);
-        let label = fit_label(label, label_area.width as usize, false);
+        let status_label = status.label();
+        let primary_right = if !*detail {
+            match action {
+                AgentAction::Select(id) => right_labels.get(&(false, *id)).map(String::as_str),
+                AgentAction::Group(id) => right_labels.get(&(true, *id)).map(String::as_str),
+                _ => None,
+            }
+        } else {
+            None
+        };
+        let fallback_status = *detail
+            && !group
+            && body.width >= 24
+            && (label.trim() == status_label || label.ends_with(&format!(" · {status_label}")));
+        let right_status = primary_right.or(fallback_status.then_some(status_label));
+        let label = if let Some(state) = right_status {
+            let prefix = if primary_right.is_some() {
+                label.as_str()
+            } else {
+                label
+                    .strip_suffix(state)
+                    .unwrap_or(label)
+                    .trim_end_matches(" · ")
+            };
+            let available = (label_area.width as usize).saturating_sub(state.width() + 2);
+            let mut line = fit_label(prefix.trim_end(), available, false);
+            let gap = (label_area.width as usize).saturating_sub(line.width() + state.width() + 1);
+            line.push_str(&" ".repeat(gap));
+            line.push_str(state);
+            line.push(' ');
+            line
+        } else {
+            fit_label(label, label_area.width as usize, false)
+        };
         model.agent_hits.draw_text(
             frame,
             if menu { label_area } else { full },
@@ -445,9 +667,32 @@ pub(super) fn draw_agent_sidebar(frame: &mut Frame<'_>, area: Rect, model: &mut 
         );
         if label_area.width > 0 {
             let buffer = frame.buffer_mut();
-            // The first cell is a stable selection rail, independent of hover.
+            // Use the reserved cell's background so the rail spans the full
+            // line height, even when the terminal font leaves interline gaps.
             if selected {
-                buffer[(full.x, full.y)].set_symbol("▎").set_fg(p.accent);
+                buffer[(full.x, full.y)]
+                    .set_symbol(" ")
+                    .set_bg(super::mix_surface(p.selection, p.accent, 70));
+            }
+            if let Some(state) = right_status {
+                let end = label_area.right().saturating_sub(1);
+                for x in end.saturating_sub(state.width() as u16)..end {
+                    let color = match status {
+                        Status::Working | Status::Done => p.success,
+                        Status::Blocked => p.warning,
+                        Status::Failed => p.error,
+                        _ => p.fg_dim,
+                    };
+                    buffer[(x, full.y)].set_fg(color);
+                }
+            }
+            // The grouped title and its optional metadata already reserve
+            // this indentation cell. Paint the guide without moving text
+            // or adding another interactive target.
+            if grouped_session && label_area.width >= 4 {
+                buffer[(full.x + 1, full.y)]
+                    .set_symbol("│")
+                    .set_fg(p.border);
             }
             if !*detail && !group {
                 let marker = if label.starts_with("   ") { 3 } else { 1 };
@@ -461,7 +706,10 @@ pub(super) fn draw_agent_sidebar(frame: &mut Frame<'_>, area: Rect, model: &mut 
                 AgentAction::Group(id) | AgentAction::Select(id) => *id,
                 _ => unreachable!(),
             };
-            let r = Rect::new(full.right() - 3, full.y, 3, 1);
+            let menu_x = full
+                .right()
+                .saturating_sub(if close_button { 6 } else { 3 });
+            let r = Rect::new(menu_x, full.y, 3, 1);
             let menu_style = style.fg(p.fg_dim).remove_modifier(Modifier::UNDERLINED);
             model.agent_hits.draw_text(
                 frame,
@@ -473,6 +721,20 @@ pub(super) fn draw_agent_sidebar(frame: &mut Frame<'_>, area: Rect, model: &mut 
                     .fg(p.accent)
                     .bg(p.selection)
                     .add_modifier(Modifier::BOLD),
+            );
+        }
+        if close_button {
+            let AgentAction::Select(id) = action else {
+                unreachable!();
+            };
+            let r = Rect::new(full.right().saturating_sub(3), full.y, 3, 1);
+            model.agent_hits.draw_text(
+                frame,
+                r,
+                AgentAction::Close(*id),
+                " × ",
+                close_button_style,
+                close_button_hover,
             );
         }
         y += 1;

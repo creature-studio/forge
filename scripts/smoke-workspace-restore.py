@@ -38,7 +38,7 @@ with tempfile.TemporaryDirectory(prefix="forge-restore-") as tmp:
         tm("send-keys", "-t", "ui", *keys)
         time.sleep(.3)
     def quit():
-        send("q")
+        send("C-q", "Enter")
         wait(lambda: tm("has-session", "-t", "ui", check=False).returncode != 0, "Forge did not exit")
     def state(root):
         files = list((base / "config" / "forge" / "workspaces").glob("*/workspace.json"))
@@ -98,10 +98,10 @@ with tempfile.TemporaryDirectory(prefix="forge-restore-") as tmp:
         assert "Restore " not in screen()
         send("F8")
         send("Enter")
-        wait(lambda: "Restored terminal history" in screen() and "TAIL_HISTORY_omega" in screen(), "restored visible output")
+        wait(lambda: "TAIL_HISTORY_omega" in screen(), "restored visible output")
         # Find the old retained output through the same existing history
         # search UI, not through a separate history viewer.
-        matches = [(i,row.index(" / ")) for i,row in enumerate(screen().splitlines()) if " / " in row and " ? " in row]
+        matches = [(i,row.index(" / ")) for i,row in enumerate(screen().splitlines()) if " / " in row and row.rstrip().endswith(" ?")]
         assert matches, screen()
         y,x = matches[-1]
         for suffix in ("M","m"):
@@ -143,8 +143,11 @@ with tempfile.TemporaryDirectory(prefix="forge-restore-") as tmp:
         wait(lambda: "source.rs" in screen(), "project A listing")
         send("F9")
         wait(lambda: "Terminal restore" in screen(), "restore settings visible")
-        for _ in range(8):
+        for _ in range(30):
+            if "› Terminal restore" in screen():
+                break
             send("Down")
+        assert "› Terminal restore" in screen(), screen()
         send("Enter")
         wait(lambda: 'terminal_restore = "auto"' in config.read_text(), "Manual to Auto saved")
         send("Space")

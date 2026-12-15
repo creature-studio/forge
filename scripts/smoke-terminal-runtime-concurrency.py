@@ -37,7 +37,7 @@ def follow(path, sid):
     sock = socket.socket(socket.AF_UNIX)
     sock.settimeout(10)
     sock.connect(str(path))
-    hdr = json.dumps({"version":1,"body_len":0,"message":{"Follow":{"id":sid,"after":0}}}).encode()
+    hdr = json.dumps({"version":helpers["VERSION"],"body_len":0,"message":{"Follow":{"id":sid,"after":0}}}).encode()
     sock.sendall(struct.pack(">I",len(hdr))+hdr)
     return sock
 
@@ -47,6 +47,7 @@ def until(sock, expected, cursor=0):
     while expected not in data:
         assert time.monotonic() < end, (expected, len(data))
         frame = json.loads(receive(sock,struct.unpack(">I",receive(sock,4))[0]))
+        assert frame["version"] == helpers["VERSION"]
         part = receive(sock, frame["body_len"])
         info = frame["message"]["Raw"]
         assert info["kind"] not in ("Gap","Eof"), info

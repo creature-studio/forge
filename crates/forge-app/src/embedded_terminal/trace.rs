@@ -31,12 +31,30 @@ impl Trace {
         cols: u16,
         rows: u16,
     ) -> Option<Self> {
-        let selector = std::env::var("FORGE_PTY_TRACE").ok()?;
         let profile = profile?;
         let command = profile.command.file_name()?.to_str()?;
-        if selector.is_empty() || (selector != profile.id && selector != command) {
+        Self::open_for(Some(profile.id.as_str()), Some(command), cols, rows)
+    }
+
+    pub(super) fn open_for(
+        profile_id: Option<&str>,
+        command: Option<&str>,
+        cols: u16,
+        rows: u16,
+    ) -> Option<Self> {
+        let selector = std::env::var("FORGE_PTY_TRACE").ok()?;
+        if selector.is_empty() {
             return None;
         }
+        let short_id = profile_id.and_then(|id| id.strip_prefix("agent:"));
+        let matched = selector == "*"
+            || profile_id.is_some_and(|id| selector == id)
+            || short_id.is_some_and(|id| selector == id)
+            || command.is_some_and(|cmd| selector == cmd);
+        if !matched {
+            return None;
+        }
+        let label = profile_id.or(command).unwrap_or("terminal");
         let temp = tempfile::Builder::new()
             .prefix("forge-pty-")
             .suffix(".jsonl")
@@ -89,7 +107,7 @@ impl Trace {
             closed,
             last_render: Arc::new(Mutex::new(None)),
         };
-        trace.event(json!({"kind":"start","version":1,"pid":std::process::id(),"profile":profile.id,"cols":cols,"rows":rows}));
+        trace.event(json!({"kind":"start","version":1,"pid":std::process::id(),"profile":label,"cols":cols,"rows":rows}));
         Some(trace)
     }
 

@@ -8,6 +8,106 @@ Git status is a required domain consequence, not itself a design defect.
 
 ## Functional requirements and design parameters
 
+The CLI shares a bounded readiness check across `agent start` (no assignment),
+`run` (new assignment) and `resume` (original controller and child only).
+The session launcher owns profile and parent validation. Agent awareness
+recognizes the composer and interaction panels. Runtime frames include OSC
+7501 state at the same revision. Busy, blocked or error signals veto automated
+input for dispatch and wake. An idle signal alone cannot enable delivery.
+New Workers must have no input. Explicit resume samples a new input epoch
+after manual intervention. The Runtime checks the revision and epoch
+under its enqueue locks. A changed screen can delay or prevent submission,
+but cannot authorize input or alter an existing draft. The tracked task ledger
+owns cancellation, submission intent and receipt recovery. A negative guard
+receipt means no enqueue. A lost receipt remains uncertain. Creation and
+task registration are separate operations, so inspect sessions after an
+ambiguous launch. No journal lock spans a Runtime call.
+
+Custom Agent registration belongs to the terminal profile registry. The
+wizard checks executable availability without running it. Config updates
+compare the edited profile against disk and replace the file atomically.
+The App drops cached discovery and pending results after a successful save.
+Running terminals keep their original identity and launch arguments.
+
+Leader instruction loading belongs to `orchestrator_launch`. Only an explicit
+controller launch reads `leader_args` and expands the role into a single
+argument. Manual mode sends no terminal input. Ordinary and Worker launches
+keep the base arguments. The custom Leader PTY test in
+`scripts/smoke-orchestrator.py` checks profile discovery, argument boundaries
+and survival of a running controller after profile removal.
+
+Worker feedback has two independent outputs. The runtime advertises reminder
+support in HostInfo while the pump is alive. Dispatch with `--wake` requires
+that capability before task registration or terminal input.
+The sidebar reads a workspace-scoped projection of recorded unread reports
+on a blocking worker, checking the workspace again
+before applying it. Session IDs bind each notice to its original owner.
+The projection does not deliver PTY input, collect file reports or advance
+acknowledgements. The orchestrator smoke test checks questions, submissions
+and acknowledgement while the fixture has no recognized prompt, then checks
+that a reminder reaches the idle Leader without consuming the report.
+
+**Session closure and loss.** FR5 must distinguish detaching, draining,
+archiving and explicitly closing an owned PTY. The host owns the exit
+status and parsed EOF, and advances its registry cursor on both transitions,
+never on normal output. Saved-session UI and launch limits consume the same
+snapshot. A legacy host without EOF retains its prior exit-only behavior.
+On Linux the wait lock protects the original leader while enumerating jobs.
+Before natural reap, the host pins same-session jobs via pidfds, not numeric
+PIDs. Close checks membership again before signalling those handles. No
+post-reap SID scan, reparented daemon discovery or claim of killing every
+possible descendant is made. If the PTY remains open, keep the record and
+allow retry. If safe handles were unavailable, report unverified cleanup
+and retain the record even after direct-child exit; this can consume one
+retention slot on systems lacking pidfd support.
+
+Scope is Linux PTY session membership at capture, not an arbitrary process
+tree or cgroup. The `redirected` test covers a same-session job *already
+present* at capture even with all three streams redirected. A later fork
+after the leader was reaped is not pinned: if it holds a slave descriptor,
+Close can detect missing EOF but cannot safely kill that new process.
+If it redirects or closes all slave descriptors it can survive a successful
+Close. Jobs in another SID (including a pinned job that called `setsid`
+before Close) are deliberately left alone. There is no cgroup boundary or
+cgroup-wide termination; a cgroup change by itself does not change SID.
+On other platforms only direct-child termination and stream EOF are
+checked; no non-Linux process-tree guarantee was tested.
+
+FR5→orchestration is a one-way observation: after freezing pending IDs,
+the daemon reuses the current registry revision on its existing file-report
+tick; batch results take an authoritative List after freezing the IDs.
+The journal ingests any valid final file report before recording loss.
+A worker exit is evidence of interruption, not a report or permission to
+replay input. Delivery uncertainty and requests for cancellation survive.
+Exercise with "python3 scripts/smoke-terminal-lifecycle.py" after building
+the host example, and "FORGE_TEST_WORKER_LOST=1 python3 scripts/smoke-orchestrator.py"
+after building Forge. The fixtures use isolated PTYs and local scripts, not
+configured providers.
+
+The shared task folder belongs to `agent/local/team.rs`. Initialization
+creates the brief and results directory without replacing existing work.
+The immutable assignment records the optional team name. Snapshot creation,
+file reports, findings and decision publication derive their directory from
+that assignment. This keeps replies bound to the dispatch even if the
+Leader changes the brief. Unnamed assignments retain the original outbox.
+Both entry points maintain the two generated-directory rules in
+`.forge/.gitignore` under a file lock. They preserve custom entries and leave
+the project root ignore file alone. The parallel snapshot test checks directory isolation and
+Git visibility. The orchestrator smoke test exercises the reply round trip.
+
+Team preferences are user-owned Markdown outside Skill installation.
+`agent preferences` resolves the workspace from the caller session and reads
+each source independently on demand. The Leader interprets the text during
+planning. Reading preferences leaves launch arguments, task state and
+Worker prompts unchanged. The orchestrator smoke test checks both sources.
+
+Model selection for new orchestrated sessions belongs to the native launch
+arguments in `session_ops::apply_model`. Controller startup reads only
+`leader_models`. Worker creation resolves an explicit request before
+`worker_models`. Ordinary terminal launches and existing sessions are independent
+of these settings. OpenCode's model flag requires its mini interface, which
+can affect prompt recognition. Keep the existing wake checks conservative.
+
 | FR | Required capability | Primary DP / ownership |
 |---|---|---|
 | 1 | Identify and access the workspace and its file scope | FilesState, FileFilter, forge-fs |
@@ -378,12 +478,24 @@ performance, legacy PTY, and cross-platform limitations remain.
 
 ### Agent lifecycle and grouping boundaries
 
+- Group **Prune exited sessions** selects attached, ended members of the current workspace group through TerminalSessions. It preserves controllers, detached records and the group itself. App uses the same close path as Ctrl+Shift+W and Ctrl+F8 on the Agent desktop. For ended remote tabs, a missing runtime entry means cleanup already happened. A registered process must have an exit code before cleanup proceeds.
+
+- FR: resume a tracked conversation after an explicit report or decision without taking over unrelated terminals. DP: the task ledger owns report sequence, decision and reminder claim. The Unix host checks the original session, sampled terminal revision and input epoch at enqueue. Only tasks created with `--wake` couple these modules. The sidebar status never initiates input. The prompt recognizer can miss unfamiliar layouts and cannot guarantee that a native client accepted a queued turn. See [dispatch and recovery](forge-dispatch-state-machine.md#双向决策与唤醒).
+
 - TerminalSessions owns PTY identities, attachment references, workspace-scoped group records and selected rank. A group has a persisted monotonically allocated ID, rank, name and collapsed flag; its position is independent of member availability. The sidebar projects group, live-session and saved-record blocks. Empty and populated groups use the same drag and menu targets. Explicit placement changes reflow ranks without changing process ownership. Old name-based group snapshots migrate on load; member metadata still carries the group name for compatibility, so renames update attached and saved members together.
 - Restart/duplicate resolve a saved profile against current configuration. Restart first creates a replacement, then separately confirms termination of the original. If the replacement is observed exited/disconnected, keep the original. Cancel keeps both. Process creation is not Agent readiness. No saved command, input or conversation is replayed.
 - Profile discovery retains its scoped group destination and anchor. A workspace change or removed group invalidates that launch target.
 - Agent awareness distinguishes native OSC reports from screen inference and records monotonic observation timestamps on samples, without a timer. Unknown is not Idle. Details are a snapshot, not an asserted task runtime.
+- Local learning readiness is user-wide per launch profile. The writer publishes a revision after successful appends. Optional reminders use that revision to throttle read-only audits. Only a manual Agent menu command can request a candidate fit. Both operations use the bundled Python dataset checks off the UI thread. Results update profile reports and notices without loading weights, routing input or changing Agent state. See [learning sidecar](agent-learning-sidecar.md) for runtime dependencies and evaluation limits.
+- The Agent desktop checks the last sampled neural revision on output notifications. The terminal pane can draw a later revision than the sidebar in the same frame, especially when a clear and a repaint arrive separately. A pane draw cannot acknowledge that later revision for the model. This check is scoped to the current project and the optional ML modes.
+- The [optional neural comparison](screen-mlp.md) reads visible terminal rows through the existing revision cache. Shared immutable models independently predict turn activity from rows and draft presence from cursor-relative cells. With a hidden terminal cursor, the draft model uses a unique reverse-video cell in the bottom 16 rows as a possible painted cursor. Highlighting can therefore affect the draft prediction. The sidebar combines both predictions alongside the native report. No classifier result enters lifecycle, input, dispatch or approval decisions. Screen size and redraw timing affect the sample. Inference runs synchronously under the existing parser lock. `scripts/smoke-screen-mlp.py` checks the combined indicators in one real terminal.
+- In temporal mode each terminal's Shadow owns the last distinct sample's row hashes and scores. A change of geometry or alternate buffer, blank or oversized input, or a gap of at least ten seconds invalidates that context on the next sample. Sampling follows sidebar observations, so intermediate PTY updates may be skipped. No timer changes lifecycle state. The original single-frame mode remains available for comparison.
+- FR: preserve the advisory turn prediction when a taller viewport adds blank space below visible text. DP: the single-frame and temporal text models share a window ending at the last nonblank visible row. Single-frame sampling reads the bounded visible viewport to find that row. The window preserves internal gaps. Composer cell sampling and primary agent state are independent of this window.
+- FR: recognize activity from unfamiliar Agent layouts. DP: the optional sequence model in Shadow projects a per-revision terminal snapshot into physical row and style summaries, the span below the visible caret, screen scores up to the caret, and four recent changes. Shadow owns both models' bounded per-session histories. The new prediction takes precedence when confident, and an abstention retains the existing temporal prediction. Both predictions share the same screen rows and time of observation. No profile identity, raw draft history, scheduled polling, or cross-session memory is required. Cell scanning adds parser-lock work proportional to the bounded viewport area. Scoring the extra window above a popup adds at most one 16-row classifier pass. Draft classification remains independently owned by the composer model.
 
-- Runtime launch capacity distinguishes a fully exited PTY (both EOF and known exit status) from a live session. It retains up to 80 total sessions, at most 16 live; no archive is silently evicted. Explicit archive close releases its registry entry. Older running daemons retain their own capacity until intentionally restarted.
+- Runtime launch capacity distinguishes a fully exited PTY (both EOF and known exit status) from a live session. The host samples the configured limit on each create (default 16, range 1–64). Checking live capacity and inserting the session share the registry lock. Lowering the limit leaves existing PTYs intact. The independent retention ceiling is 80 and explicit archive close releases its registry entry. Older daemons retain their own capacity until intentionally restarted.
+- Agent report polling uses a derived pending directory in the private mailbox. The host imports existing ledgers under the journal lock. Writers add candidates before publishing active or unread state and remove them after committing inactive, acknowledged state. A stale entry can cause extra reads. Only the ledger determines visibility, wake eligibility and worker occupancy. Cancel requests suppress pending notifications while preserving late reports in task history. Inbox and results are per-task snapshots, with the journal lock required for file report ingestion.
+- Task history has a separate byte budget for escaped payloads and reserves recovery events after the ordinary 256-event limit. A decision is committed to history before publishing the versioned file. Publication uses a synced temporary file and an atomic no-replace link in the same outbox. Retries verify existing bytes.
 
 ### Dynamic terminal colors
 - FR: apply child-requested colors without affecting another session or Forge chrome. DP: one session-local TerminalColors state in the VT callbacks, shared protocol implementation in forge-runtime; the frontend snapshot projects the committed state, preserving SGR indices and explicit RGB in the grid.

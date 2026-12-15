@@ -51,6 +51,22 @@ pub fn run(command: RuntimeCommand) -> anyhow::Result<()> {
         RuntimeCommand::Status => {
             let info = ping(&mut client)?;
             println!("Running (PID {}, {} sessions)", info.pid, info.sessions);
+            println!(
+                "Agent wake: {}",
+                if info.agent_wake {
+                    "available"
+                } else {
+                    "unavailable on this host"
+                }
+            );
+            println!(
+                "Guarded input: {}",
+                if info.guarded_input {
+                    "available"
+                } else {
+                    "unavailable on this host"
+                }
+            );
         }
         RuntimeCommand::List => match client.call(Request::List, &[])?.0 {
             Response::Sessions(sessions) => {

@@ -29,10 +29,17 @@ mod auto_refresh;
 mod files_state;
 use files_state::FilesState;
 mod agent_awareness;
+pub use agent_awareness::{prompt_state, wake_prompt, PromptState};
+mod agent_shadow;
+pub mod agent_skill;
+mod agent_training;
 mod desktop;
 mod layout_state;
 mod navigation;
+#[cfg(unix)]
+mod orchestrator_launch;
 mod preview_state;
+pub mod session_ops;
 mod tab_group;
 mod workspace_storage;
 mod workspace_tabs;
@@ -249,6 +256,7 @@ struct App {
     keys: keybindings::Keybindings,
     history: history::HistoryState,
     blame: blame::BlameState,
+    training: agent_training::Training,
     inline_diff: inline_diff::InlineDiff,
     terminals: terminal_sessions::TerminalSessions,
     /// Exact hit targets for controls painted in the Terminal header.
@@ -294,9 +302,21 @@ fn read_branch_name(repo_root: &Path) -> Option<String> {
     }
 }
 
-/// CLI / env options that affect terminal color emission.
+/// Read-only report metadata for the active workspace. No report body enters the UI.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ReportNotice {
+    pub controller: String,
+    pub worker: String,
+    pub task: String,
+    pub label: &'static str,
+}
+
+pub type ReportReader = fn(&Path) -> Result<Vec<ReportNotice>>;
+
+/// CLI / env options and the host application's report reader.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct RunOptions {
+    pub reports: Option<ReportReader>,
     /// Force `Color::Rgb` (also sets `COLORTERM=truecolor` for this process).
     pub force_truecolor: bool,
     /// Force ANSI-256 indexed colors.
@@ -385,7 +405,7 @@ fn run_with_target(opts: RunOptions, target: Option<LaunchTarget>) -> Result<()>
         .enable_all()
         .build()
         .context("failed to build tokio runtime")?;
-    rt.block_on(run_async(mode, target))
+    rt.block_on(run_async(mode, target, opts.reports))
 }
 
 /// Tokio workers for the async I/O and the TUI loop.
@@ -615,6 +635,7 @@ fn create_workspace_model(
         keys: keybindings::Keybindings::default(),
         history: history::HistoryState::default(),
         blame: blame::BlameState::default(),
+        training: agent_training::Training::new(),
         inline_diff: inline_diff::InlineDiff::default(),
         terminals: terminal_sessions::TerminalSessions::default(),
         terminal_tab_hits: HoverTargets::default(),
@@ -717,7 +738,11 @@ impl KeyboardEnhancement {
     }
 }
 
-async fn run_async(color_mode: ColorMode, target: Option<LaunchTarget>) -> Result<()> {
+async fn run_async(
+    color_mode: ColorMode,
+    target: Option<LaunchTarget>,
+    reports: Option<ReportReader>,
+) -> Result<()> {
     struct RestoreTerminal;
     impl Drop for RestoreTerminal {
         fn drop(&mut self) {
@@ -770,7 +795,7 @@ async fn run_async(color_mode: ColorMode, target: Option<LaunchTarget>) -> Resul
             crossterm::event::EnableBracketedPaste,
         )?;
         let keyboard = std::sync::Arc::new(KeyboardEnhancement::new(keyboard_supported));
-        element!(view::Workspace(color_mode: color_mode, initial: initial, editor_handoff: Some(handoff.clone()), keyboard_enhancement: Some(keyboard)))
+        element!(view::Workspace(color_mode: color_mode, reports: reports, initial: initial, editor_handoff: Some(handoff.clone()), keyboard_enhancement: Some(keyboard)))
             .fullscreen().await?;
         crossterm::execute!(
             io::stdout(),
@@ -2682,6 +2707,13 @@ impl App {
                 ContextAction::ShellProfile(index) => {
                     self.choose_group_agent_profile(root, id, index)
                 }
+                ContextAction::AddAgent => self.run_command(tools::Command::AddAgent),
+                ContextAction::ShellConfigure => self.configure_shell_profiles(),
+                _ => {}
+            },
+            ContextTarget::OrchestratorProfiles { root } => match action {
+                ContextAction::ShellProfile(index) => self.choose_orchestrator_profile(root, index),
+                ContextAction::AddAgent => self.run_command(tools::Command::AddAgent),
                 ContextAction::ShellConfigure => self.configure_shell_profiles(),
                 _ => {}
             },
@@ -2696,6 +2728,7 @@ impl App {
                         self.choose_shell_profile(index, false);
                     }
                 }
+                ContextAction::AddAgent => self.run_command(tools::Command::AddAgent),
                 ContextAction::ShellConfigure => self.configure_shell_profiles(),
                 _ => {}
             },

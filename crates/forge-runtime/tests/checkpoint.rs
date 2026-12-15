@@ -155,6 +155,21 @@ fn ascii_overwrites_both_halves_of_wide_cells_and_repeats() {
 }
 
 #[test]
+fn vertical_cursor_motion_cancels_pending_wrap_after_full_row() {
+    for (motion, target) in [(b'A', 0), (b'B', 2)] {
+        let mut p = Parser::new(5.try_into().unwrap(), 8.try_into().unwrap(), 0);
+        p.process(b"\x1b[?1049h\x1b[2;1Habcdefgh");
+        let mut restored = Parser::import_snapshot(&p.export_snapshot().unwrap(), ()).unwrap();
+        for parser in [&mut p, &mut restored] {
+            parser.process(b"\x1b[1");
+            parser.process(&[motion, b'X', b'Y']);
+            assert_eq!(parser.screen().cell(target, 7).unwrap().contents(), "X");
+            assert_eq!(parser.screen().cell(target + 1, 0).unwrap().contents(), "Y");
+        }
+    }
+}
+
+#[test]
 fn ascii_pending_wrap_scroll_and_checkpoint_on_narrow_viewports() {
     for width in [1u16, 2, 8, 24] {
         let mut p = Parser::new(2.try_into().unwrap(), width.try_into().unwrap(), 5);

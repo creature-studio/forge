@@ -2,6 +2,7 @@
 use super::*;
 
 pub(super) fn draw_tools(frame: &mut Frame<'_>, area: Rect, model: &mut App, p: Palette) {
+    let p = dialog::modal_palette(p);
     if model
         .tools
         .panel
@@ -54,7 +55,13 @@ pub(super) fn draw_tools(frame: &mut Frame<'_>, area: Rect, model: &mut App, p: 
     } else {
         format!(" ↑/↓ Select · Enter Open · Esc {escape_label} ")
     };
-    let inner = dialog::draw_shell(frame, area, &panel.title, &border_help, p);
+    let inner = dialog::list_body(dialog::draw_shell(
+        frame,
+        area,
+        &panel.title,
+        &border_help,
+        p,
+    ));
     let input_height = if panel.is_input() { 2 } else { 0 };
     let list_height = if panel.rows.is_empty() {
         0
@@ -140,7 +147,11 @@ pub(super) fn draw_tools(frame: &mut Frame<'_>, area: Rect, model: &mut App, p: 
         );
         return;
     }
+    let previous_height = panel.list_area.height;
     panel.list_area = rows[2];
+    if previous_height != panel.list_area.height {
+        panel.show_selected();
+    }
     panel.list_offset = panel.list_offset.min(
         panel
             .rows
@@ -887,7 +898,7 @@ pub(super) fn draw_settings(frame: &mut Frame<'_>, area: Rect, model: &mut App, 
         return;
     };
     let border_help = format!(" Up/Down Select · Enter/Space Toggle · Esc {escape_label} ");
-    let inner = dialog::draw_shell(frame, area, "Settings", &border_help, p);
+    let inner = dialog::list_body(dialog::draw_shell(frame, area, "Settings", &border_help, p));
     panel.area = area;
     let previous_height = panel.list_area.height;
     panel.list_area = Rect::default();
@@ -951,6 +962,8 @@ pub(super) fn draw_settings(frame: &mut Frame<'_>, area: Rect, model: &mut App, 
     let detail_y = rows_y.saturating_add(visible).saturating_add(1);
     if inner.bottom().saturating_sub(detail_y) > 0 {
         let desc = match panel.rows.get(panel.selected).map(|row| &row.value) {
+            Some(tools::RowValue::Command(tools::Command::AddAgent)) => "Register an installed CLI. Forge checks its executable without running it. Set optional Leader instructions in the final step.",
+            Some(tools::RowValue::AgentProfile(_)) => "Edit the name, launch command and Leader arguments. Clear the name to remove the profile. Existing sessions keep running.",
             Some(tools::RowValue::Command(tools::Command::TreeStickyScroll)) => "Pin expanded parent directories above the scrolled tree.\nApplies to Files, Git Changes/Staged and Commit History.",
             Some(tools::RowValue::Command(tools::Command::CompactFolders)) => "Join consecutive single-child folder paths into one row.\nApplies to Files, Git Changes/Staged and Commit History.",
             Some(tools::RowValue::Command(tools::Command::Hidden)) => "Show dotfiles in the Files tree.\n.git remains hidden; tracked changes in Git are unaffected.",
@@ -969,7 +982,7 @@ pub(super) fn draw_settings(frame: &mut Frame<'_>, area: Rect, model: &mut App, 
             Some(tools::RowValue::Command(tools::Command::HistoryFileView)) => "Tree groups files by directory. Flat lists files directly with their parent paths in CHANGES, STAGED and HISTORY.",
             Some(tools::RowValue::Command(tools::Command::ToggleConfirmSessionClose)) => "Ask before closing a live terminal session. Exited sessions close without confirmation.",
             Some(tools::RowValue::Command(tools::Command::CycleLiveSessionLimit)) => "Global live PTY limit across projects (8 / 16 / 32 / 64). Exited sessions do not count. Each project keeps at most eight live or saved sessions.",
-            Some(tools::RowValue::Command(tools::Command::ToggleConfirmExit)) => "Ask before closing Forge with Ctrl+Q. Off exits immediately. Background sessions detach; local sessions stop.",
+            Some(tools::RowValue::Command(tools::Command::ToggleConfirmExit)) => "Ask before closing Forge with Ctrl+Q. Off exits immediately. Persistent sessions keep running; local sessions stop.",
             Some(tools::RowValue::Command(tools::Command::ToggleInlineBlame)) => "Show inline Git blame attribution in source previews.",
             _ => "Open the searchable F4 keyboard shortcuts view.\nExisting custom bindings remain unchanged.",
         };

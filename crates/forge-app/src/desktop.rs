@@ -14,13 +14,26 @@ pub(super) enum AgentAction {
     Select(u64),
     Group(u64),
     Menu(u64, bool),
+    Close(u64),
     NewAgent,
+    NewOrchestrator,
     NewShell,
     NewGroup,
     Goto,
     SavedHeader,
     Saved(usize),
     Review,
+}
+
+/// Scope shown in the confirmation. Never automatically close arrivals after it.
+#[derive(Clone, PartialEq, Eq)]
+pub(super) struct GroupClosePlan {
+    root: PathBuf,
+    id: u64,
+    name: String,
+    members: Vec<u64>,
+    saved: Vec<(Option<String>, Option<u64>)>,
+    detached: Vec<String>,
 }
 
 #[derive(Clone, Copy)]
@@ -42,6 +55,7 @@ pub(super) struct DesktopState {
     pub(super) saved_collapsed: bool,
     agent_badges: HashMap<u64, (bool, bool, crate::agent_awareness::Status, bool)>,
     pub(super) agent_titles: HashMap<u64, String>,
+    pub(super) reports: Vec<ReportNotice>,
 }
 
 impl App {
@@ -89,6 +103,7 @@ impl App {
             .filter(|t| t.workspace_origin() == Some(root))
             .any(|t| {
                 self.desktop.agent_badges.get(&t.id).copied() != Some(Self::agent_session_badge(t))
+                    || t.neural_hint_stale()
                     || self.desktop.agent_titles.get(&t.id) != Some(&t.display_title())
                     || t.tab_title_changed()
             })
@@ -161,6 +176,7 @@ impl App {
         }
         match action {
             AgentAction::Select(id) => self.activate_terminal_tab(id),
+            AgentAction::Close(id) => self.close_terminal_tab_by_id(id),
             AgentAction::Group(id) => {
                 let root = terminal_sessions::TerminalSessions::root_key(self.files.root());
                 if self.terminals.group_members(&root, id).is_empty() {
@@ -196,6 +212,7 @@ impl App {
                 }
             }
             AgentAction::NewAgent => self.open_agent_profiles(),
+            AgentAction::NewOrchestrator => self.open_orchestrator_profiles(),
             AgentAction::NewShell => self.open_terminal_tab(),
             AgentAction::NewGroup => self.prompt(
                 tools::PromptAction::CreateSessionGroup,

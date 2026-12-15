@@ -150,6 +150,9 @@ pub struct FrameRequest {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct FrameInfo {
     pub view: ViewInfo,
+    /// OSC status sampled at the same revision as the visible terminal.
+    #[serde(default)]
+    pub program_status: crate::program_status::ProgramStatus,
     pub row_hashes: Vec<String>,
     pub eof: bool,
     pub exit_code: Option<u32>,
@@ -599,6 +602,7 @@ impl Terminal {
         Ok((
             FrameInfo {
                 view,
+                program_status: self.parser.callbacks().program_status,
                 row_hashes,
                 eof,
                 exit_code,
@@ -902,6 +906,41 @@ mod tests {
         assert!(diff.len() * 20 < full.len());
         assert!(decode_frame(&next, &diff[..diff.len() - 1]).is_err());
     }
+    #[test]
+    fn program_status_follows_frame_revision_even_without_printed_text() {
+        let (tx, _rx) = std::sync::mpsc::sync_channel(16);
+        let mut terminal = Terminal::new(8, 20, tx);
+        let frame = |terminal: &mut Terminal| {
+            terminal
+                .frame(
+                    FrameRequest {
+                        after_revision: None,
+                        wait_ms: 0,
+                        scrollback: 0,
+                        known_rows: vec![],
+                    },
+                    0,
+                    false,
+                    None,
+                )
+                .unwrap()
+                .0
+        };
+        terminal.process(b"\x1b]7501;state=blocked:kind=auth\x07");
+        let blocked = frame(&mut terminal);
+        assert_eq!(
+            blocked.program_status.phase,
+            Some(crate::program_status::Phase::Blocked)
+        );
+        terminal.process(b"\x1b]7501;state=idle\x07");
+        let idle = frame(&mut terminal);
+        assert_eq!(
+            idle.program_status.phase,
+            Some(crate::program_status::Phase::Idle)
+        );
+        assert_ne!(idle.view.revision, blocked.view.revision);
+    }
+
     #[test]
     fn revision_conflicts_and_detached_query() {
         let (tx, rx) = std::sync::mpsc::sync_channel(16);

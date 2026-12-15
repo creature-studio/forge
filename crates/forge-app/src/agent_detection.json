@@ -1,6 +1,16 @@
 {
   "agent:codex": [
     {
+      "id": "sign_in_picker",
+      "state": "blocked",
+      "all": [
+        "(?im)^\\s*[›»>]?\\s*1\\.\\s*Sign in with ChatGPT\\b.*$",
+        "(?im)^\\s*[›»>]?\\s*[23]\\.\\s*(?:Sign in with (?:a )?device code|Provide (?:your )?own API key|Use (?:an )?API key)\\b.*$",
+        "(?im)^\\s*[›»>]\\s*[123]\\.\\s+\\S.*$",
+        "(?i)press enter to continue\\s*$"
+      ]
+    },
+    {
       "id": "approval",
       "state": "blocked",
       "all": [

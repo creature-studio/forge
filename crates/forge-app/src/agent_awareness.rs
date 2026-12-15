@@ -132,16 +132,43 @@ type Detection = (Status, Option<&'static str>);
 /// Require a known, empty single-line composer at the live caret. An idle
 /// sidebar badge or a statistical prediction alone never permits input.
 pub fn wake_prompt(profile: &str, rows: &[String], caret: (usize, usize), alternate: bool) -> bool {
+    prompt_state(profile, rows, Some(caret), alternate) == PromptState::Ready
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PromptState {
+    Waiting,
+    Blocked,
+    Failed,
+    Ready,
+}
+
+/// A dialog can hide the cursor. Only a visible, empty composer can be ready.
+pub fn prompt_state(
+    profile: &str,
+    rows: &[String],
+    caret: Option<(usize, usize)>,
+    alternate: bool,
+) -> PromptState {
+    let text = rows.join("\n");
+    match detect_frame(profile, &text, caret).0 {
+        Status::Blocked => return PromptState::Blocked,
+        Status::Failed | Status::Exited => return PromptState::Failed,
+        Status::Working => return PromptState::Waiting,
+        _ => {}
+    }
+    if !text.to_ascii_lowercase().contains("esc to interrupt")
+        && caret.is_some_and(|position| empty_composer(profile, rows, position, alternate))
+    {
+        PromptState::Ready
+    } else {
+        PromptState::Waiting
+    }
+}
+
+fn empty_composer(profile: &str, rows: &[String], caret: (usize, usize), alternate: bool) -> bool {
     let (r, col) = caret;
     if r == 0 || r >= rows.len() || rows.len() - r > 10 {
-        return false;
-    }
-    let text = rows.join("\n");
-    if matches!(
-        detect_frame(profile, &text, Some(caret)).0,
-        Status::Working | Status::Blocked
-    ) || text.to_ascii_lowercase().contains("esc to interrupt")
-    {
         return false;
     }
     let line = rows[r].trim_start();
@@ -226,6 +253,7 @@ struct ScreenCache {
 pub(super) enum ScreenEvidence {
     Cached(Detection),
     Changed {
+        height: u16,
         width: u16,
         stamps: Vec<u64>,
         caret: Option<(usize, usize)>,
@@ -266,6 +294,11 @@ pub(super) struct Observation {
     status_since: Option<std::time::Instant>,
     inferred: bool,
     screen_cache: Option<ScreenCache>,
+    learning_session: Option<String>,
+    last_learning_sample: Option<String>,
+    last_learning_capture: Option<std::time::Instant>,
+    last_learning_status: Status,
+    last_learning_label: Option<crate::agent_shadow::learning::Label>,
     pub(super) shadow: crate::agent_shadow::Shadow,
 }
 impl Observation {
@@ -301,6 +334,77 @@ impl Observation {
     pub(super) fn needs_sample(&self, revision: u64) -> bool {
         self.revision != Some(revision)
     }
+
+    fn capture_learning_frame(
+        &mut self,
+        profile: &str,
+        revision: u64,
+        screen: String,
+        size: (u16, u16),
+        native_phase: Option<forge_runtime::program_status::Phase>,
+    ) {
+        use crate::agent_shadow::learning;
+        if !learning::enabled() {
+            return;
+        }
+        let now = std::time::Instant::now();
+        let native_label = learning::label_from_phase(native_phase);
+        let state_changed = self.status != self.last_learning_status;
+        let label_changed = native_label.is_some() && native_label != self.last_learning_label;
+        let interval_elapsed = self.last_learning_capture.map_or(true, |last| {
+            now.saturating_duration_since(last) >= std::time::Duration::from_millis(500)
+        });
+        if !state_changed && !label_changed && !interval_elapsed {
+            return;
+        }
+        if let Some(sample_id) = learning::capture_frame(
+            &mut self.learning_session,
+            profile,
+            revision,
+            screen,
+            size,
+            self.status,
+            native_phase,
+        ) {
+            self.last_learning_sample = Some(sample_id);
+            self.last_learning_capture = Some(now);
+            self.last_learning_status = self.status;
+            if native_label.is_some() {
+                self.last_learning_label = native_label;
+            }
+        }
+    }
+
+    pub(super) fn capture_native_learning(
+        &mut self,
+        profile: &str,
+        revision: u64,
+        screen: &vt100::Screen,
+        phase: Option<forge_runtime::program_status::Phase>,
+    ) {
+        if !crate::agent_shadow::learning::enabled() || screen.scrollback() != 0 {
+            return;
+        }
+        let (height, width) = screen.size();
+        let rows: Vec<_> = screen.rows(0, width.get()).collect();
+        let start = rows.len().saturating_sub(16);
+        let text = rows[start..].join("\n");
+        self.capture_learning_frame(profile, revision, text, (height.get(), width.get()), phase);
+    }
+
+    pub(super) fn has_learning_sample(&self) -> bool {
+        self.last_learning_sample.is_some()
+    }
+
+    pub(super) fn label_latest_learning_sample(
+        &self,
+        label: crate::agent_shadow::learning::Label,
+    ) -> bool {
+        self.last_learning_sample
+            .as_deref()
+            .is_some_and(|sample_id| crate::agent_shadow::learning::label_sample(sample_id, label))
+    }
+
     /// Native root reports take precedence over screen rules, including
     /// completion without a sampled Working frame. Duplicate reports do not
     /// re-raise an acknowledged Done badge.
@@ -345,6 +449,7 @@ impl Observation {
     /// unchanged detection rows; the regex itself runs after releasing the lock.
     pub(super) fn screen_evidence(&self, profile: &str, screen: &vt100::Screen) -> ScreenEvidence {
         let start = sample_start(profile, screen);
+        let height = screen.size().0.get();
         let width = screen.size().1.get();
         let stamps = || screen.visible_rows().skip(start).map(|row| row.stamp());
         let caret = if screen.hide_cursor() {
@@ -363,6 +468,7 @@ impl Observation {
             }
         }
         ScreenEvidence::Changed {
+            height,
             width,
             stamps: stamps().collect(),
             caret,
@@ -377,15 +483,20 @@ impl Observation {
         evidence: ScreenEvidence,
         visible: bool,
     ) {
+        let mut learning_frame = None;
         let detection = match evidence {
             ScreenEvidence::Cached(detection) => detection,
             ScreenEvidence::Changed {
+                height,
                 width,
                 stamps,
                 caret,
                 text,
             } => {
                 let detection = detect_frame(profile, &text, caret);
+                if crate::agent_shadow::learning::enabled() {
+                    learning_frame = Some((height, width, text));
+                }
                 self.screen_cache = Some(ScreenCache {
                     profile: profile.to_owned(),
                     width,
@@ -397,6 +508,9 @@ impl Observation {
             }
         };
         self.sample_detected(profile, revision, detection, visible);
+        if let Some((height, width, text)) = learning_frame {
+            self.capture_learning_frame(profile, revision, text, (height, width), None);
+        }
     }
 
     pub(super) fn sample(&mut self, profile: &str, revision: u64, screen: &str, visible: bool) {
@@ -615,6 +729,39 @@ mod tests {
     fn builtin() -> Rules {
         compile(serde_json::from_str(include_str!("agent_detection.json")).unwrap()).unwrap()
     }
+    #[test]
+    fn startup_recognizes_active_dialogs_and_requires_a_visible_empty_caret() {
+        let rows = |text: &str| text.lines().map(String::from).collect::<Vec<_>>();
+        let sign_in =
+            "› 1. Sign in with ChatGPT\n  2. Sign in with Device Code\nPress Enter to continue";
+        let trust = "Trust this folder?\n› 1. Trust and continue\nenter continue · esc back";
+        for panel in [sign_in, trust] {
+            assert_eq!(
+                prompt_state("agent:codex", &rows(panel), None, false),
+                PromptState::Blocked
+            );
+            let ready = rows(&format!("{panel}\n› \n? for shortcuts"));
+            assert_eq!(
+                prompt_state("agent:codex", &ready, Some((3, 2)), false),
+                PromptState::Ready
+            );
+            // Without a live caret the trust panel may still be active.
+            assert_ne!(
+                prompt_state("agent:codex", &ready, None, false),
+                PromptState::Ready
+            );
+        }
+        assert_eq!(
+            prompt_state(
+                "agent:codex",
+                &rows("Codex\n› \n? for shortcuts"),
+                None,
+                false
+            ),
+            PromptState::Waiting
+        );
+    }
+
     #[test]
     fn codex_live_controls_not_transcript_or_stale_title() {
         let r = builtin();

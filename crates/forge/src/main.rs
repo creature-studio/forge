@@ -1,6 +1,9 @@
 use clap::{Parser, Subcommand};
 
+mod agent;
 mod runtime;
+mod session;
+mod skill;
 mod update;
 
 /// High-performance terminal git + file manager.
@@ -33,6 +36,21 @@ struct Cli {
 
 #[derive(Debug, Subcommand)]
 enum Command {
+    /// Discover local Agents and exchange explicit task handoffs.
+    Agent {
+        #[command(subcommand)]
+        command: agent::AgentCommand,
+    },
+    /// Observe native Agent sessions without modifying the Agent.
+    Session {
+        #[command(subcommand)]
+        command: session::SessionCommand,
+    },
+    /// Discover and install native Forge skills.
+    Skill {
+        #[command(subcommand)]
+        command: skill::SkillCommand,
+    },
     /// Manage persistent terminal sessions (experimental).
     Runtime {
         #[command(subcommand)]
@@ -57,13 +75,29 @@ fn main() -> anyhow::Result<()> {
     let cli = Cli::parse();
     if let Some(command) = cli.command {
         return match command {
+            Command::Agent { command } => agent::run(command),
+            Command::Session { command } => session::run(command),
+            Command::Skill { command } => skill::run(command),
             Command::Update { check, force } => update::run(check, force),
             Command::Runtime { command } => runtime::run(command),
             #[cfg(unix)]
-            Command::RuntimeHost { directory } => forge_runtime::launcher::run_host(directory),
+            Command::RuntimeHost { directory } => {
+                let host = forge_runtime::Host::with_live_limit(|| {
+                    forge_config::Config::load_checked()
+                        .map(|config| config.max_live_sessions)
+                        .map_err(anyhow::Error::msg)
+                });
+                forge_runtime::launcher::run_host(directory, host, |path, host| {
+                    agent::start_file_report_pump(path.to_owned(), host);
+                })
+            }
         };
     }
     let options = forge_app::RunOptions {
+        #[cfg(unix)]
+        reports: Some(agent::report_notices),
+        #[cfg(not(unix))]
+        reports: None,
         force_truecolor: cli.force_truecolor,
         force_ansi256: cli.force_ansi256,
         force_ansi16: cli.force_ansi16,

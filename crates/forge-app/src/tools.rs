@@ -11,6 +11,7 @@ use std::sync::{
 use tui_input::backend::crossterm::EventHandler;
 
 mod actions;
+mod agent_profiles;
 mod controls;
 mod path_picker;
 #[cfg(test)]
@@ -307,6 +308,11 @@ pub(super) enum PanelKind {
 
 #[derive(Clone)]
 pub(super) enum PromptAction {
+    AgentId,
+    AgentName(String),
+    AgentLaunch(String, String),
+    AgentLeader(String, Box<forge_config::ShellProfileConfig>),
+    DeleteAgent(String),
     NewFile,
     NewDirectory,
     Rename(PathBuf),
@@ -340,10 +346,15 @@ pub(super) enum PromptAction {
 pub(super) enum Operation {
     Quit,
     CloseSession(u64),
+    CloseSessionGroup(Box<desktop::GroupClosePlan>),
     RestartSession(u64),
     FinishRestart {
         original: u64,
         replacement: u64,
+    },
+    CloseRetainedSession {
+        root: PathBuf,
+        expected: Box<embedded_terminal::RestorableTab>,
     },
     ForgetSavedSession {
         root: PathBuf,
@@ -373,6 +384,7 @@ pub(super) enum Operation {
 
 #[derive(Clone)]
 pub(super) enum RowValue {
+    AgentProfile(String),
     Command(Command),
     File(PathBuf, usize),
     Git(GitItem),
@@ -586,6 +598,7 @@ pub(super) enum Command {
     CycleTerminalRestore,
     CycleTerminalPersistence,
     ConfigureProfiles,
+    AddAgent,
     SelectDefaultAgent,
     CycleAgentUiLanguage,
     CycleAgentReplyLanguage,
@@ -1708,6 +1721,22 @@ impl App {
                     value: RowValue::Command(Command::HistoryFileView),
                 },
             ];
+            panel.rows.push(ToolRow {
+                label: "Add custom Agent… [Open]".into(),
+                value: RowValue::Command(Command::AddAgent),
+            });
+            for (id, profile) in &self.config.terminal.profiles {
+                if profile.agent == Some(true) {
+                    panel.rows.push(ToolRow {
+                        label: format!(
+                            "Edit Agent · {} [{}]",
+                            profile.name.as_deref().unwrap_or(id),
+                            id
+                        ),
+                        value: RowValue::AgentProfile(id.clone()),
+                    });
+                }
+            }
             panel.detail = "DISPLAY & NAVIGATION\nFocus Overview shows Git changes, search matches and viewport position; click to jump.\nTree Sticky Scroll pins parent folders while scrolling.\nCompact Folders joins loaded unbranched directory chains.\nShow hidden files displays dotfiles in Files.\n\nTERMINAL RESTORE\nAuto: restore saved shells when explicitly entering Agent. Ask: choose saved tabs. Manual: new shell; restore via profile menu. Never replay commands.\n\nKEYBOARD\nF4 opens searchable keyboard shortcuts.\n\nSettings save to ~/.forge/config.toml (or FORGE_HOME). Enter or Space to toggle; Esc closes.".into();
             return;
         }
@@ -2021,7 +2050,12 @@ impl App {
             "Confirm replacement"
         } else if matches!(&operation, Operation::RestartSession(_)) {
             "Restart session"
-        } else if matches!(&operation, Operation::CloseSession(_)) {
+        } else if matches!(&operation, Operation::CloseSessionGroup(_)) {
+            "Close group"
+        } else if matches!(
+            &operation,
+            Operation::CloseSession(_) | Operation::CloseRetainedSession { .. }
+        ) {
             "Close session"
         } else if matches!(&operation, Operation::Files(FileOperation::Trash(_))) {
             "Move to trash"

@@ -11,7 +11,7 @@ use std::{
     sync::atomic::{AtomicUsize, Ordering},
 };
 
-const VERSION: u16 = 1;
+const VERSION: u16 = 2;
 const MAX_HEADER: usize = 128 * 1024;
 const MAX_CLIENTS: usize = 64;
 
@@ -21,7 +21,19 @@ pub enum Request {
     Shutdown,
     Create(Launch),
     List,
+    Registry {
+        after: Option<RegistryCursor>,
+        wait_ms: u64,
+    },
     Input {
+        id: String,
+    },
+    InputIfUnchanged {
+        id: String,
+        epoch: u64,
+        revision: u64,
+    },
+    PromptScreen {
         id: String,
     },
     MouseInput {
@@ -66,11 +78,14 @@ pub enum Response {
     Host(HostInfo),
     Created(SessionInfo),
     Sessions(Vec<SessionInfo>),
+    Registry(RegistrySnapshot),
     Output(OutputInfo),
     Checkpoint(CheckpointInfo),
     Raw(StreamInfo),
     View(ViewInfo),
     Screen(FrameInfo),
+    PromptScreen { epoch: u64, frame: FrameInfo },
+    InputQueued(bool),
     Display(DisplayInfo),
     Ok,
     Error(String),
@@ -126,7 +141,13 @@ fn read_frame<T: serde::de::DeserializeOwned>(
 }
 fn dispatch(host: &Host, req: Request, body: Vec<u8>) -> Result<(Response, Vec<u8>)> {
     ensure!(
-        body.is_empty() || matches!(&req, Request::Input { .. } | Request::MouseInput { .. }),
+        body.is_empty()
+            || matches!(
+                &req,
+                Request::Input { .. }
+                    | Request::MouseInput { .. }
+                    | Request::InputIfUnchanged { .. }
+            ),
         "unexpected body"
     );
     let response = match req {
@@ -137,10 +158,32 @@ fn dispatch(host: &Host, req: Request, body: Vec<u8>) -> Result<(Response, Vec<u
         }
         Request::Create(launch) => Response::Created(host.create(launch)?),
         Request::List => Response::Sessions(host.list()),
+        Request::Registry { after, wait_ms } => {
+            Response::Registry(host.registry_snapshot(after, wait_ms))
+        }
         Request::Input { id } => {
             host.input(&id, &body)?;
             Response::Ok
         }
+        Request::PromptScreen { id } => {
+            // Sample input first so typing during the frame read invalidates enqueue.
+            let epoch = host.input_epoch(&id)?;
+            let (frame, bytes) = host.frame(
+                &id,
+                FrameRequest {
+                    after_revision: None,
+                    wait_ms: 0,
+                    scrollback: 0,
+                    known_rows: vec![],
+                },
+            )?;
+            return Ok((Response::PromptScreen { epoch, frame }, bytes));
+        }
+        Request::InputIfUnchanged {
+            id,
+            epoch,
+            revision,
+        } => Response::InputQueued(host.input_if_unchanged(&id, epoch, revision, &body)?),
         Request::MouseInput { id, owner } => {
             host.mouse_input(&id, owner, &body)?;
             Response::Ok
@@ -278,6 +321,23 @@ impl Client {
         stream.set_write_timeout(Some(Duration::from_secs(5)))?;
         Ok(Self(stream))
     }
+    /// Dedicated registry subscriber: allow the server's bounded long wait.
+    pub fn registry(
+        &mut self,
+        after: Option<RegistryCursor>,
+        wait_ms: u64,
+    ) -> Result<RegistrySnapshot> {
+        let timeout = Duration::from_millis(wait_ms.min(20_000) + 5_000);
+        let old = self.0.read_timeout()?;
+        self.0.set_read_timeout(Some(timeout))?;
+        let response = self.call(Request::Registry { after, wait_ms }, &[]);
+        self.0.set_read_timeout(old)?;
+        match response?.0 {
+            Response::Registry(snapshot) => Ok(snapshot),
+            _ => anyhow::bail!("invalid registry response"),
+        }
+    }
+
     pub fn follow(&mut self, id: String, after: u64) -> Result<()> {
         write_frame(&mut self.0, Request::Follow { id, after }, &[])
     }

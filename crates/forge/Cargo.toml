@@ -20,3 +20,10 @@ clap = { workspace = true }
 
 [target.'cfg(unix)'.dependencies]
 forge-runtime = { path = "../forge-runtime" }
+serde = { workspace = true }
+serde_json = { workspace = true }
+shell-words = { workspace = true }
+tempfile = { workspace = true }
+notify = { workspace = true }
+libc = "0.2"
+walkdir = { workspace = true }

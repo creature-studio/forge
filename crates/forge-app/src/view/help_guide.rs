@@ -232,7 +232,7 @@ pub(super) fn terminal_guide(p: Palette, width: usize) -> Vec<Line<'static>> {
             "  F12         Next Tab",
             "  Shift+F12   Previous Tab",
             "  Shift+F8    New Tab",
-            "  Ctrl+Shift+W Close Tab",
+            "  Ctrl+Shift+W Close current session (also Ctrl+F8)",
             "  F8 / F11    Hide / Maximize",
             "  F4          This help",
         ] {
@@ -377,6 +377,7 @@ pub(super) fn reference_guide(width: usize, p: Palette) -> Vec<Line<'static>> {
 }
 
 pub(super) fn draw_help_guide(frame: &mut Frame<'_>, area: Rect, model: &mut App, p: Palette) {
+    let p = super::dialog::modal_palette(p);
     frame.render_widget(Clear, area);
     model.session.help_area = area;
     model.session.help_close_rect = Rect::default();

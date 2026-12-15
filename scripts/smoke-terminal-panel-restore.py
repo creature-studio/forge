@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Real restart: restore visible normal/maximized or hidden panel and respect policy."""
+"""Exercise saved terminal layouts and restore policies across Agent desktop restarts."""
 import json
 import os
 from pathlib import Path
@@ -35,88 +35,82 @@ with tempfile.TemporaryDirectory(prefix="forge-panel-restore-") as tmp:
         tm("send-keys", "-t", "ui", *keys)
         time.sleep(.2)
 
-    def start(expected="hidden"):
+    def start():
         tm("-f", "/dev/null", "new-session", "-d", "-s", "ui", "-x", "120", "-y", "36",
            "-c", str(project), str(binary))
-        if expected == "hidden":
-            wait(lambda: "panel-marker.txt" in screen(), "workspace initially visible")
-            assert "Restored terminal history" not in screen()
-        elif expected == "max":
-            wait(lambda: "Restored terminal history" in screen() and "panel-marker.txt" not in screen(), "auto restore maximized")
-        elif expected == "normal":
-            wait(lambda: "Restored terminal history" in screen() and "panel-marker.txt" in screen(), "auto restore normal")
-        elif expected == "ask":
-            wait(lambda: "Restore " in screen() and "panel-marker.txt" in screen(), "confirmation before PTY")
-            assert "Restored terminal history" not in screen()
+        wait(lambda: "panel-marker.txt" in screen(), "restart opens Files")
+        assert "PANEL_ready" not in screen()
 
-
-    def quit(visible=False):
-        if visible:
-            # Existing host shortcut: release PTY focus without hiding panel.
-            tm("send-keys", "-t", "ui", "-l", "\x1b[9;6u")
-            time.sleep(.2)
-        key("q")
-        deadline = time.monotonic() + 8
-        while time.monotonic() < deadline:
-            if tm("has-session", "-t", "ui", check=False).returncode:
-                return
-            time.sleep(.1)
-        raise AssertionError("Forge did not exit\n"+screen())
+    def quit():
+        key("C-q", "Enter")
+        wait(lambda: tm("has-session", "-t", "ui", check=False).returncode != 0, "Forge exit")
 
     def state():
-        p = next(home.glob("workspaces/*/terminals.json"))
-        return json.loads(p.read_text())
+        return json.loads(next(home.glob("workspaces/*/terminals.json")).read_text())
 
-    def shell_marker():
-        tm("send-keys", "-t", "ui", "-l", r"printf 'PANEL_%s\n' ready")
+    def shell_marker(name):
+        tm("send-keys", "-t", "ui", "-l", rf"printf 'PANEL_%s\n' {name}")
         key("Enter")
-        wait(lambda: "PANEL_ready" in screen(), "live shell")
+        wait(lambda: f"PANEL_{name}" in screen(), "live shell")
 
     try:
         start()
         key("F8")
-        shell_marker()
+        shell_marker("ready")
         key("F11")
-        wait(lambda: "panel-marker.txt" not in screen(), "maximized hides workspace")
+        wait(lambda: "PANEL_ready" in screen() and "panel-marker.txt" not in screen(), "Agent owns viewport")
         key("S-F8")
-        shell_marker()
-        assert "panel-marker.txt" not in screen()
-        quit(visible=True)
-        assert state()["maximized"] is True and state()["visible"] is True
+        shell_marker("second")
+        quit()
+        assert state()["maximized"] is False and state()["visible"] is True
         assert len(state()["tabs"]) == 2
 
-        start("max")
-        key("F12")
-        assert "panel-marker.txt" not in screen()
-        key("F11")
-        wait(lambda: "panel-marker.txt" in screen(), "normal panel")
-        quit(visible=True)
-        assert state()["maximized"] is False and state()["visible"] is True
-
-        start("normal")
+        # F11 is inert in Agent. Import a legacy maximized layout and ensure
+        # switching sessions in the full desktop preserves the saved flag.
+        path = next(home.glob("workspaces/*/terminals.json"))
+        saved = state()
+        saved["maximized"] = True
+        path.write_text(json.dumps(saved))
+        start()
         key("F8")
+        wait(lambda: "PANEL_second" in screen(), "auto restore active session")
+        key("F12")
+        wait(lambda: "PANEL_ready" in screen(), "restore other session")
+        key("F11")
+        assert "panel-marker.txt" not in screen()
+        quit()
+        assert state()["maximized"] is True and state()["visible"] is True
+
+        start()
+        key("F8")
+        wait(lambda: "PANEL_ready" in screen(), "persist switched session")
+        key("F8")
+        wait(lambda: "panel-marker.txt" in screen(), "return to Files")
         quit()
         assert state()["visible"] is False
-        start("hidden")
+        start()
         key("F8")
-        wait(lambda: "Restored terminal history" in screen() and "panel-marker.txt" in screen(), "hidden panel can reopen")
-        quit(visible=True)
+        wait(lambda: "PANEL_ready" in screen(), "hidden sessions reopen on demand")
+        quit()
 
         config = home / "config.toml"
         config.write_text('terminal_restore = "ask"\n')
-        start("ask")
+        start()
+        key("F8")
+        wait(lambda: "Relaunch " in screen() and "process cwd" in screen(), "confirmation before PTY")
         key("Escape")
-        assert "Restored terminal history" not in screen()
+        assert "PANEL_ready" not in screen()
         quit()
 
-        # Simulate last visible state for Manual policy without launching.
-        path = next(home.glob("workspaces/*/terminals.json"))
         saved = state()
         saved["visible"] = True
         path.write_text(json.dumps(saved))
         config.write_text('terminal_restore = "manual"\n')
-        start("hidden")
+        start()
+        key("F8")
+        shell_marker("fresh")
+        assert "PANEL_ready" not in screen() and "PANEL_second" not in screen()
         quit()
-        print("PASS: hidden, normal and maximized states persist; Auto restores visible panels; Ask and Manual do not execute automatically")
+        print("PASS: Agent restores two tabs on entry, preserves legacy maximize and visibility, respects Ask and Manual")
     finally:
         tm("kill-server", check=False)

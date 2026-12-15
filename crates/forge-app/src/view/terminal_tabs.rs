@@ -33,6 +33,8 @@ pub(super) fn draw_agent_session_header(
     model: &mut App,
     palette: Palette,
 ) -> Rect {
+    let mut palette = palette;
+    palette.bg = super::mix_surface(palette.bg, palette.surface, 60);
     let inner = draw_terminal_bar(frame, area, model, palette, false);
     if area.height == 0 {
         return inner;
@@ -77,8 +79,11 @@ pub(super) fn draw_agent_session_header(
         }
         if label_width > 0 {
             frame.render_widget(
-                Paragraph::new(shorten(&format!(" {title}"), label_width as usize))
-                    .style(Style::default().fg(palette.fg).add_modifier(Modifier::BOLD)),
+                Paragraph::new(shorten(
+                    &format!("{}{title}", if label_width >= 24 { "  " } else { " " }),
+                    label_width as usize,
+                ))
+                .style(Style::default().fg(palette.fg).add_modifier(Modifier::BOLD)),
                 Rect::new(area.x, area.y, label_width, 1),
             );
         }

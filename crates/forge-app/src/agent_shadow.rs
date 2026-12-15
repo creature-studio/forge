@@ -4,6 +4,7 @@ use serde::Deserialize;
 use std::sync::OnceLock;
 
 mod composer;
+pub(crate) mod learning;
 mod screen_mlp;
 mod screen_sequence;
 

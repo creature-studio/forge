@@ -10,6 +10,8 @@ import sys
 import tempfile
 import time
 
+VERSION = 2
+
 def receive(sock, size):
     parts = bytearray()
     while len(parts) < size:
@@ -20,14 +22,14 @@ def receive(sock, size):
     return bytes(parts)
 
 def request(path, message, body=b""):
-    header = json.dumps({"version": 1, "body_len": len(body), "message": message}).encode()
+    header = json.dumps({"version": VERSION, "body_len": len(body), "message": message}).encode()
     with socket.socket(socket.AF_UNIX) as sock:
         sock.settimeout(5)
         sock.connect(str(path))
         sock.sendall(struct.pack(">I", len(header)) + header + body)
         frame = json.loads(receive(sock, struct.unpack(">I", receive(sock, 4))[0]))
         data = receive(sock, frame["body_len"])
-    assert frame["version"] == 1
+    assert frame["version"] == VERSION
     assert not (isinstance(frame["message"], dict) and "Error" in frame["message"]), frame
     return frame["message"], data
 
