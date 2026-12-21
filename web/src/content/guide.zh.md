@@ -1,13 +1,13 @@
 ---
 title: Forge 使用指南
-description: Forge v0.4.0 中文图文教程，基于真实运行界面、实际快捷键和工具操作。
+description: Forge 中文图文指南：从文件和 Git 审查，到项目中的终端、Agent 与会话恢复。
 ---
 
 # Forge 使用指南
 
-从打开文件、检查代码到完成一次 Git 提交：这里按实际操作流程介绍 Forge 当前的 Files、Git、搜索、编辑器、终端和工作区工具。**所有配图均来自真实运行的 Forge TUI**，使用独立演示仓库截取，不是产品概念图。**点击截图可查看原始高清尺寸**，手机端也能放大查看代码。适用于 Forge v0.4.0 的当前开发版本；快捷键可在 `F4` 中查看及调整。
+跟着一次实际操作走：打开项目，审查改动，再到本地 Shell 跑测试。文件、Git 和会话图来自独立演示仓库内实际运行的 Forge；部分控件细节沿用旧版实图。**点图可看原始尺寸。** 在终端输入焦点之外按 `F4`，可以查看当前生效的键位。
 
-> **先记住：** `F1` 文件、`F2` Git、`Ctrl+P` 找文件、`Ctrl+K` 命令面板、`F4` 快捷键、`F5` 帮助、`F8` 终端、`F9` 设置。当前版本不应再用旧文档中的 `?`、`,` 或单字母 `s/u` 作为默认全局快捷键。
+> **先记住：** `F1` 文件、`F2` Git、`Ctrl+P` 找文件、`Ctrl+K` 命令面板、`F4` 快捷键、`F5` 帮助、`F8` Agent / Shell、`F9` 设置。当前版本不应再用旧文档中的 `?`、`,` 或单字母 `s/u` 作为默认全局快捷键。
 
 ## 1. 安装、更新与启动
 
@@ -29,7 +29,7 @@ irm https://forge.runs-on.dev/install.txt | iex
 
 ```bash
 FORGE_INSTALL_DIR="$HOME/bin" sh install.sh
-FORGE_VERSION=v0.4.0 sh install.sh
+FORGE_VERSION=v0.7.2 sh install.sh
 ```
 
 上述环境变量也可以与在线安装脚本组合使用；已有本地脚本时从项目根目录执行。安装后，在仓库或普通文件夹中启动：
@@ -39,7 +39,9 @@ cd /path/to/your/project
 forge
 ```
 
-更新可执行 `forge update`，或者到 [GitHub Releases](https://github.com/creature-studio/forge/releases/latest) 手动下载安装。Windows 原生二进制不在当前预编译矩阵中，可通过 WSL 使用。
+也可运行 `forge .` 或 `forge path/to/project` 打开指定目录，或用 `forge README.md` 只打开单文件编辑器。含空格的路径请加引号。父目录已存在时，新文件只在保存时写入；`Ctrl+S` 保存，`Ctrl+O` 转到父工作区。
+
+Linux/macOS 用 `forge update --check` 检查、`forge update` 升级。各平台均可从 [GitHub Releases](https://github.com/creature-studio/forge/releases/latest) 手动下载对应平台的包。
 
 从源码运行：
 
@@ -52,11 +54,11 @@ cargo run -p forge
 
 ## 2. 认识 Forge 工作区
 
-[![Forge Files 工作区，左侧文件树与右侧源码预览](/assets/guide/files.webp)](/assets/guide/files.webp "打开高清截图")
+[![Forge Files 工作区，左侧文件树与右侧源码预览](/assets/current/workspace.webp)](/assets/current/workspace.webp "打开高清截图")
 
 *Files：真实演示仓库的文件树、Git 状态标识和右侧代码预览。*
 
-主界面分为四部分：左侧 **Activity Bar**（文件、Git、搜索、终端、设置）、可折叠的 **Sidebar**、右侧 **Preview**，以及底部随焦点变化的状态与快捷键提示。按 `Tab` / `Shift+Tab` 切换文件列表和预览的键盘焦点；右下角的提示只列出当前操作上下文中的常用能力。
+同一个项目有两张桌面：**Files** 浏览、编辑和审查代码；**Agent** 运行 Shell 和编程 CLI。`Alt+Shift+←` 切 Files，`Alt+Shift+→` 切 Agent，也可用鼠标切换。Files 界面有左侧导航、可折叠的侧栏、右侧预览，以及随焦点变化的底部快捷键提示。按 `Tab` / `Shift+Tab` 切换文件列表和预览的键盘焦点；右下角的提示只列出当前操作上下文中的常用能力。
 
 | 操作 | 方式 |
 | --- | --- |
@@ -117,7 +119,7 @@ Markdown 文件有两种模式：**Preview** 展示渲染后的内容，**Code**
 
 按 `F2` 进入 Source Control。左侧按 **CHANGES（未暂存）**、**STAGED（已暂存）** 和 **HISTORY（历史）** 分区显示。选择更改文件后，右侧展示 Diff；目录可能先显示折叠状态，可用 `Enter` 展开后选择文件。
 
-[![Forge 真实文件差异对比，含修改前后的行号](/assets/guide/git-diff.webp)](/assets/guide/git-diff.webp "打开高清截图")
+[![Forge 真实文件差异对比，含修改前后的行号](/assets/current/source-control.webp)](/assets/current/source-control.webp "打开高清截图")
 
 右侧 Diff 不局限于补丁的几行：在支持的文件和可用上下文中能展示完整文件，未修改行也可随之浏览。普通宽度使用并排对比；较窄布局可以通过焦点切换与滚动阅读。更改行的标记与行号帮助区分旧内容、新内容以及暂存状态。
 
@@ -209,25 +211,23 @@ Git Sidebar 下方的 **HISTORY** 展示近期提交。选择某次提交，右�
 
 编辑后按 `Esc`，如果存在未保存修改，会弹出保存、放弃或继续编辑的确认选择；**不要把 Esc 理解为自动保存**。代码预览区的文本选择与编辑器自己的选择是不同功能。在原生终端中，部分 Ctrl 组合键可能被外层终端或 tmux 捕获，请以 Forge 实际收到的输入及底部提示为准。
 
-## 14. 内嵌 Terminal 与多标签
+<span id="14-内嵌-terminal-与多标签"></span>
 
-[![Forge 嵌入式 Terminal，文件预览和 Shell 同屏显示](/assets/guide/terminal.webp)](/assets/guide/terminal.webp "打开高清截图")
+## 14. Agent 桌面与终端会话
 
-`F8` 打开底部 Terminal，Shell 在 Forge 中运行。再次按 `F8` 隐藏 Terminal **不会结束 Shell 会话**；重新打开可继续之前的输出。支持最多 8 个本地 Shell 标签页，标签栏右侧按钮 `+`、`‹/›`、`□`、`?`、`−` 分别为新建、切换、最大化、帮助、隐藏。标签右侧 `×` 或鼠标中键可关闭对应会话。
+[![项目的 Agent 桌面与本地 Shell 会话](/assets/current/sessions.webp)](/assets/current/sessions.webp "打开高清截图")
 
-| 操作 | 快捷键 |
-| --- | --- |
-| 打开 / 隐藏 Terminal | `F8` |
-| 新建 Terminal Tab | `Shift+F8` 或 `Ctrl+Shift+N` |
-| 最大化 / 还原 | `F11` |
-| 按序号切换标签 | `Alt+1`～`Alt+8` |
-| 下一标签 | `F12` |
-| 关闭当前标签 | `Ctrl+Shift+W` |
-| 从 Shell 返回 Forge 焦点 | `Ctrl+Shift+Tab` |
-| Terminal 操作说明 | Terminal 中 `F4` 或顶部 `?` |
-| 浏览 Shell 输出历史 | `Shift+PageUp / PageDown`；`Ctrl+Shift+Home / End` |
+**跑一次测试。** 从 Files 按 `F8` 进入 Agent，必要时会打开一个 Shell。输入项目自己的测试命令；`Alt+Shift+←` 返回 Files 审查修改，`Alt+Shift+→` 回来看输出。切桌面不会结束命令。终端有输入焦点时，普通按键和 `Esc` 交给当前程序；点侧栏或按 `Ctrl+Shift+Tab` 可将焦点还给 Forge。
 
-Terminal 有焦点时，普通按键以及 `Esc` 通常先交给 Shell 或 Shell 内部应用，而不是 Forge 的文件树。需要操作文件树时，先按 `Ctrl+Shift+Tab` 或通过鼠标切换焦点。Shell 会话结束与仅隐藏标签是不同操作。
+**启动编程助手。** 在 **+ Agent** 里选择已经安装的 CLI，或通过 **Add custom Agent** 配置自己的命令。图里是普通 Shell，不是 AI 对话。Forge 负责组织会话，不代替 CLI 自身的安装、登录和授权。
+
+**分清切换、重连和历史：**
+
+- 换桌面不会关掉正在运行的会话；明确关闭会话才会结束它。
+- Unix 可在启动新会话前将终端持久化设为 **Agents**（仅 Agent）或 **All**（也保留 Shell）。**Off** 对新会话关闭持久化。前端退出后，只有仍存活的持久 PTY 能重连到原进程；原生 Windows 不保活终端。
+- **Recent** 只读留存输出，不代表 Shell 或助手仍在运行，也不重放命令。支持持久化的平台可用 `forge runtime status` 查看运行时状态。
+
+**实验性协作。** Unix 持久运行时和兼容的 CLI 可由主助手委派任务给工作会话。消息入队不等于接单或完成；需要检查对应任务的回报。详见[协作指南](https://github.com/creature-studio/forge/blob/master/docs/agent-controller.md)。
 
 ## 15. 命令面板与功能发现
 
@@ -272,7 +272,7 @@ Terminal 有焦点时，普通按键以及 `Esc` 通常先交给 Shell 或 Shell
 
 1. 在项目目录运行 `forge`，按 `F1` 进入 Files。
 2. `Ctrl+P` 找到目标代码文件；通过预览和 `Ctrl+F` 查找关键逻辑。
-3. 用 `Ctrl+E` 小范围修改，保存退出；需要执行命令时按 `F8` 打开 Shell。
+3. 用 `Ctrl+E` 小范围修改，保存退出；需要执行命令时按 `F8` 到 Agent 桌面打开 Shell，再按 `Alt+Shift+←` 回到 Files。
 4. 按 `F2` 检查 CHANGES，选择文件，在右侧阅读完整 Diff。
 5. 确认无误后按 `Alt+A` 暂存；再次检查 STAGED 清单。
 6. 按 `c` 打开 Composer，输入提交标题，`Ctrl+S` 进入确认步骤。
@@ -302,7 +302,7 @@ Terminal 有焦点时，普通按键以及 `Esc` 通常先交给 Shell 或 Shell
 | Git | `Alt+B` / `Alt+W` | 分支 / Worktree |
 | Git | `Alt+Z` / `Alt+S` | Stash / Sync |
 | Git | `Alt+P` / `Alt+R` | Push / Pull（需要正确上下文） |
-| 终端 | `F8` / `F11` | 显示 / 最大化终端 |
+| 桌面 | `F8` / `Alt+Shift+←` / `Alt+Shift+→` | Agent 与 Shell 入口 / Files 桌面 / Agent 桌面 |
 | 工具 | `Ctrl+K` | 命令面板 |
 | 工具 | `F4` / `F5` / `F9` | 快捷键 / 帮助 / 设置 |
 | 通用 | `Ctrl+R` | 刷新文件与 Git 状态 |
@@ -321,3 +321,7 @@ Terminal 有焦点时，普通按键以及 `Esc` 通常先交给 Shell 或 Shell
 **界面太窄或代码太长？** 可以收起 Sidebar、使用 `Tab` 切换面板、调整 `Code auto wrap`、横向滚动或 Focus Overview。
 
 **安装、版本或系统兼容问题？** 参考 [Release 页面](https://github.com/creature-studio/forge/releases/latest) 和 [项目 README](https://github.com/creature-studio/forge)。
+
+## 开发预览（不属于 v0.7.2）
+
+开发中的两项改动是：新建未命名编辑缓冲区并在保存时选路径；为会话组明确绑定一份共享上下文。共享的是项目笔记，不会自动复制私人对话。这两项均不在 v0.7.2 下载包内；当前能直接使用哪些功能，请以对应版本发布说明为准。

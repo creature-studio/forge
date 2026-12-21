@@ -5,9 +5,9 @@ description: Real screenshots, installation, file navigation, source preview, Gi
 
 # Forge TUI User Guide
 
-A practical, screenshot-driven guide to the **current Forge v0.4.0 development version**. All screenshots come from a real running Forge terminal session with an isolated sample Git repository, not mockups. **Click any screenshot to open its original full-resolution image.** Check `F4` for your effective key bindings—custom bindings and terminal input capabilities can differ.
+Use this guide to open a project, review a change and test it in a local shell. The Files, Git and session captures are from a running Forge in an isolated demo repository. Some detailed control illustrations are from earlier builds. **Click a screenshot to see it at full resolution.** Check `F4` outside terminal input for effective shortcuts.
 
-> **Start here:** `F1` Files · `F2` Git · `Ctrl+P` Find file · `Ctrl+K` Commands · `F4` Shortcuts · `F5` Help · `F8` Terminal · `F9` Settings. Old shortcuts such as `?`, `,`, and plain `s/u` are no longer the defaults for Help, Settings, and Stage/Unstage.
+> **Start here:** `F1` Files · `F2` Git · `Ctrl+P` Find file · `Ctrl+K` Commands · `F4` Shortcuts · `F5` Help · `F8` Agent / Shell · `F9` Settings. Old shortcuts such as `?`, `,`, and plain `s/u` are no longer the defaults for Help, Settings, and Stage/Unstage.
 
 ## 1. Install and launch
 
@@ -32,13 +32,15 @@ cd /path/to/project
 forge
 ```
 
-Run `forge update` for self-update or obtain a package from [GitHub Releases](https://github.com/creature-studio/forge/releases/latest). For source builds, use `cargo build --release -p forge` inside the repository (Rust 1.89+ and Git required). Windows also has a native x64 ZIP release target; WSL is optional.
+On Linux or macOS, run `forge update --check` before `forge update`, or obtain a package from [GitHub Releases](https://github.com/creature-studio/forge/releases/latest). For source builds, use `cargo build --release -p forge` inside the repository (Rust 1.89+ and Git required). Windows also has a native x64 ZIP release target; WSL is optional.
+
+You can also open a folder explicitly with `forge .` or `forge path/to/project`, or open `forge README.md` as a standalone editor. Quote paths with spaces. A new file in an existing directory is not created until you save it. In the standalone editor `Ctrl+S` saves and `Ctrl+O` opens the parent workspace.
 
 ## 2. Workspace layout and navigation
 
-[![Real Forge Files workspace with a source preview](/assets/guide/files.webp)](/assets/guide/files.webp "View full-size screenshot")
+[![Real Forge Files workspace with a source preview](/assets/current/workspace.webp)](/assets/current/workspace.webp "View full-size screenshot")
 
-The Activity Bar contains Files, Source Control, Search, Terminal and Settings. The collapsible sidebar lists your files or Git changes; the preview area shows the selected file or diff; the footer lists the actions available in the current focus. Use `Tab` / `Shift+Tab` to move focus and `Ctrl+B` to collapse or reopen the sidebar.
+The **Files** desktop is for navigating, editing and reviewing a project; the **Agent** desktop is for shell and coding CLI sessions in that project. Use `Alt+Shift+Left` for Files or `Alt+Shift+Right` for Agent, or select the desktop with the mouse. The collapsible sidebar lists your files or Git changes; the preview area shows the selected file or diff; the footer lists the actions available in the current focus. Use `Tab` / `Shift+Tab` to move focus and `Ctrl+B` to collapse or reopen the sidebar.
 
 In a file tree, use `j/k` or arrow keys to move, `Enter` / `l` to open or expand, and `h` to collapse or move to the parent. `Home`, `End`, `PageUp` and `PageDown` navigate longer lists. Selecting a folder intentionally does not force a file preview. Use the right-click menu or Commands for create, rename, copy and delete operations; destructive actions require confirmation.
 
@@ -70,7 +72,7 @@ For Markdown files, `F3` toggles **Preview** (rendered) and **Code** (source). C
 
 Press `F2` to open Source Control. The sidebar separates **CHANGES** (working tree), **STAGED** (Git index) and **HISTORY** (commits). Expand folders with `Enter`, select a changed file and inspect its diff on the right.
 
-[![Git diff with side-by-side change views](/assets/guide/git-diff.webp)](/assets/guide/git-diff.webp "View full-size screenshot")
+[![Git diff with side-by-side change views](/assets/current/source-control.webp)](/assets/current/source-control.webp "View full-size screenshot")
 
 Forge supports full-file diff context, including unchanged lines where available. Use `Tab` to change focus; `Alt+Left` / `Alt+Right` or the horizontal scrollbar to view long lines. Click `[Open file]` in the diff heading or press `o` to locate the current working-tree file in Files. A single file may appear in both CHANGES and STAGED when it has both indexed and unindexed modifications.
 
@@ -106,13 +108,23 @@ Press `Alt+Z` to manage Git Stashes. Use `A` to save the current work, `Enter` t
 
 Select an editable file and press `Ctrl+E`. The lightweight editor supports selection, clipboard actions, line editing and undo/redo. Main keys: `Ctrl+S` Save, `Ctrl+C` Copy, `Ctrl+X` Cut, `Ctrl+V` Paste, `Ctrl+A` Select All, `Ctrl+Z` Undo, `Ctrl+Y` Redo. `Esc` exits or, if modified, opens a decision about saving, discarding or continuing editing. Unsaved edits are **not** silently saved.
 
-## 11. Embedded Terminal and tabs
+<span id="11-embedded-terminal-and-tabs"></span>
 
-[![Embedded shell with tabs and contextual key hints](/assets/guide/terminal.webp)](/assets/guide/terminal.webp "View full-size screenshot")
+## 11. Agent desktop and terminal sessions
 
-`F8` opens or hides an embedded local Shell without destroying its session. `F11` maximizes/restores it. Up to eight tabs can be opened with `Shift+F8` or `Ctrl+Shift+N` and selected using `Alt+1` through `Alt+8`. `F12` switches to the next tab, while `Ctrl+Shift+W` closes the current one. The bar's `+`, `‹`, `›`, `□`, `?`, and `−` buttons create, switch, maximize, show help and hide; middle-clicking a tab closes it.
+[![A local shell in the project’s Agent desktop](/assets/current/sessions.webp)](/assets/current/sessions.webp "View full-size screenshot")
 
-When the Shell has focus, **Esc and normal text belong to the Shell**. Use `Ctrl+Shift+Tab` to return focus to Forge. Scroll history with `Shift+PageUp/PageDown` or `Ctrl+Shift+Home/End`. Terminal help is available via its `?` button or `F4` while focused.
+**Start a shell.** From Files, press `F8` to enter Agent and open a shell if needed. Run your project’s test command. Press `Alt+Shift+Left` to review the change in Files and `Alt+Shift+Right` to return. Switching desktops does not close the running shell. Inside a focused terminal, ordinary input, including `Esc`, belongs to its process. Click the sidebar or use `Ctrl+Shift+Tab` to return focus to Forge.
+
+**Start a coding CLI.** Choose **+ Agent** and select an installed CLI, or **Add custom Agent** to configure one. The shell in the screenshot is not an AI response. Forge organizes sessions; your chosen CLI still needs its own installation, account and permissions.
+
+**Switch away, reconnect or read history?** These are different operations:
+
+- Switching desktops keeps a live session. Closing the actual session ends it.
+- On Unix, set terminal persistence to **Agents** (agent CLIs) or **All** (including shells) before launching a session to keep it beyond the frontend’s lifetime. **Off** disables persistence for new sessions. Reattach a surviving PTY to continue the original process. On native Windows the terminal is not retained across frontend exit.
+- **Recent** shows recorded output. Seeing it does not mean a shell or Agent is running, and it does not replay past commands. `forge runtime status` inspects runtime state on supported systems.
+
+**Experimental coordination.** With an updated persistent Unix runtime and a compatible CLI, a leader can assign work to another session. A queued message means input was enqueued, not that a worker accepted or finished the job. See the [coordination guide](https://github.com/creature-studio/forge/blob/master/docs/agent-controller.md).
 
 ## 12. Commands, Help and settings
 
@@ -150,7 +162,7 @@ Activity Bar icons, Terminal controls and Git Diff's `[Open file]` display toolt
 | `F6` / `F7` | Blame / Git Change Peek |
 | `Alt+G` / `Alt+H` | Git repository / file history |
 | `Alt+B` / `Alt+W` / `Alt+Z` | Branches / Worktrees / Stashes |
-| `F8` / `F11` / `Shift+F8` | Terminal / Maximize / New tab |
+| `F8` / `Alt+Shift+Left` / `Alt+Shift+Right` | Toggle Agent/Shell / Files desktop / Agent desktop |
 | `F4` / `F5` / `F9` | Shortcut manager / Help / Settings |
 | `Esc` | Close or return (except when Shell owns focus) |
 
@@ -158,10 +170,14 @@ Activity Bar icons, Terminal controls and Git Diff's `[Open file]` display toolt
 
 1. Launch `forge` in your repository, use `F1` and `Ctrl+P` to find the file.
 2. Read the preview, use `Ctrl+F` for in-file search and `Ctrl+E` for small edits.
-3. Use `F8` if you need to execute build or test commands in the embedded Shell.
+3. Press `F8` for a project shell, run the tests, then `Alt+Shift+Left` to return to Files.
 4. Go to Git with `F2`, select a changed file and review its full diff.
 5. Stage the verified change with `Alt+A` and confirm the STAGED list.
 6. Press `c`, compose a message and use `Ctrl+S` to review the commit.
 7. Inspect HISTORY and verify upstream status before any optional push.
 
 For release and compatibility details see [GitHub Releases](https://github.com/creature-studio/forge/releases/latest). For the most precise shortcut information, use `F4` in your own terminal rather than relying on old screenshots.
+
+## Development preview (not in v0.7.2)
+
+The development tree adds an untitled editor buffer with Save As and an explicit shared context binding for a session group. The context is a project note, not an automatic copy of private conversations. Neither feature is part of the v0.7.2 download; use the versioned release notes to decide what you can try today.

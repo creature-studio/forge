@@ -1,160 +1,94 @@
-# Forge TUI — Your project. One terminal.
+# Forge TUI
 
-**A unified terminal workspace for files, Git, code, and shell.**
+**Your project. One terminal.** Open a repository, find a line of code, stage the part of the diff you meant to change, then switch to the shell where your tests are running. Forge keeps the file view, Git review and terminal sessions together. Built with Rust and Ratatui by Creature Studio.
 
-Forge TUI by Creature Studio (`creature-studio/forge`) is an open-source terminal workspace built with Rust and Ratatui for Linux, macOS and native Windows. It combines a terminal file manager, Git client, code search and integrated terminal. Browse files, preview and edit code, review full-file diffs, stage changes, and manage branches, history, and stashes without switching between tools.
+[Website](https://forge.runs-on.dev/en/) · [Guide](https://forge.runs-on.dev/en/guide/) · [中文指南](https://forge.runs-on.dev/guide/) · [Download](https://github.com/creature-studio/forge/releases/latest) · [Changelog](CHANGELOG.md)
 
-[Official website](https://forge.runs-on.dev/en/) · [Practical guide](https://forge.runs-on.dev/en/guide/) · [Download](https://github.com/creature-studio/forge/releases/latest) · [中文介绍](https://forge.runs-on.dev/) · [Issues](https://github.com/creature-studio/forge/issues)
+![Forge Files desktop with the project tree beside an open source file](web/public/assets/current/workspace.webp)
 
-![Forge TUI live terminal demo: browse files, fuzzy search, review Git diffs, stage changes, and run tests in the integrated terminal](docs/assets/forge-tour.gif)
+## Install and open a project
 
-*29-second recording of a real Forge terminal session: browse, search, review a diff, stage a change, and run tests. [View full-resolution screenshots](https://forge.runs-on.dev/en/#features).*
+Prebuilt releases cover **Linux** (glibc, x86-64 and ARM64), **macOS** (Intel and Apple Silicon) and **Windows x64**. Git is needed for Git actions. A model account is not needed to use the file manager, editor, Git client or shell.
 
-Open a directory with `forge .` or `forge /path/to/project` (explicit paths
-are respected even inside a Git repository). With no argument, Forge keeps
-its usual current-directory/Git-root discovery.
-
-Run `forge settings.json` to open the full-screen standalone text editor;
-quote paths with spaces. A missing file with an existing parent directory
-is created only on save. **Ctrl+S** saves, **Ctrl+Q** or **Esc** closes,
-and **Ctrl+O** opens the parent workspace while preserving the editing buffer.
-Use `forge -- update` for a path that shares a name with a subcommand.
-
-## Terminal diagnostics
-
-For a terminal rendering bug, start a separate Forge instance with
-`FORGE_PTY_TRACE=agy forge /path/to/project` (replace `agy` with the exact
-terminal profile ID or executable basename). The capture is off by default,
-and only newly launched matching native PTY sessions are recorded. Set
-Terminal persistence to **Off** in the diagnostic instance; attached
-persistent sessions are not captured by this mode.
-
-Each matching session writes a private `forge-pty-*.jsonl` file in the
-system temporary directory (`TMPDIR` or `/tmp` on Unix). Events include
-the original PTY output bytes (Base64), resize geometry, committed VT screen
-text, incremental snapshot rows and final terminal-pane buffer rows, linked
-by parser revision and elapsed time. The 32 MiB per-session cap and bounded
-nonblocking queue keep diagnostic writes out of the rendering path; dropped
-events and the size limit are marked. An abrupt exit may leave an incomplete
-final record or omit the end marker.
-
-Capture is intended for short reproductions. Input events are not logged,
-but terminal output can contain echoed commands, source code, and secrets.
-Review the trace locally before sharing it, and delete it when finished.
-Do not replay raw bytes directly into a live terminal.
-
-## Why Forge?
-
-When working over SSH, in tmux, or in a local terminal, switching between a file manager, editor, and Git client interrupts your flow. Forge keeps files, Git changes, source search and shell sessions in one workspace so you can follow a project task without repeatedly switching tools.
-
-- **Files + Git, together.** Browse a tree with Git status, then switch to changes and staged files in the same app.
-- **Review before you commit.** Side-by-side diffs, full-file context, hunk/line staging, commit history and blame.
-- **Stay in the terminal.** Built-in syntax-highlighted previews, Markdown preview, search, lightweight editing, and embedded terminal tabs for CLI tools.
-- **Mouse and keyboard.** Click, drag splitters and scrollbars, open context menus, and use configurable shortcuts.
-- **Manage the complete Git loop.** Stage/unstage, commit, push/pull, branches, stash, and worktrees.
-- **Make it yours.** Themes, color-depth options, customizable shortcuts, and Unicode/ASCII/Nerd Font icon modes.
-
-Forge is a **terminal workspace**, not a replacement for every specialized tool. If you are comparing terminal development tools, read our [Lazygit comparison](https://forge.runs-on.dev/en/compare/lazygit/) and [Yazi comparison](https://forge.runs-on.dev/en/compare/yazi/). Forge connects these everyday workflows rather than trying to replace your favorite editor or every Git CLI operation.
-
-## Install
-
-**Linux** (x86_64 / aarch64, glibc), **macOS** (Intel / Apple Silicon), and **Windows x64** have prebuilt release targets. A Rust toolchain is not needed once the matching release is published.
+**Linux / macOS** ([inspect the script](install.sh)):
 
 ```sh
 curl -fsSL https://forge.runs-on.dev/install.sh | sh
 ```
 
-**Windows 10/11 x64** (PowerShell or Windows Terminal):
+**Windows PowerShell** ([inspect the script](install.ps1)):
 
 ```powershell
 irm https://forge.runs-on.dev/install.txt | iex
 ```
 
-The Windows installer verifies the ZIP checksum and installs `forge.exe` to `%LOCALAPPDATA%\Programs\Forge\bin`, adding it to your user PATH. Open a new terminal and run `forge` from a project directory. Windows upgrades use the same installer (close Forge before reinstalling); `forge update` remains Linux/macOS-only. Requires Git for Git actions. To inspect the installer, see [install.ps1](install.ps1).
-
-The installer downloads the appropriate [GitHub Release](https://github.com/creature-studio/forge/releases/latest), verifies its SHA-256 checksum, and installs into `~/.local/bin` by default. Review the [install script](install.sh) before running it, or [download a release manually](https://github.com/creature-studio/forge/releases/latest).
+Both installers check the downloaded archive against the release's SHA-256 list. The Unix default is `~/.local/bin`; Windows uses `%LOCALAPPDATA%\Programs\Forge\bin` and updates the user PATH. On Unix, add the install directory to `PATH` if needed; on Windows, open a new terminal after installation. You can also [download an archive and its checksum](https://github.com/creature-studio/forge/releases/latest).
 
 ```sh
-cd /path/to/your/project
-forge
+forge .              # Open this directory, even inside a larger Git repository
+forge "notes.md"     # Open one file in the standalone editor
 ```
 
-Make sure `~/.local/bin` is on your `PATH`. To check for and install updates:
+A new file isn't created until you save it. In the standalone editor, **Ctrl+S** saves and **Ctrl+O** opens the parent workspace without losing the buffer. For a path named like a command, use `forge ./update`. On Linux/macOS, `forge update --check` checks for an update; on Windows, close Forge and rerun the installer.
 
-```sh
-forge update --check
-forge update
-```
+## Follow a change through Forge
 
-Installation options: `FORGE_INSTALL_DIR=/your/bin` changes the destination and `FORGE_VERSION=v0.3.0` pins a release. See the [release and update guide](docs/releasing.md) for details. Windows x64 releases use a native MSVC ZIP archive; WSL remains an alternative.
+**1. Find the code.** In the **Files** desktop, use **Ctrl+P** to find a file by name. To search for text across the project, use the search icon or the **Ctrl+K** command palette. Read the source, switch Markdown between preview and code with **F3**, or press **Ctrl+E** to edit.
 
-## See it in action
+**2. Review the diff.** **F2** opens the Git view in the same project. Select a changed file, review its diff in context, then use **Alt+A** to stage the selection or **Alt+U** to unstage it. Need just part of a file? Use the diff's hunk or line actions. Open the commit composer with **c** when the staged set is right. Branches, stashes, worktrees, history and blame are available without leaving Forge.
 
-Every image below was captured from a **running Forge TUI**, using an isolated demo Git repository. The [illustrated Chinese guide](https://forge.runs-on.dev/guide/) now includes 19 updated screenshots and step-by-step workflows.
+![Forge Source Control showing changed files and a selected diff](web/public/assets/current/source-control.webp)
 
-| Files & source preview | Full Git diff |
+**3. Run the tests.** Click **Agent** in the top bar and choose **+ Shell**. Run the project's test command in that shell. Switch back to **Files** to inspect a failure; the running command stays in its session. Click **Agent** again to return to the same terminal. This desktop works with an ordinary shell even when no coding agents are installed.
+
+![Forge Agent desktop with a project session sidebar and an ordinary shell](web/public/assets/current/sessions.webp)
+
+*All three views show Forge running against an isolated demo repository. The terminal in the third image is a shell, not a simulated model conversation.*
+
+### Keep a terminal after closing the UI
+
+On **Linux, WSL and macOS**, **F9 → Keep sessions in background** selects which **new** sessions a separate runtime retains: **Off**, **Agents** (agent profiles only) or **All** (including shells). Returning to a retained session reconnects to the original process; explicitly closing the session ends it. **Recent** is retained output, not a live shell or a resumed model conversation. Native **Windows** supports local sessions, not this persistent runtime.
+
+### Use your own coding CLI (optional)
+
+Choose **+ Agent** for a CLI already installed on your PATH, such as Codex, Claude Code, OpenCode, Gemini CLI or Droid. Add other commands through **+ Agent → Add custom Agent**. Forge doesn't bundle the models or sign in for you. Group related sessions in the sidebar and use **Review changes** to see what changed across the repository; that view doesn't assign each diff to a particular agent.
+
+**Experimental orchestration** is separate from opening a CLI. On a compatible Unix persistent runtime, **+ Orchestrator** can start a controller that hands a named task to a worker. The controller can read the worker's explicit report. Queuing terminal input or seeing an idle prompt does **not** establish that the task succeeded. When an agent needs login or approval, handle it in that agent's terminal. See the [controller workflow](docs/agent-controller.md) and [custom CLI setup](docs/orchestrator-skill.md#adding-a-custom-cli) before trying it.
+
+## Shortcuts to start with
+
+| In the workspace | Action |
 | --- | --- |
-| ![Files and source preview](web/public/assets/guide/files.webp) | ![Full Git diff](web/public/assets/guide/git-diff.webp) |
-| **Global content search** | **Commit composer** |
-| ![Search results with code context](web/public/assets/guide/search-global.webp) | ![Commit composer with staged files](web/public/assets/guide/commit.webp) |
-| **Embedded terminal** | **Settings** |
-| ![Shell tabs within Forge](web/public/assets/guide/terminal.webp) | ![Settings panel](web/public/assets/guide/settings.webp) |
+| **F1** / **F2** | Files tree / Git view |
+| **Ctrl+P** / **Ctrl+K** | Find a file / command palette |
+| **Alt+Shift+←** / **Alt+Shift+→** | Switch between the Files and Agent desktops |
+| **F8** | Enter the Agent terminal from Files; return to Files from an active terminal |
+| **F6** / **F7** | Blame details / change peek in source view |
+| **F4** / **F5** / **F9** | Shortcut settings / help / settings |
 
-## Key capabilities
+Focused editors, terminals and dialogs have their own keys. If a terminal host intercepts a shortcut, the desktop tabs, toolbar and context menus also work with the mouse. See the [shortcut reference](docs/keyboard-shortcuts.md).
 
-- **Files and Git in one workspace:** folder navigation, fuzzy file finding, Markdown/source previews, full-file diffs and staged/unstaged views.
-- **Integrated development controls:** lightweight text editor, real Shell tabs with persistent sessions when hidden, in-file and global search.
-- **Git review and management:** commit composer, history (right-click HISTORY to switch Tree / Flat file view), blame, source change peek, branches, stashes and worktrees.
-- **TUI-first UI:** configurable themes, Focus Overview, scrollbars, collapsible Activity Bar, contextual footer and hover tooltips.
+## Build and explore
 
-## Keyboard-first quick start
-
-| Key | Action |
-| --- | --- |
-| `F1` / `F2` | Files / Git |
-| `Ctrl+P` | Find files by name |
-| `Ctrl+F` (preview focused) | Search inside the current file |
-| `Ctrl+K` | Command palette, including global content search |
-| `Ctrl+R` | Refresh files and Git status |
-| `Alt+R` (content search panel) | Toggle regular expressions |
-| `F3` | Toggle Markdown preview and source |
-| `F6` / `F7` | Blame details / Git Change Peek (source mode) |
-| `+` / `-`, `x`, `n` / `p` (Peek open) | Stage / unstage change or selected diff rows, confirm discard, next / previous change |
-| `Ctrl+E` | Edit selected file |
-| `F4` / `F5` | Shortcut manager / Help |
-| `F9` | Settings |
-| `Alt+A` / `Alt+U` (Git) | Stage / unstage |
-| `c` (Git) | Commit composer; `Ctrl+S` reviews the commit |
-| `Alt+B` / `Alt+Z` | Branches / Stashes |
-| `F8` / `Shift+F8` | Show Terminal / New Shell tab |
-
-The old `?` (Help), `,` (Settings) and single-letter `s/u` (stage/unstage) shortcuts are **not** the current defaults. Always use `F4` to see effective bindings; some keys depend on the focused panel. Mouse support includes hover tooltips, text selection, clickable controls and scrollbars.
-
-## Build from source
-
-Requires Rust **1.89+** and Git:
+Rust **1.89+** and Git:
 
 ```sh
 git clone https://github.com/creature-studio/forge.git
 cd forge
-cargo build --release -p forge
+cargo build --release --locked -p forge
 cargo test --workspace
 ```
 
-The executable is produced at `target/release/forge`.
+The executable is `target/release/forge` (Windows: `target\release\forge.exe`). The examples above target [v0.7.2](https://github.com/creature-studio/forge/releases/tag/v0.7.2). Development builds can also support editing source directly in the Files pane and reading a session group's shared context with `forge context`. Those changes are not in v0.7.2; check `forge --version` and `forge --help` before following instructions for a development build.
 
-## Docs & community
+- [Workspace capabilities](docs/workspace-capabilities.md) · [Session and runtime behavior](docs/runtime-orchestration.md)
+- [Release and update guide](docs/releasing.md) · [Themes](docs/themes.md) · [Syntax highlighting](docs/syntax-highlighting.md)
+- [How Forge compares to Lazygit](https://forge.runs-on.dev/en/compare/lazygit/) · [How it compares to Yazi](https://forge.runs-on.dev/en/compare/yazi/)
+- [Report an issue](https://github.com/creature-studio/forge/issues) · [MIT license](LICENSE)
 
-- [中文操作文档](https://forge.runs-on.dev/guide/)
-- [发布说明 / Release notes](https://forge.runs-on.dev/releases/)
-- [Practical guide: file browsing, Git staging, comparison and limits](https://forge.runs-on.dev/en/guide/)
-- [Engineering: bounded filesystem events in a Rust Git TUI](https://forge.runs-on.dev/en/engineering/git-refresh/)
-- [Detailed usage and developer reference](docs/usage-reference.md)
-- [Skill-driven Agent coordination (experimental)](docs/agent-controller.md)
-- [Add a custom CLI and configure its Leader instructions](docs/orchestrator-skill.md#adding-a-custom-cli)
-- [Releases and self-update](docs/releasing.md)
-- [Themes](docs/themes.md)
-- [Syntax highlighting](docs/syntax-highlighting.md)
-- [Report a bug or request a feature](https://github.com/creature-studio/forge/issues)
+<details>
+<summary>Diagnose a terminal rendering issue</summary>
 
-Forge is open-source under the [MIT license](LICENSE). Contributions and practical feedback are welcome.
+In a separate instance, set Terminal persistence to **Off** and launch a matching local session with `FORGE_PTY_TRACE=agy forge .` (replace `agy` with the exact profile ID or executable name). Tracing is off by default and does not record attached persistent sessions. The bounded `forge-pty-*.jsonl` trace in the system temporary directory contains PTY output and screen data. That output can include echoed commands, private code and credentials. Review it locally before sharing, don't replay raw output in a terminal, and delete it after diagnosing the problem.
+
+</details>

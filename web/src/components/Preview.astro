@@ -6,111 +6,27 @@ interface Props {
 }
 const { english = false } = Astro.props;
 
-const views = english
-  ? [
-      {
-        id: 'files',
-        key: 'F1',
-        label: 'Files',
-        src: '/assets/guide/files.webp',
-        width: 1598,
-        height: 898,
-        alt: 'Real Forge TUI showing file tree with Git status badges and syntax-highlighted Rust code preview',
-        caption: 'Browse the repository tree with live Git badges and instant syntax-highlighted preview.',
-      },
-      {
-        id: 'diff',
-        key: 'F2',
-        label: 'Git Diff',
-        src: '/assets/guide/git-diff.webp',
-        width: 1598,
-        height: 898,
-        alt: 'Real Forge TUI showing full-file side-by-side Git diff and changed file list',
-        caption: 'Inspect full-file diffs with surrounding context, hunk markers, and clickable Focus Overview.',
-      },
-      {
-        id: 'search',
-        key: 'Ctrl+Shift+F',
-        label: 'Search',
-        src: '/assets/guide/search-global.webp',
-        width: 1598,
-        height: 898,
-        alt: 'Real Forge TUI global content search modal with live source context',
-        caption: 'Search across the workspace with matching source context. If your terminal intercepts Ctrl+Shift+F, use the Search icon or Ctrl+K → Search file contents.',
-      },
-      {
-        id: 'commit',
-        key: 'c',
-        label: 'Commit',
-        src: '/assets/guide/commit.webp',
-        width: 1598,
-        height: 898,
-        alt: 'Real Forge TUI commit composer with staged files',
-        caption: 'Stage files or ranges, compose your commit message, and review indexed changes before committing.',
-      },
-      {
-        id: 'terminal',
-        key: 'F8',
-        label: 'Shell',
-        src: '/assets/guide/terminal.webp',
-        width: 1598,
-        height: 898,
-        alt: 'Real Forge TUI running in WSL with a Rust code preview and OpenAI Codex CLI in its embedded terminal',
-        caption: 'Run Codex CLI in an embedded PTY shell alongside your files and code preview.',
-      },
-    ]
-  : [
-      {
-        id: 'files',
-        key: 'F1',
-        label: '文件树',
-        src: '/assets/guide/files.webp',
-        width: 1598,
-        height: 898,
-        alt: '真实 Forge TUI 界面：左侧带 Git 状态的文件目录树与右侧语法高亮源码预览',
-        caption: '在同一视图浏览项目目录树、实时 Git 修改状态与语法高亮代码预览。',
-      },
-      {
-        id: 'diff',
-        key: 'F2',
-        label: 'Git Diff',
-        src: '/assets/guide/git-diff.webp',
-        width: 1598,
-        height: 898,
-        alt: '真实 Forge TUI 界面：Git 变更列表与完整文件上下文差异对比',
-        caption: '查看完整文件上下文 Diff、改动位置导航条，按文件或范围快速暂存。',
-      },
-      {
-        id: 'search',
-        key: 'Ctrl+Shift+F',
-        label: '全局搜索',
-        src: '/assets/guide/search-global.webp',
-        width: 1598,
-        height: 898,
-        alt: '真实 Forge TUI 界面：全局内容搜索与代码上下文预览',
-        caption: '全局检索代码内容并联动源码上下文。若终端拦截 Ctrl+Shift+F，可点击搜索图标或通过 Ctrl+K 命令面板进入。',
-      },
-      {
-        id: 'commit',
-        key: 'c',
-        label: '暂存提交',
-        src: '/assets/guide/commit.webp',
-        width: 1598,
-        height: 898,
-        alt: '真实 Forge TUI 界面：Commit 撰写面板与已暂存变更',
-        caption: '清晰区分已暂存与工作区改动，在弹窗内撰写并复核每一次 Git 提交。',
-      },
-      {
-        id: 'terminal',
-        key: 'F8',
-        label: '内嵌终端',
-        src: '/assets/guide/terminal.webp',
-        width: 1598,
-        height: 898,
-        alt: '真实 WSL Forge TUI 界面：上方 Rust 代码预览与下方内嵌终端中的 Codex CLI',
-        caption: '在内嵌 PTY 终端运行 Codex CLI，同时浏览项目文件和源码，无需切换窗口。',
-      },
-    ];
+// Frames are captured from a running Forge using an isolated sample project.
+const views = [
+  {
+    id: 'files', key: 'F1', label: english ? 'Files' : '文件',
+    src: '/assets/current/workspace.webp',
+    alt: english ? 'Forge Files desktop: project tree beside the selected source file' : 'Forge Files 桌面：项目文件树与选中的源码文件',
+    caption: english ? 'Files · Select a file to read its source; keep the tree in view.' : 'Files · 从左侧选中文件，在右侧直接读源码。',
+  },
+  {
+    id: 'diff', key: 'F2', label: english ? 'Git review' : '审查差异',
+    src: '/assets/current/source-control.webp',
+    alt: english ? 'Forge source control with a changed file and its Git diff' : 'Forge 源码管理：变更文件与对应的 Git 差异',
+    caption: english ? 'Git · Review what changed before adding it to the next commit.' : 'Git · 暂存之前，先看清哪些行会进入下一次提交。',
+  },
+  {
+    id: 'terminal', key: 'F8', label: english ? 'Sessions' : '项目会话',
+    src: '/assets/current/sessions.webp',
+    alt: english ? 'Forge Agent desktop showing a local shell session in the demo project' : 'Forge Agent 桌面：演示项目中正在运行的本地 Shell 会话',
+    caption: english ? 'Agent · A local shell in this project. Launch a coding CLI separately when you want one.' : 'Agent · 图中是项目的本地 Shell；需要编程助手时，再单独启动已安装的 CLI。',
+  },
+];
 ---
 <div class="workspace-stage hero-stagger-3" data-workspace-stage aria-label={english ? 'Interactive Forge TUI screenshots' : '真实 Forge TUI 交互截图预览'}>
   <div class="stage-chrome">
@@ -148,8 +64,8 @@ const views = english
         <a href={view.src} target="_blank" rel="noopener" aria-label={english ? `Open full-resolution screenshot: ${view.label}` : `在新窗口打开高清原图：${view.label}`}>
           <img
             src={view.src}
-            width={view.width}
-            height={view.height}
+            width="1322"
+            height="705"
             alt={view.alt}
             loading={index === 0 ? 'eager' : 'lazy'}
             fetchpriority={index === 0 ? 'high' : 'auto'}
@@ -171,6 +87,10 @@ const views = english
     </a>
   </div>
 </div>
+
+<style>
+  .stage-viewport { aspect-ratio: 1322 / 705; }
+</style>
 
 <script>
   const stages = document.querySelectorAll<HTMLElement>('[data-workspace-stage]');
@@ -202,7 +122,10 @@ const views = english
     tabs.forEach((tab, idx) => {
       tab.addEventListener('click', () => activate(idx));
       tab.addEventListener('keydown', (event) => {
-        if (event.key === 'ArrowRight') {
+        if (event.key === 'Home' || event.key === 'End') {
+          event.preventDefault();
+          activate(event.key === 'Home' ? 0 : tabs.length - 1, true);
+        } else if (event.key === 'ArrowRight') {
           event.preventDefault();
           activate((idx + 1) % tabs.length, true);
         } else if (event.key === 'ArrowLeft') {

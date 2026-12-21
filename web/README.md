@@ -17,7 +17,7 @@ python3 scripts/check-site-seo.py
 ```
 
 `web/dist/` is the production output and is the only directory deployed.
-`web/public/` contains the real terminal screenshots and icons. The root
+`web/public/assets/current/` holds the three real product screenshots shared by the homepage, practical guides and root README. Keep their paths and captions in sync: Files, source control and a local shell session. Never illustrate an AI response with a plain shell capture. `web/public/` also contains the detailed guide images and icons. The root
 `install.sh` is copied to `web/public/install.sh` before each production build,
 so the download stays in sync. The public directory also contains `robots.txt`.
 Astro's sitemap integration generates `sitemap-index.xml` and
