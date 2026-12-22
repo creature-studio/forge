@@ -13,6 +13,11 @@ pub(super) struct SessionGroup {
     pub name: String,
     pub rank: u64,
     pub collapsed: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub shared_context: Option<u64>,
+}
+impl SessionGroup {
+    pub(super) fn context_id(&self) -> u64 { self.shared_context.unwrap_or(self.id) }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -135,6 +140,7 @@ impl TerminalSessions {
                 name: name.clone(),
                 rank,
                 collapsed: group.collapsed_groups.contains(&name),
+                shared_context: None,
             });
         }
         self.dormant.entry(Self::root_key(root)).or_insert(group);
@@ -271,6 +277,7 @@ impl TerminalSessions {
                 .or_default()
                 .tabs
                 .push(RestorableTab {
+                    context_binding: crate::group_context::Binding::Unbound,
                     runtime_id: Some(session.id),
                     profile_id: session.profile_id,
                     sidebar_rank: Some(rank),
@@ -532,6 +539,11 @@ impl TerminalSessions {
             .iter_mut()
             .find(|g| g.id == id)
     }
+    pub(super) fn set_group_context(&mut self, root: &Path, id: u64, context: u64) -> bool {
+        let Some(group) = self.group_mut(root, id) else { return false; };
+        group.shared_context = (id != context).then_some(context);
+        true
+    }
     fn insert_group(&mut self, root: &Path, name: &str, rank: u64) -> u64 {
         if let Some(id) = self.group_id(root, name) {
             return id;
@@ -544,6 +556,7 @@ impl TerminalSessions {
             name: name.into(),
             rank,
             collapsed: false,
+            shared_context: None,
         });
         id
     }

@@ -1,6 +1,6 @@
 //! Identity and bookmarks for workbench content tabs.
-//! Preview jobs remain owned by the existing PreviewState; inactive tabs
-//! retain only small navigation metadata, not copies of document buffers.
+//! Tab identity and bookmarks are separate from document content. Live
+//! editor buffers remain owned by EditingState, including inactive drafts.
 use super::*;
 
 pub(super) type TabId = u64;
@@ -197,6 +197,11 @@ impl App {
         if self.in_git_sidebar() || !matches!(self.preview_state.preview_mode, PreviewMode::File) {
             return None;
         }
+        if self.editing.in_preview {
+            if let Some(path) = self.active_editor_path() {
+                return Some(path);
+            }
+        }
         if let Some(pending) = &self.preview_state.pending_preview {
             return Some(&pending.path);
         }
@@ -279,10 +284,44 @@ impl App {
                 .is_some_and(|path| path.starts_with(self.files.root()))
     }
 
+    /// Editing fixes the transient document's identity without duplicating
+    /// its text or resetting the existing bookmark.
+    pub(super) fn pin_editor_document(&mut self, path: &Path) {
+        if self.workspace_tabs.for_path(path).is_none() {
+            let bookmark = self.workspace_bookmark();
+            self.workspace_tabs.pin(path.to_owned(), bookmark);
+        }
+    }
+
+    pub(super) fn forget_editor_tab(&mut self, path: &Path) {
+        if let Some(id) = self.workspace_tabs.for_path(path).map(|tab| tab.id) {
+            self.tab_interaction.forget(tab_group::TabKey::Document(id));
+            self.workspace_tabs.close(id);
+        }
+    }
+
+    pub(super) fn rename_editor_tab(&mut self, old: &Path, new: &Path) {
+        let Some(id) = self.workspace_tabs.for_path(old).map(|tab| tab.id) else {
+            self.pin_editor_document(new);
+            return;
+        };
+        // A Save As must keep the originating tab ID. The caller must
+        // already have excluded another live buffer at the destination.
+        if let Some(duplicate) = self.workspace_tabs.for_path(new).map(|tab| tab.id) {
+            if duplicate != id {
+                self.tab_interaction.forget(tab_group::TabKey::Document(duplicate));
+                self.workspace_tabs.close(duplicate);
+            }
+        }
+        if let Some(tab) = self.workspace_tabs.tabs.iter_mut().find(|tab| tab.id == id) {
+            tab.content = TabContent::File(new.to_owned());
+        }
+    }
+
     /// Pin the exact selected file even if its asynchronous preview is
     /// still loading. Never capture the previous document's bookmark.
     pub(super) fn pin_selected_file_tab(&mut self) {
-        if self.write_busy() {
+        if self.navigation_busy() {
             return;
         }
         let Some(entry) = self
@@ -362,6 +401,7 @@ impl App {
         {
             self.focus_workspace_input();
             self.session.focus = PaneFocus::Preview;
+            self.maybe_open_direct_editor();
             return;
         }
         self.remember_workspace_tab();
@@ -371,6 +411,11 @@ impl App {
                 if self.in_git_sidebar() {
                     self.leave_git_sidebar();
                 }
+                // A deleted or untitled document can still have a live
+                // in-memory draft. It must not depend on a successful disk reveal.
+                if !path.is_file() && self.restore_parked_inline(&path) {
+                    return;
+                }
                 self.reveal_file(path.clone(), bookmark.line.max(1));
                 if self.navigation.has_pending() {
                     self.workspace_tabs.restore = Some(id);
@@ -378,6 +423,7 @@ impl App {
                     && !self.preview_state.preview_loading
                 {
                     self.apply_workspace_bookmark(bookmark);
+                    self.maybe_open_direct_editor();
                 }
             }
             TabContent::WorkingDiff { repo, path, side } => {
@@ -437,7 +483,7 @@ impl App {
     }
 
     pub(super) fn handle_workspace_tab_action(&mut self, action: TabAction) {
-        if self.write_busy() {
+        if self.navigation_busy() || self.editing.exit_confirmation() {
             return;
         }
         match action {
@@ -490,14 +536,24 @@ impl App {
                 } else {
                     self.active_workspace_tab()
                 };
+                let Some(content) = self.workspace_tabs.get(id).map(|tab| tab.content.clone()) else {
+                    return;
+                };
+                if let TabContent::File(path) = &content {
+                    if !self.request_close_editor_path(path) {
+                        return;
+                    }
+                }
                 self.tab_interaction.forget(tab_group::TabKey::Document(id));
-                if let Some(next) = self.workspace_tabs.close(id) {
-                    if active == Some(id) {
+                let next = self.workspace_tabs.close(id);
+                if active == Some(id) {
+                    if matches!(content, TabContent::File(_)) {
+                        self.request_file_preview(None);
+                    }
+                    if let Some(next) = next {
                         self.activate_workspace_tab(next);
                     }
                 }
-                // Closing the final pinned tab returns to the ordinary
-                // transient preview; it never closes an editor or a PTY.
             }
             TabAction::Cycle(backward) => {
                 if self.terminals_in_main_group() {

@@ -7,6 +7,7 @@ use std::{
 };
 
 const STUB: &str = include_str!("../../../skills/forge-orchestrator/SKILL.md");
+const CONTEXT_STUB: &str = include_str!("../../../skills/forge-context/SKILL.md");
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Provider {
@@ -24,6 +25,34 @@ impl Provider {
     }
 
     pub fn install(self) -> Result<PathBuf> {
+        self.install_named("forge-orchestrator", STUB)
+    }
+
+    pub fn install_context(self) -> Result<PathBuf> {
+        self.install_named("forge-context", CONTEXT_STUB)
+    }
+
+    /// The common Agent Skills root covers Codex, Antigravity, Gemini,
+    /// OpenCode and Droid. Claude and compatible Grok Build use the Claude root.
+    /// Respect an explicit Claude config directory as well.
+    pub fn install_context_all() -> Result<Vec<PathBuf>> {
+        let home = std::env::home_dir().context("home directory unavailable")?;
+        ensure!(home.is_absolute(), "home directory must be absolute");
+        let universal = Self::Codex.install_context()?;
+        let claude = Self::Claude.install_context()?;
+        let default_claude = home.join(".claude/skills");
+        let mut installed = vec![universal, claude.clone()];
+        if claude != default_claude.join("forge-context/SKILL.md") {
+            installed.push(install_skill(
+                &default_claude,
+                "forge-context",
+                CONTEXT_STUB,
+            )?);
+        }
+        Ok(installed)
+    }
+
+    fn install_named(self, name: &str, content: &str) -> Result<PathBuf> {
         let home = std::env::home_dir().context("home directory unavailable")?;
         let root = match self {
             Self::Codex => home.join(".agents/skills"),
@@ -33,11 +62,11 @@ impl Provider {
                 .join("skills"),
         };
         ensure!(root.is_absolute(), "skill directory must be absolute");
-        install_stub(&root)
+        install_skill(&root, name, content)
     }
 }
 
-fn existing_matches(path: &Path) -> Result<bool> {
+fn existing_matches(path: &Path, expected: &str) -> Result<bool> {
     match fs::symlink_metadata(path) {
         Ok(meta) => {
             ensure!(
@@ -47,10 +76,10 @@ fn existing_matches(path: &Path) -> Result<bool> {
             );
             let mut content = Vec::new();
             fs::File::open(path)?
-                .take(STUB.len() as u64 + 1)
+                .take(expected.len() as u64 + 1)
                 .read_to_end(&mut content)?;
             ensure!(
-                content == STUB.as_bytes(),
+                content == expected.as_bytes(),
                 "existing skill differs; refusing to overwrite: {}",
                 path.display()
             );
@@ -61,20 +90,20 @@ fn existing_matches(path: &Path) -> Result<bool> {
     }
 }
 
-fn install_stub(root: &Path) -> Result<PathBuf> {
-    let dir = root.join("forge-orchestrator");
+fn install_skill(root: &Path, name: &str, content: &str) -> Result<PathBuf> {
+    let dir = root.join(name);
     fs::create_dir_all(&dir)?;
     let path = dir.join("SKILL.md");
-    if existing_matches(&path)? {
+    if existing_matches(&path, content)? {
         return Ok(path);
     }
     let mut tmp = tempfile::NamedTempFile::new_in(&dir)?;
-    tmp.write_all(STUB.as_bytes())?;
+    tmp.write_all(content.as_bytes())?;
     tmp.flush()?;
     match tmp.persist_noclobber(&path) {
         Ok(_) => Ok(path),
         Err(e) if e.error.kind() == io::ErrorKind::AlreadyExists => {
-            if existing_matches(&path)? {
+            if existing_matches(&path, content)? {
                 Ok(path)
             } else {
                 bail!("skill changed during installation")
@@ -87,6 +116,9 @@ fn install_stub(root: &Path) -> Result<PathBuf> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    fn install_stub(root: &Path) -> Result<PathBuf> {
+        install_skill(root, "forge-orchestrator", STUB)
+    }
     #[test]
     fn stable_stub_is_idempotent_and_preserves_user_changes() {
         let dir = tempfile::tempdir().unwrap();

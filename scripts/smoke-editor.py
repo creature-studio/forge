@@ -67,7 +67,7 @@ with tempfile.TemporaryDirectory(prefix='forge-editor-') as directory:
         if not args.open_file:
             send(b'\x05')
         drain(.5)
-        assert b'Copy selection / line' in transcript, 'editor did not load'
+        assert b'F4 Shortcuts' in transcript, 'editor did not load'
         # Editor input deliberately avoids a redundant reactive repaint. Modal
         # transitions must still appear on the event loop's immediate frame.
         send(b'\x1bOS')  # F4.

@@ -39,6 +39,7 @@ pub(super) struct PreviewSelection {
     anchor: Option<Point>,
     head: Option<Point>,
     dragging: bool,
+    drag_pointer: Option<(u16, u16)>,
     /// Keyboard selection uses character-boundary positions (end exclusive).
     /// Mouse selection retains its original inclusive-cell semantics.
     keyboard_anchor: Option<Point>,
@@ -70,11 +71,26 @@ fn gutter_width(cells: &[CellText], numbered: bool) -> usize {
     0
 }
 
+/// The first/last visible row is an edge too: terminals may not report
+/// coordinates beyond their own window.
+pub(super) fn edge_scroll_direction(area: Rect, y: u16) -> isize {
+    if area.height == 0 {
+        0
+    } else if y < area.y || (area.height > 1 && y == area.y) {
+        -1
+    } else if y >= area.bottom() || (area.height > 1 && y == area.bottom() - 1) {
+        1
+    } else {
+        0
+    }
+}
+
 impl PreviewSelection {
     pub fn clear(&mut self) {
         self.anchor = None;
         self.head = None;
         self.dragging = false;
+        self.drag_pointer = None;
         self.keyboard_anchor = None;
         self.keyboard_caret = None;
         self.rows.clear();
@@ -213,6 +229,7 @@ impl PreviewSelection {
         self.anchor = Some(point);
         self.head = None;
         self.dragging = true;
+        self.drag_pointer = None;
     }
 
     pub fn move_to(&mut self, area: Rect, scroll: usize, x: u16, y: u16, release: bool) {
@@ -229,12 +246,24 @@ impl PreviewSelection {
         };
         self.head = self.anchor.filter(|anchor| *anchor != point).map(|_| point);
         if release {
-            self.dragging = false;
+            self.end_drag();
+        } else {
+            self.drag_pointer = Some((x, y));
         }
     }
 
     pub(super) fn end_drag(&mut self) {
         self.dragging = false;
+        self.drag_pointer = None;
+    }
+
+    pub(super) fn scroll_edge(&self, area: Rect) -> Option<(u16, u16, isize)> {
+        if !self.dragging || area.width == 0 || area.height == 0 {
+            return None;
+        }
+        let (x, y) = self.drag_pointer?;
+        let direction = edge_scroll_direction(area, y);
+        (direction != 0).then_some((x, y, direction))
     }
 
     pub fn is_dragging(&self) -> bool {

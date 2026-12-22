@@ -124,6 +124,11 @@ pub(crate) fn parse_event(
         b'\x7F' => Ok(Some(InternalEvent::Event(Event::Key(
             KeyCode::Backspace.into(),
         )))),
+        // Preserve what the wire actually carried. Editors may treat legacy BS
+        // as Backspace without changing how an embedded shell receives Ctrl+H.
+        b'\x08' => Ok(Some(InternalEvent::Event(Event::Key(KeyEvent::new_with_kind_and_state(
+            KeyCode::Char('h'), KeyModifiers::CONTROL, KeyEventKind::Press, KeyEventState::LEGACY_BACKSPACE,
+        ))))),
         c @ b'\x01'..=b'\x1A' => Ok(Some(InternalEvent::Event(Event::Key(KeyEvent::new(
             KeyCode::Char((c - 0x1 + b'a') as char),
             KeyModifiers::CONTROL,
@@ -1024,6 +1029,21 @@ mod tests {
             parse_event(b"\t", false).unwrap(),
             Some(InternalEvent::Event(Event::Key(KeyCode::Tab.into()))),
         );
+    }
+
+    #[test]
+    fn literal_bs_and_explicit_ctrl_h_remain_distinguishable() {
+        let key = |data: &[u8]| match parse_event(data, false).unwrap().unwrap() {
+            InternalEvent::Event(Event::Key(key)) => key,
+            _ => panic!("expected a key"),
+        };
+        let bs = key(b"\x08");
+        assert_eq!((bs.code, bs.modifiers), (KeyCode::Char('h'), KeyModifiers::CONTROL));
+        assert!(bs.state.contains(KeyEventState::LEGACY_BACKSPACE));
+        let explicit = key(b"\x1b[104;5u");
+        assert_eq!((explicit.code, explicit.modifiers), (KeyCode::Char('h'), KeyModifiers::CONTROL));
+        assert!(!explicit.state.contains(KeyEventState::LEGACY_BACKSPACE));
+        assert_eq!(key(b"\x7f").code, KeyCode::Backspace);
     }
 
     #[test]

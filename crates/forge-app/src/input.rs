@@ -3,7 +3,7 @@
 use super::*;
 use crate::embedded_terminal::MouseRouting;
 use crate::mouse_hit::{
-    terminal_at, FindHit, HeaderHit, HitGeometry, ListHitGeometry, PaneHit, RowHit, TerminalHit,
+    terminal_at, HeaderHit, HitGeometry, ListHitGeometry, PaneHit, RowHit, TerminalHit,
 };
 use crate::splitter::{Axis as SplitterAxis, Gesture as SplitterGesture};
 
@@ -70,7 +70,7 @@ impl App {
     // Explicit entry into the Agent desktop; explicit new shell/profile actions
     // use switch_desktop directly to avoid launching an extra restored shell.
     pub(super) fn enter_agent_desktop(&mut self, create_if_empty: bool) {
-        if self.modal_open() || self.write_busy() {
+        if self.navigation_modal_open() || self.navigation_busy() {
             return;
         }
         if !self.agent_desktop() {
@@ -321,10 +321,10 @@ impl App {
         if root != terminal_sessions::TerminalSessions::root_key(self.files.root()) {
             return;
         }
-        let Some(name) = self.terminals.group(&root, id).map(|g| g.name.clone()) else {
+        let Some((name, context_id)) = self.terminals.group(&root, id).map(|g| (g.name.clone(), g.context_id())) else {
             return;
         };
-        let Some(profile) = self
+        let Some(mut profile) = self
             .shell_profiles
             .as_ref()
             .and_then(|p| p.get(index))
@@ -333,14 +333,44 @@ impl App {
         else {
             return;
         };
+        let context_binding = match self.prepare_group_context_profile(&root, context_id, &mut profile) {
+            Ok(link) => link,
+            Err(error) => {
+                self.session.status = format!("Group context: {error:#}");
+                return;
+            }
+        };
         if self.open_terminal_at(Some(&profile), None) {
-            if let Some(id) = self.terminals.active.as_ref().map(|t| t.id) {
+            if let Some(term) = self.terminals.active.as_mut() {
+                term.context_binding = context_binding;
+                let id = term.id;
                 self.set_session_group(id, &name);
             }
         } else {
             self.session.status =
                 format!("Cannot launch {}: {}", profile.name, self.session.status);
         }
+    }
+
+    /// Prepare a fresh grouped launch without modifying the saved profile.
+    /// Unsupported discovery must not prevent the user's Agent from launching.
+    fn prepare_group_context_profile(
+        &mut self,
+        root: &Path,
+        id: u64,
+        profile: &mut embedded_terminal::shell::ShellProfile,
+    ) -> anyhow::Result<crate::group_context::Binding> {
+        use crate::group_context::Binding;
+        if !profile.is_agent { return Ok(Binding::Unbound); }
+        let path = crate::group_context::ensure_file(root, id)?;
+        if let Err(error) = crate::group_context_launch::configure(profile, root, id, &path) {
+            self.notify(forge_ui::ToastLevel::Warning, "Shared context not auto-injected", error.to_string());
+        }
+        // The binding is independent of provider-native discovery.
+        if let Some(path) = path.to_str() {
+            profile.env.insert("FORGE_CONTEXT_FILE".into(), path.into());
+        }
+        Ok(Binding::Bound(id))
     }
 
     fn open_profiles(&mut self, set_default: bool, agent_only: bool) {
@@ -834,6 +864,7 @@ impl App {
                         .expect("child runtime descriptor");
                     term.sidebar_rank = tab.sidebar_rank;
                     term.sidebar_group = tab.sidebar_group.or(group);
+                    term.context_binding = tab.context_binding;
                     term.set_session_alias(tab.session_alias.as_deref().unwrap_or(""));
                     self.terminals.install(term);
                     attached = true;
@@ -900,6 +931,7 @@ impl App {
                         .expect("saved runtime descriptor");
                     term.sidebar_rank = tab.sidebar_rank;
                     term.sidebar_group = tab.sidebar_group;
+                    term.context_binding = tab.context_binding;
                     term.set_session_alias(tab.session_alias.as_deref().unwrap_or(""));
                     self.terminals.install(term);
                     attached += 1;
@@ -1271,6 +1303,7 @@ impl App {
                 )?;
                 next.sidebar_rank = tab.sidebar_rank;
                 next.sidebar_group = tab.sidebar_group.clone();
+                next.context_binding = tab.context_binding;
                 next.set_session_alias(tab.session_alias.as_deref().unwrap_or(""));
                 self.terminals.install(next);
                 self.reconcile_terminal_focus();
@@ -1300,7 +1333,7 @@ impl App {
         );
         // A persisted record never provides executable, arguments, or env.
         // Resolve the exact profile against current user configuration.
-        let profile = if let Some(id) = &tab.profile_id {
+        let mut profile = if let Some(id) = &tab.profile_id {
             let mut config = self.config.terminal.clone();
             config.default_profile = Some(id.clone());
             let profiles = self
@@ -1319,6 +1352,11 @@ impl App {
             explicit || profile.as_ref().is_none_or(|p| !p.is_agent),
             "Agent profiles require explicit launch"
         );
+        let mut context_binding = crate::group_context::Binding::Unbound;
+        if let (Some(id), Some(profile)) = (tab.context_binding.id(), profile.as_mut()) {
+            let root = terminal_sessions::TerminalSessions::root_key(self.files.root());
+            context_binding = self.prepare_group_context_profile(&root, id, profile)?;
+        }
         anyhow::ensure!(
             self.open_terminal_with_history(
                 profile.as_ref(),
@@ -1337,6 +1375,7 @@ impl App {
                 term.sidebar_rank = tab.sidebar_rank;
             }
             term.sidebar_group = tab.sidebar_group.clone();
+            term.context_binding = context_binding;
             term.set_session_alias(tab.session_alias.as_deref().unwrap_or(""));
         }
         self.session.status = "Restored terminal (new shell session)".into();
@@ -1727,12 +1766,57 @@ impl App {
         // Esc followed by mouse movement/release must not finish a stale
         // Files/Git Activity Bar click.
         self.session.activity_pressed = None;
+        if self.editing.in_preview && self.modal_owner() == Some(input_router::KeyOwner::Editor)
+            && !self.editing.exit_confirmation()
+            && matches!(key.code, KeyCode::F(1) | KeyCode::F(2))
+            && key.modifiers.is_empty()
+        {
+            if key.code == KeyCode::F(1) {
+                self.session.focus = PaneFocus::List;
+                self.set_sidebar_visible(true);
+            } else {
+                self.enter_git_sidebar();
+                self.set_sidebar_visible(true);
+            }
+            return;
+        }
+        // These explicit host shortcuts are also available when a document
+        // has the caret. They do not feed control sequences into the text.
+        if self.editing.in_preview && self.modal_owner() == Some(input_router::KeyOwner::Editor)
+            && !self.editing.exit_confirmation()
+            && !self.keys.explicit_editor_binding(key)
+        {
+            let ctrl_shift = KeyModifiers::CONTROL | KeyModifiers::SHIFT;
+            match (key.code, key.modifiers) {
+                (KeyCode::F(8), KeyModifiers::NONE) | (KeyCode::Char('`'), KeyModifiers::CONTROL) => {
+                    self.toggle_terminal_panel();
+                    return;
+                }
+                (KeyCode::F(8), KeyModifiers::SHIFT) => {
+                    self.open_terminal_tab();
+                    return;
+                }
+                (KeyCode::Char('n' | 'N'), mods) if mods == ctrl_shift => {
+                    self.open_terminal_tab();
+                    return;
+                }
+                (KeyCode::F(9), KeyModifiers::NONE) => {
+                    self.session.focus = PaneFocus::List;
+                    self.open_tools(tools::PanelKind::Settings);
+                    return;
+                }
+                // Editor commands are dispatched after editor key remapping.
+                // A terminal or text-search prompt never receives these.
+                _ => {}
+            }
+        }
         let owner = self.key_owner(key);
         // A host chord in both desktops, including a focused PTY. Editors
         // and existing dialogs retain their own dirty-close/cancel policy.
         if key.modifiers == KeyModifiers::CONTROL
             && matches!(key.code, KeyCode::Char('q' | 'Q'))
-            && self.modal_owner().is_none()
+            && !self.standalone_editor
+            && !self.navigation_modal_open()
         {
             self.request_exit();
             return;
@@ -1814,6 +1898,14 @@ impl App {
                     return;
                 }
             }
+        }
+        if !self.agent_desktop()
+            && owner == input_router::KeyOwner::Workspace
+            && key.modifiers == KeyModifiers::CONTROL
+            && matches!(key.code, KeyCode::Char('n' | 'N'))
+        {
+            self.new_untitled_editor();
+            return;
         }
         if !self.agent_desktop()
             && owner == input_router::KeyOwner::Workspace
@@ -2245,7 +2337,7 @@ impl App {
             {
                 self.layout_state.adjust_sidebar(2);
             }
-            KeyCode::F(3) => self.set_markdown_code(!self.preview_state.markdown_code),
+            KeyCode::F(3) => { if self.markdown_available() { self.open_preview_editor(); } },
             KeyCode::F(6) => self.open_blame_popup(),
             KeyCode::F(7) if self.session.focus == PaneFocus::Preview => {
                 if !self.close_inline_peek() {
@@ -2279,7 +2371,14 @@ impl App {
                 self.run_command(tools::Command::MarkAll)
             }
             KeyCode::Char('e') => {
-                if let Some(path) = self.editor_target() {
+                if self.session.focus == PaneFocus::Preview
+                    && matches!(self.preview_state.preview_mode, PreviewMode::File)
+                    && self.preview_state.preview.as_ref().is_some_and(|preview| {
+                        matches!(preview.content, PreviewContent::Text { .. })
+                    })
+                {
+                    self.open_preview_editor();
+                } else if let Some(path) = self.editor_target() {
                     self.open_text_editor(path, self.preview_source_line());
                 }
             }
@@ -2594,8 +2693,69 @@ impl App {
             mouse.row,
             release,
         );
+        if !release
+            && self
+                .preview_state
+                .presentation
+                .selection
+                .scroll_edge(self.layout_state.geometry.preview_inner)
+                .is_some()
+        {
+            self.selection_scroll_notify.notify_one();
+        }
         if release && self.preview_state.presentation.selection.active() {
             self.session.status = "Preview selection ready · Ctrl-C Copy · Esc Clear".into();
+        }
+    }
+
+    fn preview_selection_scroll_edge(&self) -> Option<(u16, u16, isize)> {
+        if self.modal_open() || self.agent_desktop() {
+            return None;
+        }
+        let area = self.layout_state.geometry.preview_inner;
+        let edge = self
+            .preview_state
+            .presentation
+            .selection
+            .scroll_edge(area)?;
+        let scroll = self.preview_state.presentation.preview_scroll;
+        let max_scroll = self
+            .preview_total_lines()
+            .saturating_sub(area.height as usize);
+        match edge.2 {
+            -1 if scroll > 0 => Some(edge),
+            1 if scroll < max_scroll => Some(edge),
+            _ => None,
+        }
+    }
+
+    pub(super) fn selection_autoscroll_active(&self) -> bool {
+        self.editor_selection_autoscroll_active()
+            || self.preview_selection_scroll_edge().is_some()
+            || (!self.modal_open()
+                && self
+                    .terminals
+                    .active
+                    .as_ref()
+                    .is_some_and(|term| term.selection_autoscroll_active()))
+    }
+
+    pub(super) fn tick_selection_autoscroll(&mut self) {
+        if self.editor_selection_autoscroll_active() {
+            self.tick_editor_selection_autoscroll();
+        } else if let Some((x, y, direction)) = self.preview_selection_scroll_edge() {
+            self.scroll_preview(direction);
+            self.preview_state.presentation.selection.move_to(
+                self.layout_state.geometry.preview_inner,
+                self.preview_state.presentation.preview_scroll,
+                x,
+                y,
+                false,
+            );
+        } else if !self.modal_open() {
+            if let Some(term) = &mut self.terminals.active {
+                term.tick_selection_autoscroll();
+            }
         }
     }
 
@@ -2717,6 +2877,64 @@ impl App {
         }
         let point = ratatui::layout::Position::new(mouse.column, mouse.row);
         self.scrollbar_pointer = Some(point);
+        if mouse.kind == MouseEventKind::Down(MouseButton::Left)
+            && self.notifications_visible()
+            && self.pointer_capture().is_none()
+        {
+            if let Some(action) = self.session.toasts.action_at(point) {
+                match action {
+                    forge_ui::ToastAction::Dismiss(id) => self.session.toasts.dismiss(id),
+                    forge_ui::ToastAction::Copy(text) => {
+                        self.session.status = match copy_path_clipboard(&text) {
+                            Ok(()) => "Notification copied".into(),
+                            Err(err) => format!("Clipboard unavailable: {err}"),
+                        };
+                    }
+                    forge_ui::ToastAction::Background => {}
+                }
+                return;
+            }
+        }
+        // Inline editors are not modal surfaces for status-bar actions.
+        if self.layout_state.geometry.git_sync_status.contains(point)
+            && (self.modal_owner().is_none()
+                || (self.editing.in_preview && self.modal_owner() == Some(input_router::KeyOwner::Editor)
+                    && !self.editing.exit_confirmation()))
+        {
+            match mouse.kind {
+                MouseEventKind::Down(MouseButton::Left) => {
+                    self.request_remote_sync();
+                    return;
+                }
+                MouseEventKind::Down(MouseButton::Right) => {
+                    self.open_remote_sync_menu(mouse.column, mouse.row);
+                    return;
+                }
+                _ => {}
+            }
+        }
+        // An inline editor owns typing, not the entire window. Release its
+        // focus for navigation clicks, while retaining drag/release ownership.
+        if self.editing.in_preview && !self.navigation_modal_open() {
+            let nav_hit = self.layout_state.geometry.list.contains(point)
+                || self.workspace_tab_hits.action_at(mouse.column, mouse.row).is_some()
+                || self.desktop_hits.action_at(mouse.column, mouse.row).is_some()
+                || self.menu_hits.action_at(mouse.column, mouse.row).is_some()
+                || self.activity_at(mouse.column, mouse.row).is_some();
+            if nav_hit && matches!(mouse.kind, MouseEventKind::Down(_) | MouseEventKind::ScrollUp | MouseEventKind::ScrollDown) {
+                self.session.focus = PaneFocus::List;
+            } else if self.layout_state.geometry.preview.contains(point)
+                && self.modal_owner().is_none()
+                && matches!(mouse.kind, MouseEventKind::Down(MouseButton::Left) | MouseEventKind::ScrollUp
+                    | MouseEventKind::ScrollDown | MouseEventKind::ScrollLeft | MouseEventKind::ScrollRight)
+            {
+                if mouse.kind == MouseEventKind::Down(MouseButton::Left) {
+                    self.session.focus = PaneFocus::Preview;
+                }
+                self.handle_editor_mouse(mouse);
+                return;
+            }
+        }
         // A captured divider must win over sidebar rows and PTY mouse input,
         // including a release outside the splitter itself.
         if self.layout_state.splitter.captured() {
@@ -2769,6 +2987,20 @@ impl App {
             return;
         }
         let modal = self.modal_open();
+        // Keep preview drag/release ownership even over menu and tab strips.
+        if self.preview_state.presentation.selection.is_dragging()
+            && matches!(
+                mouse.kind,
+                MouseEventKind::Drag(MouseButton::Left) | MouseEventKind::Up(MouseButton::Left)
+            )
+        {
+            if modal {
+                self.preview_state.presentation.selection.end_drag();
+            } else {
+                self.captured_preview_mouse(mouse);
+                return;
+            }
+        }
         if self.agent_desktop() && self.continue_tab_drag(mouse, modal) {
             return;
         }
@@ -2942,9 +3174,7 @@ impl App {
                 && HitGeometry::new(&self.layout_state.geometry).workspace(point)
             {
                 if self.preview_state.find.open
-                    && HitGeometry::new(&self.layout_state.geometry)
-                        .find(point)
-                        .is_some()
+                    && self.layout_state.geometry.file_find_rect.contains(point)
                 {
                     self.release_terminal_input();
                 } else {
@@ -3088,32 +3318,24 @@ impl App {
             return;
         }
 
-        if self.preview_state.find.open
-            && matches!(mouse.kind, MouseEventKind::Down(MouseButton::Left))
-        {
-            if let Some(hit) = HitGeometry::new(&self.layout_state.geometry).find(point) {
-                match hit {
-                    FindHit::Input => self.focus_find_input(),
-                    FindHit::Close => self.close_file_find(),
-                    FindHit::Next => self.navigate_file_find(true),
-                    FindHit::Previous => self.navigate_file_find(false),
-                    FindHit::MatchCase => {
-                        self.preview_state.find.match_case = !self.preview_state.find.match_case;
-                        self.start_file_find();
+        if self.preview_state.find.open {
+            use crate::find_bar::Hit;
+            if self.layout_state.geometry.file_find_rect.contains(point) {
+                if mouse.kind == MouseEventKind::Down(MouseButton::Left) {
+                    match self.preview_state.find.bar.hit(point) {
+                        Some(Hit::Field { cell, .. }) => {
+                            self.focus_find_input();
+                            let find = &mut self.preview_state.find;
+                            let at = crate::editor::byte_at_cell(&find.query, cell);
+                            find.move_to(at, mouse.modifiers.contains(KeyModifiers::SHIFT));
+                        }
+                        Some(Hit::Action(action)) => self.apply_preview_find_action(action),
+                        _ => {} // border, count, blank space, or a stale frame
                     }
-                    FindHit::WholeWord => {
-                        self.preview_state.find.whole_word = !self.preview_state.find.whole_word;
-                        self.start_file_find();
-                    }
-                    FindHit::Regex => {
-                        self.preview_state.find.regex = !self.preview_state.find.regex;
-                        self.start_file_find();
-                    }
-                    FindHit::Background => {}
                 }
-                return;
+                return; // the overlay is opaque to clicks/scroll, not just paint
             }
-            self.blur_find_input();
+            if mouse.kind == MouseEventKind::Down(MouseButton::Left) { self.blur_find_input(); }
         }
         if matches!(mouse.kind, MouseEventKind::Down(MouseButton::Left))
             && !self.inline_popup_contains(mouse.column, mouse.row)
@@ -3139,6 +3361,12 @@ impl App {
     pub(super) fn handle_mouse_content(&mut self, mouse: MouseEvent) {
         let col = mouse.column;
         let row = mouse.row;
+        if mouse.kind == MouseEventKind::Down(MouseButton::Right)
+            && self.layout_state.geometry.git_sync_status.contains((col, row).into())
+        {
+            self.open_remote_sync_menu(col, row);
+            return;
+        }
         if matches!(mouse.kind, MouseEventKind::Down(MouseButton::Left)) {
             let point = ratatui::layout::Position::new(col, row);
             if let Some(file) = self.commit_file_links.action_at(col, row) {
@@ -3148,8 +3376,9 @@ impl App {
             if let Some(hit) = HitGeometry::new(&self.layout_state.geometry).header(point) {
                 match hit {
                     HeaderHit::Branches => self.run_command(tools::Command::Branches),
-                    HeaderHit::Sync => self.run_command(tools::Command::Sync),
+                    HeaderHit::Sync => self.request_remote_sync(),
                     HeaderHit::OpenFile => self.open_selected_worktree_file(),
+                    HeaderHit::EditFile => self.open_preview_editor(),
                     HeaderHit::ExplainDiff => {
                         self.session.focus = PaneFocus::Preview;
                         self.launch_diff_explanation();
@@ -3164,10 +3393,11 @@ impl App {
                             self.launch_diff_explanation();
                         }
                     }
-                    HeaderHit::MarkdownPreview | HeaderHit::MarkdownCode => {
-                        self.set_markdown_code(hit == HeaderHit::MarkdownCode);
+                    HeaderHit::MarkdownPreview => {
+                        self.set_markdown_code(false);
                         self.session.focus = PaneFocus::Preview;
                     }
+                    HeaderHit::MarkdownCode => self.open_preview_editor(),
                 }
                 return;
             }
@@ -3406,7 +3636,11 @@ impl App {
                             .get(index)
                             .is_some_and(|r| matches!(r.entry.kind, EntryKind::Directory));
 
-                        if index != self.files.selected {
+                        // An untitled tab or a different pinned document may
+                        // be shown while the same sidebar row remains selected.
+                        let row_not_displayed = !is_dir && self.files.visible.get(index).is_some_and(|r|
+                            self.workspace_document() != Some(r.entry.path.as_path()));
+                        if index != self.files.selected || row_not_displayed {
                             self.files.selected = index;
                             self.request_preview_for_selection();
                         }
@@ -4650,6 +4884,104 @@ changed
             modifiers: KeyModifiers::NONE,
         });
         assert_eq!(app.session.focus, PaneFocus::List);
+    }
+
+    #[tokio::test]
+    async fn preview_drag_autoscroll_extends_selection_without_mouse_motion() {
+        use ratatui::{backend::TestBackend, widgets::Paragraph, Terminal};
+        let dir = tempfile::tempdir().unwrap();
+        let mut app = create_workspace_at(ColorMode::Ansi16, dir.path().to_path_buf());
+        app.switch_desktop(desktop::Desktop::Files);
+        app.session.focus = PaneFocus::Preview;
+        let area = Rect::new(4, 2, 20, 5);
+        app.layout_state.geometry.preview = area;
+        app.layout_state.geometry.preview_inner = area;
+        let lines: Vec<_> = (0..30).map(|i| format!("line {i:02}")).collect();
+        app.preview_state.preview = Some(Preview {
+            path: dir.path().join("long.sql"),
+            content: PreviewContent::Text {
+                lines: lines.clone(),
+                truncated: false,
+                bytes_read: 240,
+            },
+        });
+        let mut terminal = Terminal::new(TestBackend::new(30, 10)).unwrap();
+        let mut draw = |app: &mut App| {
+            let scroll = app.preview_state.presentation.preview_scroll;
+            terminal
+                .draw(|frame| {
+                    frame.render_widget(Paragraph::new(lines[scroll..scroll + 5].join("\n")), area);
+                    app.preview_state.presentation.selection.observe(
+                        frame,
+                        area,
+                        scroll,
+                        &forge_theme::Theme::modern_ide(),
+                        "long.sql",
+                        false,
+                    );
+                })
+                .unwrap();
+        };
+        let event = |kind, x, y| MouseEvent {
+            kind,
+            column: x,
+            row: y,
+            modifiers: KeyModifiers::NONE,
+        };
+        let down = MouseEventKind::Down(MouseButton::Left);
+        let drag = MouseEventKind::Drag(MouseButton::Left);
+        let up = MouseEventKind::Up(MouseButton::Left);
+        draw(&mut app);
+        app.preview_state
+            .presentation
+            .selection
+            .begin(area, 0, area.x, area.y + 1);
+        app.captured_preview_mouse(event(drag, area.right() - 1, area.bottom() - 1));
+        assert!(app.selection_autoscroll_active());
+        for _ in 0..8 {
+            app.tick_selection_autoscroll();
+            draw(&mut app);
+        }
+        assert_eq!(app.preview_state.presentation.preview_scroll, 8);
+        assert_eq!(
+            app.preview_state
+                .presentation
+                .selection
+                .selected_text()
+                .unwrap(),
+            lines[1..=12].join("\n")
+        );
+        // Moving back inside the viewport pauses the timer; release preserves selection.
+        app.captured_preview_mouse(event(drag, area.x + 6, area.y + 2));
+        assert!(!app.selection_autoscroll_active());
+        app.tick_selection_autoscroll();
+        assert_eq!(app.preview_state.presentation.preview_scroll, 8);
+        app.captured_preview_mouse(event(up, area.x + 6, area.y + 2));
+        assert!(!app.preview_state.presentation.selection.is_dragging());
+        // Reverse selection can scroll to the first line and stops at the limit.
+        app.preview_state
+            .presentation
+            .selection
+            .begin(area, 8, area.right() - 1, area.y + 3);
+        app.captured_preview_mouse(event(drag, area.x, area.y));
+        for _ in 0..12 {
+            app.tick_selection_autoscroll();
+            draw(&mut app);
+        }
+        assert_eq!(app.preview_state.presentation.preview_scroll, 0);
+        assert!(!app.selection_autoscroll_active());
+        assert_eq!(
+            app.preview_state
+                .presentation
+                .selection
+                .selected_text()
+                .unwrap(),
+            lines[..=11].join("\n")
+        );
+        // Release over another pane must still end the preview gesture.
+        app.handle_mouse(event(up, 0, 0));
+        assert!(!app.preview_state.presentation.selection.is_dragging());
+        let _ = down;
     }
 
     #[tokio::test]

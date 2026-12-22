@@ -134,20 +134,13 @@ impl vt100::Callbacks for TerminalCallbacks {
         params: &[&[u16]],
         c: char,
     ) {
-        if c != 'n' || i2.is_some() {
+        let Some(response) =
+            forge_runtime::csi_query_reply(i1, i2, params, c, screen.cursor_position())
+        else {
             return;
-        }
-        let response = match (i1, params) {
-            (None, p) if p == [&[5u16][..]] => "\x1b[0n".to_owned(),
-            (None | Some(b'?'), p) if p == [&[6u16][..]] => {
-                let (row, col) = screen.cursor_position();
-                let prefix = if i1.is_some() { "?" } else { "" };
-                format!("\x1b[{prefix}{};{}R", row + 1, col + 1)
-            }
-            _ => return,
         };
         if let Some(writer) = self.reply_writer.upgrade() {
-            let _ = writer.send(response.as_bytes());
+            let _ = writer.send(&response);
         }
     }
 
@@ -356,6 +349,7 @@ pub struct EmbeddedTerminal {
     pub name: String,
     pub(super) sidebar_rank: Option<u64>,
     pub(super) sidebar_group: Option<String>,
+    pub(super) context_binding: crate::group_context::Binding,
     pub(super) session_alias: Option<String>,
     pub(super) is_controller: bool,
     tab_title: Arc<Mutex<TabTitle>>,
@@ -714,6 +708,7 @@ impl EmbeddedTerminal {
             launch_profile: profile.map(|p| p.id.clone()),
             sidebar_rank: None,
             sidebar_group: None,
+            context_binding: crate::group_context::Binding::Unbound,
             session_alias: None,
             is_controller: false,
             is_agent: profile.is_some_and(|p| p.is_agent),
@@ -891,6 +886,7 @@ impl EmbeddedTerminal {
             .unwrap_or_default();
         RestorableTab {
             runtime_id: self.persistent_id().map(str::to_owned),
+            context_binding: self.context_binding,
             profile_id: self.launch_profile.clone(),
             sidebar_rank: self.sidebar_rank,
             sidebar_group: self.sidebar_group.clone(),
@@ -2462,6 +2458,11 @@ mod native_pty_tests {
             &*bytes.lock().unwrap(),
             forge_runtime::program_status::QUERY_REPLY
         );
+        bytes.lock().unwrap().clear();
+        parser.process(b"\x1b[");
+        assert!(bytes.lock().unwrap().is_empty());
+        parser.process(b"c\x1b[0c\x1b[>c\x1b[?1;2c\x1b[1c\x1b[0;0c");
+        assert_eq!(&*bytes.lock().unwrap(), b"\x1b[?1;2c\x1b[?1;2c");
         parser.process(b"\x1b]7501;state=blocked:kind=auth\x1b\\");
         assert_eq!(
             parser.callbacks().program_status.phase,

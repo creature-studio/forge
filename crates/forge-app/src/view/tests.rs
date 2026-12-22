@@ -226,6 +226,26 @@ fn markdown_fixture(root: &Path) -> App {
 }
 
 #[tokio::test]
+async fn operation_toast_is_painted_in_right_corner_without_modal_or_focus_change() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut app = fixture(dir.path());
+    let owner = app.modal_owner();
+    let focus = app.session.focus;
+    app.notify(forge_ui::ToastLevel::Error, "Sync failed", "Commit or stash local changes.");
+    assert_eq!(app.modal_owner(), owner);
+    assert_eq!(app.session.focus, focus);
+    assert!(app.tools.panel.is_none());
+    let buf = render_frames(element!(Workspace(initial: Some(app))), 120, 30, 3);
+    let screen = text(&buf);
+    assert!(screen.contains("Sync failed"), "{screen}");
+    assert!(screen.contains("Commit or stash local changes."), "{screen}");
+    assert!(screen.contains("Copy"), "{screen}");
+    let title = (0..30).find(|&y| (0..120).map(|x| buf[(x, y)].symbol()).collect::<String>().contains("Sync failed")).unwrap();
+    assert!(title >= 15, "{screen}");
+    assert!((0..120).map(|x| buf[(x, title)].symbol()).collect::<String>().find("Sync failed").unwrap() >= 65);
+}
+
+#[tokio::test]
 async fn footer_git_chip_shows_upstream_counts_and_opens_independent_panels() {
     let dir = tempfile::tempdir().unwrap();
     let mut app = fixture(dir.path());
@@ -290,19 +310,24 @@ async fn footer_git_chip_shows_upstream_counts_and_opens_independent_panels() {
     assert!(app.scm.pending_write.is_none());
     app.close_tools();
     app.handle_mouse_content(MouseEvent {
+        kind: MouseEventKind::Down(MouseButton::Right),
+        column: sync.x,
+        row: sync.y,
+        modifiers: KeyModifiers::NONE,
+    });
+    let menu = app.session.context_menu.as_ref().unwrap();
+    assert!(matches!(menu.target, forge_ui::ContextTarget::RemoteSync { .. }));
+    assert_eq!(menu.items.len(), 5);
+    assert!(app.scm.pending_write.is_none());
+    app.dismiss_menu();
+    app.handle_mouse_content(MouseEvent {
         kind: MouseEventKind::Down(MouseButton::Left),
         column: sync.x,
         row: sync.y,
         modifiers: KeyModifiers::NONE,
     });
-    assert!(matches!(
-        app.tools.panel.as_ref().map(|p| &p.kind),
-        Some(tools::PanelKind::Git(forge_git::GitQuery::Sync))
-    ));
-    assert!(
-        app.scm.pending_write.is_none(),
-        "click must NOT push or pull"
-    );
+    assert!(matches!(app.scm.pending_write.as_ref().map(|p| &p.op), Some(WriteOp::Sync)));
+    assert!(app.tools.panel.is_none());
 }
 
 #[tokio::test]
@@ -670,8 +695,33 @@ async fn git_diff_scrollbar_moves_shared_split_viewport() {
 }
 
 #[tokio::test]
+async fn markdown_edit_chip_opens_editor_in_preview() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("README.MD"), "# Markdown 标题").unwrap();
+    let mut app = markdown_fixture(dir.path());
+    let mut terminal = ratatui::Terminal::new(ratatui::backend::TestBackend::new(80, 14)).unwrap();
+    terminal.draw(|frame| {
+        draw_preview_heading(frame, frame.area(), &mut app, workspace_palette());
+    }).unwrap();
+    let tab = app.layout_state.geometry.markdown_code_tab;
+    assert!(tab.width > 0);
+    assert!(app.layout_state.geometry.edit_file_tab.is_empty());
+    assert!(text(terminal.backend().buffer()).contains("Edit"));
+    app.handle_mouse_content(MouseEvent {
+        kind: MouseEventKind::Down(MouseButton::Left),
+        column: tab.x + 1,
+        row: tab.y,
+        modifiers: KeyModifiers::NONE,
+    });
+    assert!(app.editing.active());
+    assert!(app.editing.in_preview);
+    assert_eq!(app.session.focus, PaneFocus::Preview);
+}
+
+#[tokio::test]
 async fn markdown_tabs_switch_source_with_mouse_and_keyboard() {
     let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("README.MD"), "# Markdown 标题\n\n**bold** body").unwrap();
     let mut app = markdown_fixture(dir.path());
     assert!(app.markdown_available());
     assert!(matches!(
@@ -697,17 +747,17 @@ async fn markdown_tabs_switch_source_with_mouse_and_keyboard() {
         row: tab.y,
         modifiers: KeyModifiers::NONE,
     });
-    assert!(app.preview_state.markdown_code);
-    assert_eq!(app.preview_state.presentation.preview_scroll, 0);
+    assert!(app.editing.active());
+    assert!(app.editing.in_preview);
     assert_eq!(app.session.focus, PaneFocus::Preview);
-    assert!(matches!(
-        preview_content(&app).1,
-        PreviewView::Text {
-            language: TextLang::Markdown,
-            ..
+    tokio::time::timeout(std::time::Duration::from_secs(3), async {
+        while app.editing.view.is_none() {
+            app.poll_editor();
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
         }
-    ));
+    }).await.unwrap();
     app.handle_key(KeyEvent::new(KeyCode::F(3), KeyModifiers::NONE));
+    assert!(!app.editing.active());
     assert!(!app.preview_state.markdown_code);
     // Clicking the selected tab preserves the current position.
     let tab = app.layout_state.geometry.markdown_preview_tab;
@@ -741,7 +791,7 @@ async fn markdown_renders_preview_and_code_at_all_workspace_sizes() {
             if width >= 50 {
                 let screen = text(&buffer);
                 assert!(
-                    screen.contains("Preview") && screen.contains("Code"),
+                    screen.contains("Preview") && screen.contains("Edit"),
                     "{screen}"
                 );
                 assert_eq!(screen.contains("# Markdown"), code, "{screen}");
@@ -762,7 +812,7 @@ async fn markdown_renders_preview_and_code_at_all_workspace_sizes() {
                 let heading = (0..width)
                     .map(|x| buffer[(x, heading_y)].symbol())
                     .collect::<String>();
-                assert!(heading.contains("Code"), "{heading}");
+                assert!(heading.contains("Edit"), "{heading}");
                 // The first content line follows the usual heading gap.
                 let content_y = 2 + u16::from(pane_height >= 6);
                 let first_content = (0..width)
@@ -2893,6 +2943,26 @@ async fn selected_agent_session_has_a_separate_quick_close_button() {
         term.backend().buffer()[(close.x + 1, close.y)].symbol(),
         "×"
     );
+    let p = workspace_palette();
+    for x in close.x..close.right() {
+        assert_eq!(term.backend().buffer()[(x, close.y)].bg, p.selection);
+    }
+    assert_eq!(term.backend().buffer()[(close.x + 1, close.y)].fg, p.fg);
+
+    app.agent_hits.hover_at(close.x + 1, close.y);
+    app.agent_hits.clear();
+    term.draw(|f| draw_agent_sidebar(f, Rect::new(0, 0, 40, 18), &mut app, p))
+        .unwrap();
+    let hovered = &term.backend().buffer()[(close.x + 1, close.y)];
+    assert_eq!(hovered.fg, p.error);
+    assert_eq!(hovered.bg, mix_surface(p.selection, p.error, 18));
+    app.agent_hits.clear_hover();
+    app.agent_hits.clear();
+    term.draw(|f| draw_agent_sidebar(f, Rect::new(0, 0, 40, 18), &mut app, p))
+        .unwrap();
+    let restored = &term.backend().buffer()[(close.x + 1, close.y)];
+    assert_eq!(restored.fg, p.fg);
+    assert_eq!(restored.bg, p.selection);
 
     app.handle_mouse(MouseEvent {
         kind: MouseEventKind::Down(MouseButton::Left),
@@ -3394,6 +3464,7 @@ async fn agent_sidebar_separates_history_unknown_and_confirmed_stale_records() {
     app.config.terminal_persistence = forge_config::TerminalPersistence::Off;
     app.switch_desktop(desktop::Desktop::Agent);
     let tab = |label: &str, runtime_id: Option<String>| embedded_terminal::RestorableTab {
+        context_binding: crate::group_context::Binding::Unbound,
         runtime_id,
         profile_id: None,
         sidebar_rank: None,
@@ -3710,6 +3781,7 @@ async fn agent_saved_record_search_and_forget_are_explicit() {
     app.workspace_storage = None;
     app.config.terminal_persistence = forge_config::TerminalPersistence::Off;
     let tab = embedded_terminal::RestorableTab {
+        context_binding: crate::group_context::Binding::Unbound,
         runtime_id: None,
         profile_id: None,
         sidebar_rank: Some(0),

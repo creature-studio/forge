@@ -33,6 +33,7 @@ impl App {
             self.keys.open = true;
             return;
         }
+        if self.search_clipboard_key(key) { return; }
         if key.code == KeyCode::Char('c') && key.modifiers.contains(KeyModifiers::CONTROL) {
             self.close_tools();
             return;
@@ -43,16 +44,14 @@ impl App {
         let Some(panel) = &mut self.tools.panel else {
             return;
         };
-        // Ctrl+R is Refresh in Forge; Alt+R toggles regex locally in search.
-        if key.code == KeyCode::Char('r')
-            && key.modifiers == KeyModifiers::ALT
-            && matches!(panel.kind, PanelKind::Content)
-        {
-            panel.regex = !panel.regex;
-            panel.title = format!(
-                "Search contents · {}",
-                if panel.regex { "regex" } else { "literal" }
-            );
+        if matches!(panel.kind, PanelKind::Content) && key.modifiers == KeyModifiers::ALT {
+            match key.code {
+                KeyCode::Char('r' | 'R') => panel.regex = !panel.regex,
+                KeyCode::Char('w' | 'W') => panel.whole_word = !panel.whole_word,
+                KeyCode::Char('c' | 'C') => panel.match_case = !panel.match_case,
+                _ => return,
+            }
+            panel.update_search_title();
             self.reload_tools();
             return;
         }
@@ -146,7 +145,9 @@ impl App {
         }
         if input_mode {
             let old = panel.input.value().to_owned();
-            panel.input.handle_event(&crossterm::event::Event::Key(key));
+            if !panel.edit_search_query(key) {
+                panel.input.handle_event(&crossterm::event::Event::Key(key));
+            }
             if panel.input.value() != old && !matches!(kind, PanelKind::Prompt(_)) {
                 self.reload_tools();
             }
@@ -187,8 +188,17 @@ impl App {
                 self.run_command(c);
             }
             RowValue::File(path, line) => {
+                let quick_open = self.tools.editor_quick_open;
                 self.close_tools();
-                self.reveal_file(path, line);
+                if quick_open {
+                    self.editor_quick_open(path, line);
+                } else {
+                    self.reveal_file(path, line);
+                }
+            }
+            RowValue::Content(hit) => {
+                self.close_tools();
+                self.open_workspace_search_hit(&hit);
             }
             RowValue::Line(_) => {}
             RowValue::BrowseWorkspace => self.open_workspace_picker(),

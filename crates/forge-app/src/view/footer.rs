@@ -94,7 +94,7 @@ impl FooterModel {
                 } else if model.editing.has_selection() {
                     "Editor selection · Esc clears selection".into()
                 } else {
-                    "Editor · Ctrl+S save · Esc exit".into()
+                    "Editor · Ctrl+S save · Ctrl+Q quit".into()
                 }
             }
             FooterContext::Tools => model
@@ -246,9 +246,11 @@ pub(super) fn draw_workspace_footer(
         );
         return (Rect::default(), Rect::default());
     }
-    // Preserve the existing status text, but branch and sync own separate
-    // painted regions. Both open existing panels; neither writes to Git.
-    let chip = if presentation.context.is_regular_pane() {
+    // Branch picker and remote sync own independent painted hit regions.
+    let chip = if presentation.context.is_regular_pane()
+        || (presentation.context == FooterContext::Editor && model.editing.direct
+            && !model.editing.exit_confirmation())
+    {
         git_status_chip(model, p, (area.width as usize / 2).min(46))
     } else {
         None

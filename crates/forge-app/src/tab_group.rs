@@ -541,6 +541,7 @@ impl App {
                         .into_owned()
                 };
                 let label = match &tab.content {
+                    workspace_tabs::TabContent::File(_) if self.editor_path_dirty(path) => format!("{label} •"),
                     workspace_tabs::TabContent::File(_) => label,
                     workspace_tabs::TabContent::WorkingDiff { side, .. } => format!(
                         "{} · {label}",

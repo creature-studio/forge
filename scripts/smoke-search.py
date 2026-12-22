@@ -38,12 +38,11 @@ def smoke():
                 # tmux input; ordinary query characters are sent literally.
                 keys = keys.decode()
                 while keys:
-                    if keys.startswith("\x1b[102;6u") or keys.startswith("\x06"):
-                        key("C-k")
-                        time.sleep(.15)
-                        raw("file contents")
-                        key("Enter")
-                        keys = keys[8:] if keys.startswith("\x1b[102;6u") else keys[1:]
+                    if keys.startswith("\x1b[102;6u"):
+                        # Exercise the workspace search key, not the command
+                        # palette (Ctrl+K has a different owner while editing).
+                        raw("\x1b[102;6u")
+                        keys = keys[8:]
                         time.sleep(.15)
                     elif keys.startswith("\x1br"):
                         key("M-r")
@@ -65,12 +64,12 @@ def smoke():
                 expect(send(b"x"), b"No results")
                 expect(send(b"\x7f"), b"deep.rs")
                 send(b"\x1b")
-                results = send(b"\x06needle")
+                results = send(b"\x1b[102;6uneedle")
                 expect(results, b"deep.rs:2")
                 expect(results, b"1 results")
                 expect(results, b"line one")
                 expect(results, b"line three")
-                expect(results, b"1 matches")
+                expect(results, b"1 matching line")
                 assert b"excluded.rs" not in results
                 send(b"\r")
                 # Reopening workspace content search restores its query and regex mode.
@@ -79,7 +78,7 @@ def smoke():
                 expect(send(b"\x7f" * 32 + b"needle\\d+\x1br", 1.4), b"1 results")
                 send(b"\x1b")
                 expect(send(content_open), b"Search contents")
-                expect(send(b"\x7f" * 32 + b"[", 1.2), b"Failed:")
+                expect(send(b"\x7f" * 32 + b"[", 1.2), b"Invalid expression:")
                 expect(send(b"\x1br"), b"No results")
                 send(b"\x1b")
                 # Cancel during the debounce and immediately open the other mode.

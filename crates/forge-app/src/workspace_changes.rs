@@ -172,6 +172,11 @@ impl App {
                         self.request_diff(diff.path.clone(), diff.side);
                     }
                 }
+                RefreshAction::RevealSaved(_) if self.editing.active() => {
+                    // Ctrl+S is not navigation. Refresh tree metadata without
+                    // replacing the active document with the sidebar selection.
+                    self.refresh_tree_in_place();
+                }
                 RefreshAction::RevealSaved(path) => {
                     self.navigation
                         .request(path, self.preview_source_line(), self.session.focus);

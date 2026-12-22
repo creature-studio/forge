@@ -256,6 +256,9 @@ pub fn Workspace(props: &mut WorkspaceProps, mut hooks: Hooks) -> impl Into<AnyE
             if notice_app.read().write_notice_needs_tick() {
                 notice_app.write().expire_write_notice();
             }
+            if notice_app.read().session.toasts.needs_expire(Instant::now()) {
+                notice_app.write().session.toasts.expire(Instant::now());
+            }
             if notice_app.read().terminal_copy_notice_expired() {
                 notice_app.write().expire_terminal_copy_notice();
             }
@@ -264,30 +267,17 @@ pub fn Workspace(props: &mut WorkspaceProps, mut hooks: Hooks) -> impl Into<AnyE
             }
         }
     });
-    // The edge timer sleeps completely when there is no host drag.
+    // Share one event-driven edge timer between terminal, preview and editor.
+    // It sleeps completely when no selection can scroll.
     let selection_app = app;
     let selection_notify = selection_app.read().selection_scroll_notify.clone();
     hooks.use_future(async move {
         loop {
             selection_notify.notified().await;
-            while selection_app
-                .read()
-                .terminals
-                .active
-                .as_ref()
-                .is_some_and(|t| t.selection_autoscroll_active())
-            {
+            while selection_app.read().selection_autoscroll_active() {
                 tokio::time::sleep(Duration::from_millis(50)).await;
-                if selection_app
-                    .read()
-                    .terminals
-                    .active
-                    .as_ref()
-                    .is_some_and(|t| t.selection_autoscroll_active())
-                {
-                    if let Some(term) = &mut selection_app.write().terminals.active {
-                        term.tick_selection_autoscroll();
-                    }
+                if selection_app.read().selection_autoscroll_active() {
+                    selection_app.write().tick_selection_autoscroll();
                 }
             }
         }
@@ -814,9 +804,11 @@ pub fn Workspace(props: &mut WorkspaceProps, mut hooks: Hooks) -> impl Into<AnyE
     let help_open = model.session.help_open;
     let tools_open = model.tools.panel.is_some();
     let editing_open = model.editing.active();
+    let editor_in_preview = editing_open && model.editing.in_preview;
     let standalone_editor = model.standalone_editor;
     let keys_open = model.keys.open;
     let blame_open = model.blame.popup.is_some();
+    let notifications_open = model.notifications_visible();
     let focus = model.session.focus;
     let terminal_size = hooks.use_terminal_size();
     let previous_area = hooks.use_previous_size();
@@ -874,6 +866,7 @@ pub fn Workspace(props: &mut WorkspaceProps, mut hooks: Hooks) -> impl Into<AnyE
     {
         let mut model = app.write_no_update();
         model.layout_state.geometry = PaneLayout::default();
+        model.session.toasts.clear_hits();
         // Maximized Terminal and hidden panes must not retain hit regions from
         // a previously painted Activity Bar or Sidebar collapse button.
         model.activity_hits.clear();
@@ -942,7 +935,7 @@ pub fn Workspace(props: &mut WorkspaceProps, mut hooks: Hooks) -> impl Into<AnyE
                                 }
                             }
                             View(width: Constraint::Min(0), height: Constraint::Min(0)) {
-                                NativePane(kind: if main_terminal { PaneKind::MainTerminal } else { PaneKind::Preview })
+                                NativePane(kind: if main_terminal { PaneKind::MainTerminal } else if editor_in_preview { PaneKind::Editor } else { PaneKind::Preview })
                             }
                             if !split.terminal_first {
                                 View(width: if split.axis == layout_state::SplitAxis::Columns { Constraint::Length(1) } else { Constraint::Percentage(100) },
@@ -957,7 +950,7 @@ pub fn Workspace(props: &mut WorkspaceProps, mut hooks: Hooks) -> impl Into<AnyE
                         }
                     } else if show_preview {
                         View(width: Constraint::Min(0)) {
-                            NativePane(kind: if main_terminal { PaneKind::MainTerminal } else { PaneKind::Preview })
+                            NativePane(kind: if main_terminal { PaneKind::MainTerminal } else if editor_in_preview { PaneKind::Editor } else { PaneKind::Preview })
                         }
                     }
                 }
@@ -996,7 +989,7 @@ pub fn Workspace(props: &mut WorkspaceProps, mut hooks: Hooks) -> impl Into<AnyE
                     Tools()
                 }
             }
-            if editing_open && !keys_open && !standalone_editor {
+            if editing_open && !keys_open && !standalone_editor && !editor_in_preview {
                 Modal(open: true, width: Constraint::Percentage(96), height: Constraint::Percentage(94)) {
                     TextEditor()
                 }
@@ -1009,6 +1002,12 @@ pub fn Workspace(props: &mut WorkspaceProps, mut hooks: Hooks) -> impl Into<AnyE
             if blame_open {
                 Modal(open: true, width: Constraint::Percentage(88), height: Constraint::Percentage(84)) {
                     BlamePopup()
+                }
+            }
+            if notifications_open {
+                Modal(open: true, width: Constraint::Length(0), height: Constraint::Length(0),
+                      style: Some(Style::default().remove_modifier(Modifier::DIM)), blocks_lower: Some(false)) {
+                    NativePane(kind: PaneKind::Notifications)
                 }
             }
         }
@@ -1063,6 +1062,7 @@ enum PaneKind {
     Tools,
     Editor,
     Blame,
+    Notifications,
 }
 
 // Semantic chrome surfaces, derived from the active theme once per pane.
@@ -1210,8 +1210,23 @@ impl Component for NativePane {
         let mut area = drawer.area;
         let p = pane_palette(self.palette, self.kind);
         let theme = bridge_theme(p);
+        if matches!(self.kind, PaneKind::Notifications) {
+            let mut theme = theme;
+            let mut surface = p;
+            surface.bg = p.surface;
+            theme.menu_bg = bridge_theme(surface).bg;
+            theme.danger = theme.git_deleted;
+            theme.warning = theme.git_modified;
+            let screen = drawer.frame.area();
+            let footer = if model.standalone_editor || model.agent_desktop() { 1 } else if screen.height >= 12 { 3 } else { 2 };
+            let bounds = Rect::new(screen.x, screen.y.saturating_add(1), screen.width,
+                screen.height.saturating_sub(1 + footer));
+            model.session.toasts.draw(drawer.frame, bounds, &theme);
+            return;
+        }
         let cache_area = area.intersection(drawer.frame.area());
         let cache_backdrop = model.editing.active()
+            && !model.editing.in_preview
             && matches!(
                 self.kind,
                 PaneKind::Header
@@ -1569,7 +1584,7 @@ impl Component for NativePane {
                             &theme,
                         );
                         model.layout_state.geometry.file_find_rect =
-                            super::file_find_ui::draw_file_find_bar(drawer.frame, inner, &model, p);
+                            super::file_find_ui::draw_file_find_bar(drawer.frame, inner, &mut model, p);
                     }
                     if let Some(ruler) = ruler_area {
                         // Clear the dedicated lane, then show search/Git locations and viewport.
@@ -1907,8 +1922,19 @@ impl Component for NativePane {
                 draw_help_guide(drawer.frame, area, &mut model, p);
             }
             PaneKind::Tools => draw_tools(drawer.frame, area, &mut model, p),
-            PaneKind::Editor => editor::draw_editor(drawer.frame, area, &mut model, p),
+            PaneKind::Editor => {
+                if model.editing.in_preview {
+                    // Editable documents occupy the same workbench tab group
+                    // as passive previews. Paint their tabs before the editor
+                    // clears its body; retain the outer hit rectangle so tab
+                    // clicks can hand focus to the shared navigation router.
+                    model.layout_state.geometry.preview = area;
+                    area = draw_workspace_tab_strip(drawer.frame, area, &mut model, p);
+                }
+                editor::draw_editor(drawer.frame, area, &mut model, p);
+            },
             PaneKind::Blame => draw_blame_popup(drawer.frame, area, &mut model, p),
+            PaneKind::Notifications => unreachable!(),
         }
         model.layout_state.geometry.window = drawer.frame.area();
         model.layout_state.geometry.dual_pane = drawer.frame.area().width >= 80;

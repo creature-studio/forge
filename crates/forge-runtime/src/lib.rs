@@ -17,6 +17,7 @@ use std::{
 };
 
 mod display;
+mod group_input;
 #[cfg(target_os = "linux")]
 mod process_cleanup;
 pub mod program_status;
@@ -27,7 +28,9 @@ pub mod sync_gate;
 pub mod terminal_colors;
 pub use display::{Display, DisplayInfo, DisplayRequest, HistoryCursor};
 pub use raw::{CheckpointInfo, StreamInfo, StreamKind};
-pub use state::{decode_frame, Cell, FrameInfo, FrameRequest, Row, ViewInfo, ViewRequest};
+pub use state::{
+    csi_query_reply, decode_frame, Cell, FrameInfo, FrameRequest, Row, ViewInfo, ViewRequest,
+};
 
 // Active parsers/PTYs and compressed archives have different costs.
 const MAX_LIVE_SESSIONS: usize = 64;
@@ -222,7 +225,7 @@ struct Session {
     pid: Option<u32>,
     master: Arc<Mutex<Option<Box<dyn MasterPty + Send>>>>,
     io_closed: Arc<AtomicBool>,
-    input_epoch: Mutex<u64>,
+    input_epoch: Mutex<group_input::Stamp>,
     writer: SyncSender<InputPacket>,
     process: Arc<Mutex<Process>>,
     output: Output,
@@ -494,7 +497,7 @@ impl Session {
             pid,
             master,
             io_closed,
-            input_epoch: Mutex::new(0),
+            input_epoch: Mutex::new(group_input::Stamp::default()),
             writer: input,
             process,
             output,
@@ -835,7 +838,33 @@ impl Host {
     }
     /// Read before sampling a frame. Any intervening input invalidates the sample.
     pub fn input_epoch(&self, id: &str) -> Result<u64> {
-        Ok(*self.session(id)?.input_epoch.lock().unwrap())
+        Ok(self.session(id)?.input_epoch.lock().unwrap().epoch)
+    }
+
+    /// Additional proof for a hidden-caret Droid composer. This is not a replacement
+    /// for input_if_unchanged: the final enqueue must still check both revisions.
+    pub fn droid_input_evidence(
+        &self,
+        id: &str,
+        epoch: u64,
+        revision: u64,
+        placeholder: bool,
+    ) -> Result<bool> {
+        let session = self.session(id)?;
+        if session.launch.profile_id.as_deref() != Some("agent:droid") {
+            return Ok(false);
+        }
+        let current = session.input_epoch.lock().unwrap();
+        if current.epoch != epoch {
+            return Ok(false);
+        }
+        let buffer = session.output.0.lock().unwrap();
+        Ok(!buffer.eof
+            && buffer.exit_code.is_none()
+            && buffer.terminal.as_ref().is_some_and(|t| {
+                let (status, working) = t.wake_status();
+                t.revision() == revision && current.permits(placeholder, revision, status, working)
+            }))
     }
 
     /// Check both input and terminal revisions under the same locks as enqueue.
@@ -850,7 +879,7 @@ impl Host {
         let session = self.session(id)?;
         let mut current = session.input_epoch.lock().unwrap();
         let buffer = session.output.0.lock().unwrap();
-        if *current != epoch
+        if current.epoch != epoch
             || buffer.eof
             || buffer.exit_code.is_some()
             || session.io_closed.load(Ordering::Acquire)
@@ -862,7 +891,9 @@ impl Host {
             .writer
             .try_send(InputPacket::Bytes(data.to_vec()))
             .map_err(|e| anyhow!("PTY input queue: {e}"))?;
-        *current += 1;
+        current.epoch += 1;
+        current.mark = group_input::Action::from_input(session.launch.profile_id.as_deref(), data)
+            .and_then(|action| buffer.terminal.as_ref().and_then(|t| action.observed(t)));
         Ok(true)
     }
 
@@ -874,11 +905,24 @@ impl Host {
             "PTY output closed"
         );
         let mut epoch = session.input_epoch.lock().unwrap();
-        *epoch += 1;
+        epoch.epoch += 1;
+        epoch.mark = None;
+        let mark = group_input::Action::from_input(session.launch.profile_id.as_deref(), data)
+            .and_then(|action| {
+                session
+                    .output
+                    .0
+                    .lock()
+                    .unwrap()
+                    .terminal
+                    .as_ref()
+                    .and_then(|t| action.observed(t))
+            });
         session
             .writer
             .try_send(InputPacket::Bytes(data.to_vec()))
             .map_err(|e| anyhow!("PTY input queue: {e}"))?;
+        epoch.mark = mark;
         Ok(())
     }
     pub fn mouse_input(&self, id: &str, owner: i32, data: &[u8]) -> Result<()> {
@@ -892,7 +936,8 @@ impl Host {
             .and_then(foreground);
         if current == Some(owner) {
             let mut epoch = session.input_epoch.lock().unwrap();
-            *epoch += 1;
+            epoch.epoch += 1;
+            epoch.mark = None;
             session
                 .writer
                 .try_send(InputPacket::Mouse {

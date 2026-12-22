@@ -79,8 +79,14 @@ pub fn run(check: bool, force: bool) -> Result<()> {
     }
 
     let current_exe = env::current_exe().context("cannot locate the running forge binary")?;
-    println!("Installing to {}...", current_exe.display());
-    replace_binary(&new_binary, &current_exe)?;
+    println!("Preparing installation to {}...", current_exe.display());
+    replace_binary(&new_binary, &current_exe, |staged| {
+        #[cfg(unix)]
+        crate::runtime::prepare_update(staged)?;
+        #[cfg(not(unix))]
+        let _ = staged;
+        Ok(())
+    })?;
 
     println!("Updated Forge {current} -> {tag}.");
     println!("Restart Forge to use the new version.");
@@ -192,7 +198,11 @@ fn extract(archive: &Path, destination: &Path) -> Result<()> {
     Ok(())
 }
 
-fn replace_binary(new_binary: &Path, current_exe: &Path) -> Result<()> {
+fn replace_binary(
+    new_binary: &Path,
+    current_exe: &Path,
+    preflight: impl FnOnce(&Path) -> Result<()>,
+) -> Result<()> {
     let directory = current_exe
         .parent()
         .context("forge executable has no parent directory")?;
@@ -202,13 +212,22 @@ fn replace_binary(new_binary: &Path, current_exe: &Path) -> Result<()> {
         .unwrap_or(0);
     let staged = directory.join(format!(".forge-update-{}-{nonce}", std::process::id()));
 
-    fs::copy(new_binary, &staged)
-        .with_context(|| format!("cannot write to {}", directory.display()))?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        fs::set_permissions(&staged, fs::Permissions::from_mode(0o755))
-            .with_context(|| format!("cannot make {} executable", staged.display()))?;
+    let prepared = (|| -> Result<()> {
+        fs::copy(new_binary, &staged)
+            .with_context(|| format!("cannot write to {}", directory.display()))?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&staged, fs::Permissions::from_mode(0o755))
+                .with_context(|| format!("cannot make {} executable", staged.display()))?;
+        }
+        // Only ask to close sessions once the replacement has been staged
+        // successfully on the destination filesystem.
+        preflight(&staged)
+    })();
+    if let Err(error) = prepared {
+        let _ = fs::remove_file(&staged);
+        return Err(error);
     }
 
     if let Err(error) = fs::rename(&staged, current_exe) {
@@ -279,6 +298,37 @@ mod tests {
         assert_eq!(parse_version("v2.3"), Some(Version(2, 3, 0)));
         assert_eq!(parse_version("v2.3.4-rc.1"), Some(Version(2, 3, 4)));
         assert_eq!(parse_version("not-a-version"), None);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn cancelled_preflight_preserves_binary_and_removes_staging_file() {
+        let dir = TempDir::new().unwrap();
+        let original = dir.path().join("forge");
+        let candidate = dir.path().join("candidate");
+        fs::write(&original, b"old").unwrap();
+        fs::write(&candidate, b"new").unwrap();
+        let result = replace_binary(&candidate, &original, |staged| {
+            assert_eq!(fs::read(staged).unwrap(), b"new");
+            assert_eq!(fs::read(&original).unwrap(), b"old");
+            bail!("cancelled")
+        });
+        assert!(result.is_err());
+        assert_eq!(fs::read(&original).unwrap(), b"old");
+        assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 2);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn failed_staging_never_calls_runtime_preflight() {
+        let dir = TempDir::new().unwrap();
+        let original = dir.path().join("forge");
+        fs::write(&original, b"old").unwrap();
+        let result = replace_binary(&dir.path().join("missing"), &original, |_| {
+            panic!("runtime preflight called before staging succeeded")
+        });
+        assert!(result.is_err());
+        assert_eq!(fs::read(&original).unwrap(), b"old");
     }
 
     #[test]

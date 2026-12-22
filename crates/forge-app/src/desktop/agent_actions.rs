@@ -56,6 +56,8 @@ impl App {
                 ContextAction::NewAgentInGroup,
                 ContextAction::NewShellInGroup,
                 ContextAction::RenameSessionGroup,
+                ContextAction::EditGroupContext,
+                ContextAction::BindGroupContext,
                 ContextAction::ToggleSessionGroup,
                 ContextAction::MoveGroupUp,
                 ContextAction::MoveGroupDown,
@@ -513,6 +515,11 @@ impl App {
         if !self.terminals.create_group(&root, name) {
             return false;
         }
+        if let Some(id) = self.terminals.group_id(&root, name) {
+            if let Err(error) = crate::group_context::ensure_file(&root, id) {
+                self.session.status = format!("Group context: {error:#}");
+            }
+        }
         self.save_workspace_state();
         true
     }
@@ -527,11 +534,21 @@ impl App {
         if root != terminal_sessions::TerminalSessions::root_key(self.files.root()) {
             return;
         }
-        let Some(name) = self.terminals.group(&root, id).map(|g| g.name.clone()) else {
+        let Some((name, context_id)) = self.terminals.group(&root, id).map(|g| (g.name.clone(), g.context_id())) else {
             return;
         };
         match action {
             ContextAction::NewAgentInGroup => self.open_group_agent_profiles(id),
+            ContextAction::BindGroupContext => self.prompt(
+                tools::PromptAction::BindGroupContext { root, id },
+                "Use shared context for new Agents",
+                String::new(),
+                "Enter another group's exact name, or leave empty for this group's own context. Existing sessions keep their binding.",
+            ),
+            ContextAction::EditGroupContext => match crate::group_context::ensure_file(&root, context_id) {
+                Ok(path) => self.open_text_editor(path, 1),
+                Err(error) => self.session.status = format!("Group context: {error:#}"),
+            },
             ContextAction::NewShellInGroup => {
                 let before = self.terminals.active.as_ref().map(|t| t.id);
                 self.open_terminal_tab();
@@ -749,6 +766,26 @@ impl App {
         self.desktop.agent_reveal_selection = true;
         self.save_workspace_state();
         self.session.status = format!("Closed group {} · {closed} sessions", plan.name);
+    }
+
+    pub(crate) fn bind_group_context(&mut self, root: &Path, id: u64, value: &str) -> bool {
+        if root != terminal_sessions::TerminalSessions::root_key(self.files.root()) || self.terminals.group(root,id).is_none() {
+            return false;
+        }
+        let context_id = if value.trim().is_empty() { id } else {
+            let Some(other) = self.terminals.group_id(root,value.trim()).and_then(|other| self.terminals.group(root,other)) else {
+                return false;
+            };
+            other.context_id()
+        };
+        if let Err(error) = crate::group_context::ensure_file(root,context_id) {
+            self.session.status = format!("Shared context: {error:#}");
+            return false;
+        }
+        if !self.terminals.set_group_context(root,id,context_id) { return false; }
+        self.save_workspace_state();
+        self.session.status = format!("Shared context {context_id} selected for new Agents");
+        true
     }
 
     pub(crate) fn rename_group_by_id(&mut self, root: &Path, id: u64, value: &str) -> bool {

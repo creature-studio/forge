@@ -54,21 +54,21 @@ never on normal output. Saved-session UI and launch limits consume the same
 snapshot. A legacy host without EOF retains its prior exit-only behavior.
 On Linux the wait lock protects the original leader while enumerating jobs.
 Before natural reap, the host pins same-session jobs via pidfds, not numeric
-PIDs. Close checks membership again before signalling those handles. No
-post-reap SID scan, reparented daemon discovery or claim of killing every
-possible descendant is made. If the PTY remains open, keep the record and
-allow retry. If safe handles were unavailable, report unverified cleanup
-and retain the record even after direct-child exit; this can consume one
-retention slot on systems lacking pidfd support.
+PIDs. Explicit Close checks membership again before signalling handles.
+After reap, a rescan may include late forks only if a previously pinned
+member is still alive in the same SID at the end of enumeration. Without
+that witness, the numeric SID alone cannot authorize a kill. The final
+scan only checks for remaining live jobs; it never sends signals. If safe
+handles are unavailable, a live job remains unverified, or the PTY stays
+open, retain the record and allow retry. This can consume a retention slot.
 
-Scope is Linux PTY session membership at capture, not an arbitrary process
-tree or cgroup. The `redirected` test covers a same-session job *already
-present* at capture even with all three streams redirected. A later fork
-after the leader was reaped is not pinned: if it holds a slave descriptor,
-Close can detect missing EOF but cannot safely kill that new process.
-If it redirects or closes all slave descriptors it can survive a successful
-Close. Jobs in another SID (including a pinned job that called `setsid`
-before Close) are deliberately left alone. There is no cgroup boundary or
+Scope is Linux PTY session membership, not an arbitrary process tree or
+cgroup. The `late-fork-pty` and `late-fork-redirected` tests cover jobs
+created after reap with and without open slave descriptors. In the
+`late-fork-orphan` case all older handles have exited; Close reports
+unverified even with EOF, then succeeds on retry after the orphan exits.
+Jobs in another SID (including a pinned job that called `setsid` before
+Close) are deliberately left alone. There is no cgroup boundary or
 cgroup-wide termination; a cgroup change by itself does not change SID.
 On other platforms only direct-child termination and stream EOF are
 checked; no non-Linux process-tree guarantee was tested.
@@ -506,3 +506,75 @@ performance, legacy PTY, and cross-platform limitations remain.
 - Workspace save failures persist independently of transient action feedback until a subsequent successful save. Under the workspace writer lease, identical serialized snapshots skip disk replacement. Snapshot generation and changed-file writes remain synchronous.
 
 - FR: relay a user-initiated external paste into exactly the selected Agent. DP: outer paste state owns its password, deadline, MIME, and correlated request id; the existing inner clipboard bridge owns the one-use Agent grant. Outer OSC response is a typed event, not ordinary keys. Remotode remains a transparent PTY transport; no file upload, shared clipboard store or new runtime service.
+
+
+### Shared context
+- FR: Organize Agent sessions without changing their knowledge scope. DP:
+  Group owns a default Context ID; each Agent launch captures a separate
+  immutable Context binding in its existing session descriptor. Moving,
+  renaming or dissolving a Group does not modify bindings. Fresh restart and
+  duplicate retain the prior binding. A Group may select another Group's
+  default for future sessions; existing sessions remain unchanged.
+- FR: Share user-authored workspace facts. DP: one project-local
+  `.forge/contexts/<id>/context.md`, referenced directly. Existing
+  `.forge/groups/<id>/context.md` is preserved at its original path (no
+  copy or rename that could break running Agents). Two files for one ID
+  are rejected rather than silently selecting one. Context text is never
+  deleted with a Group or Agent.
+- FR: Discover the file without CLI or Skill installation. DP: native text
+  append or context-specific provider rules; AGY shares one dedicated
+  `AGENTS.md` per Context. The prompt names the absolute file path;
+  `FORGE_CONTEXT_FILE` also exposes the path to the process. Unsupported
+  providers retain a binding and receive a warning. No new Session links,
+  no generated per-session files, no changes to project rules or permissions.
+  CLI remains an optional persistent-runtime query of the captured binding.
+- Legacy snapshots without a recorded binding import their last saved
+  Group default when read; explicitly unbound sessions never infer a binding
+  from placement. Existing generated rules and links are left untouched
+  for running older sessions; new launches do not use them. Context
+  binding is not an access-control boundary. Windows native injection
+  remains unverified.
+
+### Group collaboration
+Details, CLI and evidence: [group-collaboration.md](group-collaboration.md).
+- FR: let Agents in one Group share durable text, discover each other and ask
+  for help without a leader or a new user concept. DP: one append-only
+  `log.jsonl` in the Group's existing Context directory, owned by
+  `forge_app::group_space` (flock, dense sequence numbers, size/rate caps,
+  idempotency keys). The CLI (`forge group`) is the only writer. Identity is the
+  runtime-resolved calling session; Group identity is the persisted Context
+  binding, so renames, moves and restarts do not matter.
+- FR: reflect member state without guessing. DP: `status` reports runtime facts
+  (live, profile, pid), the member's own declared intent, and departed authors
+  as separate fields; nothing is inferred.
+- FR: notify a quiet Agent exactly once when a request or answer is waiting,
+  without polling or touching user input. DP: the log is the only truth. A
+  write only drops an atomic marker; the runtime host's `GroupWake` pump
+  (inotify plus 2 s fallback) verifies the marker against live session,
+  persisted binding, workspace and read cursor, requires a Ready composer twice
+  on one epoch/revision, persists a claim, then uses the existing
+  `input_if_unchanged` guard. An unknown delivery keeps the claim (no resend); a
+  guard refusal releases it. Reminder budget (6 per 10 minutes per member) and
+  open-ask caps bound looping. Reminder text is fixed and carries no message
+  text. Native permission prompts are never answered.
+- FR: keep context cost low without losing a peer's answer. DP: a short optional
+  pointer to search, show, status and sharing in the existing Context discovery
+  text. Use actual record-end offsets and monotone per-member cursors. Catchup
+  budgets displayed entries at 4 KiB by default, prioritising and paging
+  directed items; no history injection or mandatory coordination.
+- Orchestrator independence: task ledger, mailbox and report pump keep their
+  own store and are not modified. Children of a bound controller appear as
+  members. Controllers launched without a Context binding have no Group space.
+- New dependencies and rationale: (1) the CLI and pump read the UI's persisted
+  `terminals.json` binding through `group_context::bound_group`, a read-only
+  query, because the runtime registry does not know UI Groups; the UI does not
+  depend on the pump. (2) The report pump thread also ticks `GroupWake` and the
+  sidebar merges `group::notices` (read-only, cached by log length and mtime).
+  (3) `agent::composer_state` re-exports the existing prompt classification;
+  no new detector. Dependencies are one-directional (log ← CLI ← pump/sidebar);
+  the log never calls back.
+- Verified: Group CLI and storage regressions, a placeholder-based real-model
+  CLI trial, and separate native Droid trials (guarded wake and one unscripted
+  two-peer exchange); see [evidence](group-collaboration.md#evidence). This
+  does not establish native wake for every provider, Windows support or
+  isolation from hostile processes under the same OS user.

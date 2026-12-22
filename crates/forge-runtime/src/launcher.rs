@@ -1,7 +1,7 @@
 //! A single local daemon per Forge home. A kernel-owned file lock, rather
 //! than a PID file, decides who may own or remove the Unix socket.
 use crate::{
-    unix::{self, Client, Request, Response},
+    unix::{self, Client, ManagementClient, Request, Response},
     Host, HostInfo,
 };
 use anyhow::{anyhow, bail, ensure, Context, Result};
@@ -94,6 +94,31 @@ impl Endpoint {
             Err(e) => Err(e),
         }
     }
+    /// Negotiate only the known management protocols. Unknown or unresponsive
+    /// hosts are never treated as absent and are never terminated by guessing.
+    pub fn management(&self) -> Result<Option<(ManagementClient, HostInfo)>> {
+        let Some(client) = self.connect_existing()? else {
+            return Ok(None);
+        };
+        let mut current = ManagementClient::new(client, unix::VERSION);
+        match current.status() {
+            Ok(info) => return Ok(Some((current, info))),
+            Err(first) => {
+                if unix::VERSION == 1 {
+                    return Err(first);
+                }
+                let Some(client) = self.connect_existing()? else {
+                    return Ok(None);
+                };
+                let mut legacy = ManagementClient::new(client, 1);
+                match legacy.status() {
+                    Ok(info) => Ok(Some((legacy, info))),
+                    Err(_) => Err(first).context("Cannot negotiate runtime protocol; use a compatible Forge version to inspect it"),
+                }
+            }
+        }
+    }
+
     pub fn status(&self) -> Result<Option<HostInfo>> {
         self.connect_existing()?
             .map(|mut c| ping(&mut c))
@@ -104,7 +129,9 @@ impl Endpoint {
     pub fn connect_or_start(&self, executable: &Path) -> Result<Client> {
         self.prepare()?;
         if let Some(mut client) = self.connect_existing()? {
-            ping(&mut client)?;
+            ping(&mut client).context(
+                "Runtime handshake failed; run forge runtime status or forge runtime restart",
+            )?;
             return Ok(client);
         }
         let mut command = Command::new(executable);

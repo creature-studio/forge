@@ -315,6 +315,7 @@ pub(super) fn draw_preview_heading(
     model.layout_state.geometry.markdown_preview_tab = Rect::default();
     model.layout_state.geometry.markdown_code_tab = Rect::default();
     model.layout_state.geometry.open_file_tab = Rect::default();
+    model.layout_state.geometry.edit_file_tab = Rect::default();
     model.layout_state.geometry.explain_diff_tab = Rect::default();
     model.layout_state.geometry.explain_hunk_tab = Rect::default();
     let open_file_chip = if area.width >= 34
@@ -323,6 +324,18 @@ pub(super) fn draw_preview_heading(
             diff.repo_root.join(&diff.path).is_file() && model.diff_matches_selection(diff)
         }) {
         14
+    } else {
+        0
+    };
+    let edit_width = if area.width >= 50
+        && !model.markdown_available()
+        && matches!(model.preview_state.preview_mode, PreviewMode::File)
+        && !model.preview_state.preview_loading
+        && model.preview_state.preview.as_ref().is_some_and(|preview| {
+            matches!(preview.content, PreviewContent::Text { .. })
+        })
+    {
+        8
     } else {
         0
     };
@@ -349,7 +362,7 @@ pub(super) fn draw_preview_heading(
     let explain_full_width = unicode_width::UnicodeWidthStr::width(explain_label) as u16 + 2;
     let remaining = area
         .width
-        .saturating_sub(tabs_width + open_file_chip + pin_width);
+        .saturating_sub(tabs_width + open_file_chip + pin_width + edit_width);
     let explain_width = if model.diff_explanation_prompt().is_ok() && area.height > 0 {
         if remaining >= explain_full_width + 12 {
             explain_full_width
@@ -363,7 +376,7 @@ pub(super) fn draw_preview_heading(
     };
     let explain_rect = Rect::new(
         area.right()
-            .saturating_sub(tabs_width + open_file_chip + pin_width + explain_width),
+            .saturating_sub(tabs_width + open_file_chip + pin_width + explain_width + edit_width),
         area.y,
         explain_width,
         1,
@@ -386,7 +399,7 @@ pub(super) fn draw_preview_heading(
         area.x,
         area.y,
         area.width
-            .saturating_sub(tabs_width + open_file_chip + pin_width + explain_width),
+            .saturating_sub(tabs_width + open_file_chip + pin_width + explain_width + edit_width),
         area.height,
     );
     let body = if matches!(model.preview_state.preview_mode, PreviewMode::File)
@@ -464,7 +477,7 @@ pub(super) fn draw_preview_heading(
     }
     if pin_width > 0 {
         let rect = Rect::new(
-            area.right() - tabs_width - open_file_chip - pin_width,
+            area.right() - tabs_width - open_file_chip - pin_width - edit_width,
             area.y,
             pin_width,
             1,
@@ -482,7 +495,7 @@ pub(super) fn draw_preview_heading(
         draw_markdown_tabs(
             frame,
             Rect::new(
-                area.right() - tabs_width,
+                area.right() - tabs_width - edit_width,
                 area.y,
                 tabs_width,
                 area.height.min(1),
@@ -490,6 +503,19 @@ pub(super) fn draw_preview_heading(
             model,
             p,
         );
+    }
+    if edit_width > 0 {
+        let rect = Rect::new(area.right() - edit_width, area.y, edit_width, area.height.min(1));
+        let hovered = model.scrollbar_pointer.is_some_and(|point| rect.contains(point));
+        frame.render_widget(
+            Paragraph::new(" [Edit] ").style(
+                Style::default().fg(if hovered { p.on_accent } else { p.accent })
+                    .bg(if hovered { p.accent } else { p.bg })
+                    .add_modifier(Modifier::BOLD),
+            ),
+            rect,
+        );
+        model.layout_state.geometry.edit_file_tab = rect;
     }
     // For a single transient tab, reuse the old blank heading row so
     // opening a file does not shift source geometry or shrink the preview.
@@ -571,7 +597,7 @@ pub(super) fn draw_markdown_tabs(frame: &mut Frame<'_>, area: Rect, model: &mut 
         ),
         (
             code,
-            if compact { "Code" } else { " Code " },
+            if compact { "Edit" } else { " Edit " },
             model.preview_state.markdown_code,
         ),
     ] {
@@ -610,7 +636,10 @@ pub(super) fn git_status_chip(
     }
 
     let prefix = " ⎇ ";
-    let suffix = " ↻ ";
+    let busy = model.scm.pending_write.as_ref().is_some_and(|p| {
+        matches!(p.op, WriteOp::Sync | WriteOp::Pull | WriteOp::Push | WriteOp::Fetch)
+    });
+    let suffix = if busy { " … " } else { " ↻ " };
     let counter = badge
         .upstream
         .map(|(behind, ahead)| format!(" ↓{behind} ↑{ahead}"));
@@ -652,7 +681,7 @@ pub(super) fn git_status_chip(
     }
     spans.push(Span::styled(
         suffix.to_string(),
-        Style::default().fg(p.accent),
+        Style::default().fg(if busy { p.warning } else { p.accent }),
     ));
     let line = Line::from(spans);
     let width = line.width();

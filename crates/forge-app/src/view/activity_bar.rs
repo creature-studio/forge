@@ -220,7 +220,7 @@ pub(super) fn draw_workspace_tooltip(frame: &mut Frame<'_>, model: &App, p: Pale
         ),
         (
             model.layout_state.geometry.git_sync_status,
-            "Remote synchronization",
+            "Sync Changes · Pull, push if needed · Right-click for options",
         ),
     ]
     .into_iter()

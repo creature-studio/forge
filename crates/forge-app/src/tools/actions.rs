@@ -527,6 +527,7 @@ impl App {
         let grouping = match &action {
             SessionGroup(id) => Some(self.set_session_group(*id, &value)),
             RenameSessionGroup { root, id } => Some(self.rename_group_by_id(root, *id, &value)),
+            BindGroupContext { root, id } => Some(self.bind_group_context(root, *id, &value)),
             CreateSessionGroup => Some(self.create_agent_group(&value)),
             _ => None,
         };
@@ -808,16 +809,13 @@ impl App {
         self.session.status = format!("Opening {}", path.display());
     }
 
-    /// Discard only tracked, unstaged, non-conflicted files under an exact file
-    /// or directory path. The index and untracked files remain untouched.
+    /// Revert exact unstaged paths; conflicts and staged changes are protected.
     pub(crate) fn has_discardable_changes_under(&self, scope: &Path) -> bool {
         self.scm.status().as_ref().is_some_and(|snap| {
             scope.starts_with(&snap.repo_root)
                 && snap.unstaged.iter().any(|e| {
-                    !matches!(
-                        e.status,
-                        forge_git::GitStatus::Untracked | forge_git::GitStatus::Conflicted
-                    ) && snap.repo_root.join(&e.path).starts_with(scope)
+                    e.status != forge_git::GitStatus::Conflicted
+                        && snap.repo_root.join(&e.path).starts_with(scope)
                 })
         })
     }
@@ -827,37 +825,78 @@ impl App {
             self.session.status = "Refresh Git status first".into();
             return;
         };
-        let selected: Vec<_> = selected
-            .into_iter()
-            .filter(|p| p.starts_with(&snapshot.repo_root))
-            .collect();
+        let mut tracked = Vec::new();
+        let mut untracked = Vec::new();
+        for e in &snapshot.unstaged {
+            if e.status == forge_git::GitStatus::Conflicted
+                || !selected.iter().any(|p| {
+                    p.starts_with(&snapshot.repo_root)
+                        && snapshot.repo_root.join(&e.path).starts_with(p)
+                })
+            {
+                continue;
+            }
+            if e.status == forge_git::GitStatus::Untracked {
+                untracked.push(e.path.clone());
+            } else {
+                tracked.push(e.path.clone());
+            }
+        }
+        tracked.sort();
+        tracked.dedup();
+        untracked.sort();
+        untracked.dedup();
+        if tracked.is_empty() && untracked.is_empty() {
+            self.session.status = "No revertible unstaged changes in this scope".into();
+            return;
+        }
+        let paths = tracked
+            .iter()
+            .map(|p| format!("Restore: {p}"))
+            .chain(untracked.iter().map(|p| format!("DELETE new file: {p}")))
+            .collect::<Vec<_>>();
+        let detail = format!(
+            "Revert unstaged changes? Restore {} tracked file(s), permanently delete {} new file(s).\nStaged changes and conflicts are preserved.\n\n{}{}",
+            tracked.len(), untracked.len(), paths.iter().take(40).cloned().collect::<Vec<_>>().join("\n"),
+            if paths.len() > 40 { format!("\n… and {} more", paths.len() - 40) } else { String::new() }
+        );
+        let action = if untracked.is_empty() {
+            GitAction::Discard(tracked)
+        } else {
+            GitAction::RevertWorktree { tracked, untracked }
+        };
+        self.confirm(Operation::Git(action), detail, None);
+    }
+
+    pub(crate) fn revert_staged_scope(&mut self, selected: Vec<PathBuf>) {
+        let Some(snapshot) = self.scm.status() else {
+            self.session.status = "Refresh Git status first".into();
+            return;
+        };
         let mut paths: Vec<_> = snapshot
-            .unstaged
+            .staged
             .iter()
             .filter(|e| {
-                !matches!(
-                    e.status,
-                    forge_git::GitStatus::Untracked | forge_git::GitStatus::Conflicted
-                ) && selected
-                    .iter()
-                    .any(|p| snapshot.repo_root.join(&e.path).starts_with(p))
+                e.status != forge_git::GitStatus::Conflicted
+                    && selected.iter().any(|p| {
+                        p.starts_with(&snapshot.repo_root)
+                            && snapshot.repo_root.join(&e.path).starts_with(p)
+                    })
             })
             .map(|e| e.path.clone())
             .collect();
         paths.sort();
         paths.dedup();
         if paths.is_empty() {
-            self.session.status =
-                "No tracked unstaged changes in this scope; untracked/conflicted files are protected".into();
+            self.session.status = "No revertible staged changes in this scope".into();
             return;
         }
         let detail = format!(
-            "Discard UNSTAGED worktree changes in {} tracked files?\nStaged changes, untracked files and conflicts are preserved.\n\n{}{}",
-            paths.len(),
-            paths.iter().take(40).cloned().collect::<Vec<_>>().join("\n"),
+            "Revert {} staged file(s) to HEAD?\nStaged new files will be deleted and renames undone. Files with additional unstaged edits are protected.\n\n{}{}",
+            paths.len(), paths.iter().take(40).cloned().collect::<Vec<_>>().join("\n"),
             if paths.len() > 40 { format!("\n… and {} more", paths.len() - 40) } else { String::new() }
         );
-        self.confirm(Operation::Git(GitAction::Discard(paths)), detail, None);
+        self.confirm(Operation::Git(GitAction::RevertStaged(paths)), detail, None);
     }
 
     pub(crate) fn discard_selection(&mut self) {
@@ -884,6 +923,52 @@ impl App {
             }
             self.session.status = "Select an unstaged hunk first".into();
             return;
+        }
+        if self.in_git_sidebar()
+            && self
+                .tools
+                .marks
+                .git
+                .iter()
+                .any(|m| m.side == DiffSide::Staged)
+        {
+            if self
+                .tools
+                .marks
+                .git
+                .iter()
+                .any(|m| m.side != DiffSide::Staged)
+            {
+                self.session.status = "Revert staged and unstaged selections separately".into();
+                return;
+            }
+            let paths = self
+                .tools
+                .marks
+                .git
+                .iter()
+                .map(|m| m.path.clone())
+                .collect();
+            self.revert_staged_scope(paths);
+            return;
+        }
+        if self.in_git_sidebar() && self.tools.marks.git.is_empty() {
+            let path = match self.selected_scm_row() {
+                Some(ScmRow::Folder {
+                    column: StagingColumn::Staged,
+                    path,
+                    ..
+                }) => Some(path),
+                Some(ScmRow::Change {
+                    column: StagingColumn::Staged,
+                    ..
+                }) => self.selected_scm_entry().map(|e| e.path.clone()),
+                _ => None,
+            };
+            if let (Some(path), Some(root)) = (path, self.repo_root()) {
+                self.revert_staged_scope(vec![root.join(path)]);
+                return;
+            }
         }
         let selected = if self.in_git_sidebar() {
             if !self.tools.marks.git.is_empty() {

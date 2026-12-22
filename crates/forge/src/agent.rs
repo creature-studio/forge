@@ -1697,15 +1697,20 @@ mod local {
 
     mod dispatch;
     mod wake;
+    pub(crate) use wake::prompt_state as composer_state;
 
     pub(crate) fn report_notices(root: &Path) -> Result<Vec<forge_app::ReportNotice>> {
         let runtime = forge_config::user_directory()
             .context("Forge home unavailable")?
             .join("runtime");
-        if !runtime.join("agent-mailbox").try_exists()? {
-            return Ok(Vec::new());
-        }
-        Store::new(&runtime)?.notices(&root.canonicalize()?)
+        let root = root.canonicalize()?;
+        let mut notices = if runtime.join("agent-mailbox").try_exists()? {
+            Store::new(&runtime)?.notices(&root)?
+        } else {
+            Vec::new()
+        };
+        notices.extend(crate::group::notices(&root).unwrap_or_default());
+        Ok(notices)
     }
 
     pub(crate) fn start_file_report_pump(
@@ -1725,6 +1730,7 @@ mod local {
             .spawn(move || {
                 let _guard = guard;
                 let mut wakes = wake::Pump::default();
+                let mut groups = crate::group_wake::GroupWake::new(&directory);
                 loop {
                     // Active paths come only from the private task ledger, not recursive
                     // workspace scans. The runtime process owns this thread's lifetime.
@@ -1733,7 +1739,9 @@ mod local {
                             wakes.tick(&store, &host);
                         }
                     }
-                    std::thread::sleep(Duration::from_secs(2));
+                    let soon = groups.tick(&directory, &host);
+                    // A new marker interrupts the wait; otherwise keep the existing 2 s cadence.
+                    groups.wait(Duration::from_millis(if soon { 250 } else { 2000 }));
                 }
             });
     }
@@ -2318,7 +2326,9 @@ mod local {
 }
 
 #[cfg(unix)]
-pub(crate) use local::{report_notices, start_file_report_pump, tracked_send};
+pub(crate) use local::{
+    composer_state, report_notices, start_file_report_pump, tracked_send,
+};
 
 #[cfg(unix)]
 pub fn run(command: AgentCommand) -> anyhow::Result<()> {

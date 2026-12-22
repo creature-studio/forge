@@ -1,7 +1,10 @@
 //! Bounded, in-process search. No external ripgrep executable is required.
-use super::{fuzzy_score, SearchHit, SearchOptions, DEFAULT_EXCLUSIONS};
+use super::{SearchHit, SearchOptions, DEFAULT_EXCLUSIONS};
+mod file_query;
+use file_query::FileQuery;
 use anyhow::Result;
 use ignore::{WalkBuilder, WalkState};
+use std::collections::HashMap;
 use std::fs;
 use std::io::Read;
 use std::path::{Path, PathBuf};
@@ -35,33 +38,58 @@ impl ContentContext {
             bytes.len() as u64 <= MAX_FILE_BYTES,
             "Context exceeds 2 MiB"
         );
-        anyhow::ensure!(!bytes.contains(&0), "Binary file: context unavailable");
-        let text = std::str::from_utf8(&bytes)?;
+        Self::from_text(std::str::from_utf8(&bytes)?, cancel)
+    }
+
+    /// Keep an in-memory editor draft and its result preview on exactly the
+    /// same bounded UTF-8 line domain as the on-disk search.
+    pub fn from_text(text: &str, cancel: &AtomicBool) -> Result<Self> {
         anyhow::ensure!(!cancel.load(Ordering::Relaxed), "Context cancelled");
+        anyhow::ensure!(text.len() as u64 <= MAX_FILE_BYTES, "Context exceeds 2 MiB");
+        anyhow::ensure!(!text.as_bytes().contains(&0), "Binary file: context unavailable");
         Ok(Self {
             lines: text.lines().map(str::to_owned).collect(),
         })
     }
 }
 
-/// Identical case-sensitive literal / regex semantics to the scanner.
-pub struct ContentMatcher(regex::Regex);
+/// The single matcher shared by content scanning and full-line highlighting.
+/// All returned offsets are UTF-8 byte boundaries; regex matching keeps
+/// zero-width matches, even though no character can be highlighted.
+#[derive(Clone)]
+pub struct ContentMatcher {
+    pattern: regex::Regex,
+    empty: bool,
+    plain_literal: bool,
+}
 
 impl ContentMatcher {
+    /// Compatibility entry point. Ordinary search is case-insensitive by default.
     pub fn new(query: &str, regex: bool) -> Result<Self> {
-        Ok(Self(regex::Regex::new(&if regex {
-            query.to_owned()
-        } else {
-            regex::escape(query)
-        })?))
+        Self::with_options(query, &SearchOptions { regex, ..Default::default() })
+    }
+
+    pub fn with_options(query: &str, options: &SearchOptions) -> Result<Self> {
+        let pattern = Self::compile_regex(query, options.match_case, options.whole_word, options.regex)?;
+        Ok(Self { pattern, empty: query.is_empty(), plain_literal: !options.regex && !options.whole_word })
+    }
+
+    /// Preview, the live editor and the workspace share one notion of a match.
+    pub fn compile_regex(query: &str, match_case: bool, whole_word: bool, regex: bool) -> Result<regex::Regex> {
+        let pattern = if regex { query.to_owned() } else { regex::escape(query) };
+        // Unicode half-boundaries constrain the two neighbors without
+        // requiring the expression itself to begin/end with a word char.
+        // Thus punctuation-bearing identifiers such as C++ remain usable.
+        let pattern = if whole_word {
+            format!(r"\b{{start-half}}(?:{pattern})\b{{end-half}}")
+        } else { pattern };
+        Ok(regex::RegexBuilder::new(&pattern).case_insensitive(!match_case).build()?)
     }
 
     pub fn ranges(&self, text: &str) -> Vec<std::ops::Range<usize>> {
-        self.0
-            .find_iter(text)
-            .take(512)
-            .map(|m| m.start()..m.end())
-            .collect()
+        if self.empty { return Vec::new(); }
+        self.pattern.find_iter(text).take(512)
+            .map(|m| m.start()..m.end()).collect()
     }
 }
 
@@ -69,6 +97,8 @@ fn effective_options(options: &SearchOptions) -> SearchOptions {
     let mut options = options.clone();
     options.content = false;
     options.regex = false;
+    options.match_case = false;
+    options.whole_word = false;
     options.extension = options.extension.trim_start_matches('.').into();
     options
         .excluded
@@ -166,19 +196,22 @@ impl FileIndex {
     pub fn query(&self, query: &str, cancel: &AtomicBool) -> Vec<SearchHit> {
         // Keep only the best 2,000 rows, even for an empty or very broad query.
         let mut hits = std::collections::BinaryHeap::new();
+        let query = FileQuery::new(query);
         for (index, path) in self.paths.iter().enumerate() {
             if cancel.load(Ordering::Relaxed) {
                 return Vec::new();
             }
-            if let Some(score) = fuzzy_score(
-                query,
-                &path.file_name().unwrap_or_default().to_string_lossy(),
-            ) {
+            let relative = path.strip_prefix(&self.root).unwrap_or(path).to_string_lossy();
+            let basename = path.file_name().unwrap_or_default().to_string_lossy();
+            if let Some(score) = query.score(&relative, &basename) {
                 hits.push((score, index));
                 if hits.len() > MAX_HITS {
                     hits.pop();
                 }
             }
+        }
+        if cancel.load(Ordering::Relaxed) {
+            return Vec::new();
         }
         hits.into_sorted_vec()
             .into_iter()
@@ -188,8 +221,69 @@ impl FileIndex {
                 text: String::new(),
                 score,
                 content: false,
+                match_ranges: Vec::new(),
+                first_column: 1,
+                text_start: 0,
             })
             .collect()
+    }
+
+    /// For an empty quick-open query, prioritize known open/recent paths
+    /// without bypassing the index's exclusions or 2,000-result budget.
+    /// Return order is authoritative, even if the preferred paths would
+    /// have fallen outside the ordinary empty query's bounded heap.
+    pub fn query_with_preferred(
+        &self,
+        query: &str,
+        preferred: &[PathBuf],
+        cancel: &AtomicBool,
+    ) -> Vec<SearchHit> {
+        if !query.trim().is_empty() || preferred.is_empty() {
+            return self.query(query, cancel);
+        }
+        let mut seen = std::collections::HashSet::<&Path>::new();
+        let mut result = Vec::new();
+        for candidate in preferred {
+            if cancel.load(Ordering::Relaxed) {
+                return Vec::new();
+            }
+            // build() sorts paths; membership must be proven from that
+            // snapshot, rather than stat/open an arbitrary preferred path.
+            let Ok(index) = self.paths.binary_search(candidate) else {
+                continue;
+            };
+            let path = &self.paths[index];
+            if seen.insert(path.as_path()) {
+                result.push(SearchHit {
+                    path: path.clone(),
+                    line: 1,
+                    text: String::new(),
+                    score: result.len(),
+                    content: false,
+                    match_ranges: Vec::new(),
+                    first_column: 1,
+                    text_start: 0,
+                });
+            }
+            if result.len() >= MAX_HITS {
+                return result;
+            }
+        }
+        let mut ordinary = self.query(query, cancel);
+        if cancel.load(Ordering::Relaxed) {
+            return Vec::new();
+        }
+        ordinary.retain(|hit| !seen.contains(hit.path.as_path()));
+        ordinary.truncate(MAX_HITS - result.len());
+        if !result.is_empty() {
+            for hit in &mut ordinary {
+                // Preserve ordinary ordering and keep all preferred scores
+                // before ordinary scores for consumers that inspect score.
+                hit.score = hit.score.saturating_add(MAX_HITS);
+            }
+        }
+        result.extend(ordinary);
+        result
     }
 }
 
@@ -215,14 +309,35 @@ pub fn search_stream(
     cancel: &AtomicBool,
     on_hit: impl Fn(&SearchHit) + Sync,
 ) -> Result<Vec<SearchHit>> {
+    search_stream_with_overlays(root, query, options, &HashMap::new(), cancel, on_hit)
+}
+
+/// Search the same workspace and filters while preferring current unsaved
+/// editor text. Overlays never add paths: only regular files discovered by
+/// the existing ignore/extension/allowed walker can use their in-memory text.
+/// Invalid oversized or binary overlays are skipped, not replaced by stale disk text.
+pub fn search_stream_with_overlays(
+    root: &Path,
+    query: &str,
+    options: &SearchOptions,
+    overlays: &HashMap<PathBuf, String>,
+    cancel: &AtomicBool,
+    on_hit: impl Fn(&SearchHit) + Sync,
+) -> Result<Vec<SearchHit>> {
     if query.is_empty() || cancel.load(Ordering::Relaxed) {
         return Ok(Vec::new());
     }
-    let regex = if options.regex {
-        Some(regex::Regex::new(query)?)
-    } else {
-        None
-    };
+    let matcher = ContentMatcher::with_options(query, options)?;
+    search_stream_with_matcher(root, options, overlays, cancel, &matcher, on_hit)
+}
+
+/// Reuse the exact compiled matcher that the UI will use to present these hits.
+/// The caller's filters still control which files can be read.
+pub fn search_stream_with_matcher(
+    root: &Path, options: &SearchOptions, overlays: &HashMap<PathBuf, String>,
+    cancel: &AtomicBool, matcher: &ContentMatcher, on_hit: impl Fn(&SearchHit) + Sync,
+) -> Result<Vec<SearchHit>> {
+    if matcher.empty || cancel.load(Ordering::Relaxed) { return Ok(Vec::new()); }
     fs::read_dir(root)?;
     let hits = Mutex::new(Vec::new());
     let full = AtomicBool::new(false);
@@ -232,7 +347,7 @@ pub fn search_stream(
         let full = &full;
         let on_hit = &on_hit;
         // Regex scratch space is per worker instead of contended across threads.
-        let regex = regex.clone();
+        let matcher = (*matcher).clone();
         Box::new(move |entry| {
             if cancel.load(Ordering::Relaxed) || full.load(Ordering::Relaxed) {
                 return WalkState::Quit;
@@ -244,50 +359,69 @@ pub fn search_stream(
                 return WalkState::Continue;
             }
             let path = entry.path();
-            let Ok(file) = fs::File::open(path) else {
-                return WalkState::Continue;
+            let text = if let Some(draft) = overlays.get(path) {
+                if draft.len() as u64 > MAX_FILE_BYTES || draft.as_bytes().contains(&0) {
+                    return WalkState::Continue;
+                }
+                draft.as_str()
+            } else {
+                let Ok(file) = fs::File::open(path) else {
+                    return WalkState::Continue;
+                };
+                if file.metadata().map_or(true, |m| !m.is_file() || m.len() > MAX_FILE_BYTES) {
+                    return WalkState::Continue;
+                }
+                bytes.clear();
+                if file.take(MAX_FILE_BYTES + 1).read_to_end(&mut bytes).is_err()
+                    || bytes.len() as u64 > MAX_FILE_BYTES || bytes.contains(&0)
+                {
+                    return WalkState::Continue;
+                }
+                let Ok(text) = std::str::from_utf8(&bytes) else {
+                    return WalkState::Continue;
+                };
+                text
             };
-            if file.metadata().map_or(true, |m| m.len() > MAX_FILE_BYTES) {
+            // Most files do not contain the literal. Run the exact same compiled
+            // matcher once on the file to skip thousands of per-line traversals.
+            // Never do this with a regex: ^/$ can match individual line boundaries.
+            // A cross-line literal is at worst a false positive for the subsequent
+            // per-line scan, which remains the sole source of result ranges.
+            if matcher.plain_literal && !matcher.pattern.is_match(text) {
                 return WalkState::Continue;
             }
-            bytes.clear();
-            if file
-                .take(MAX_FILE_BYTES + 1)
-                .read_to_end(&mut bytes)
-                .is_err()
-                || bytes.len() as u64 > MAX_FILE_BYTES
-                || bytes.contains(&0)
-            {
-                return WalkState::Continue;
-            }
-            let Ok(text) = std::str::from_utf8(&bytes) else {
-                return WalkState::Continue;
-            };
             for (index, line) in text.lines().enumerate() {
                 if cancel.load(Ordering::Relaxed) || full.load(Ordering::Relaxed) {
                     return WalkState::Quit;
                 }
-                if regex
-                    .as_ref()
-                    .map_or_else(|| line.contains(query), |r| r.is_match(line))
-                {
-                    let mut hits = hits.lock().unwrap();
-                    if hits.len() == MAX_HITS || cancel.load(Ordering::Relaxed) {
-                        return WalkState::Quit;
-                    }
-                    let hit = SearchHit {
-                        path: path.to_owned(),
-                        line: index + 1,
-                        text: line.chars().take(400).collect(),
-                        score: 0,
-                        content: true,
-                    };
-                    on_hit(&hit);
-                    hits.push(hit);
-                    if hits.len() == MAX_HITS {
-                        full.store(true, Ordering::Relaxed);
-                        return WalkState::Quit;
-                    }
+                let match_ranges = matcher.ranges(line);
+                let Some(first) = match_ranges.first() else { continue };
+                // Include the hit even when it is far beyond column 400.
+                // Metadata describes the original line, so renderers must not
+                // re-evaluate whole-word/anchors on a truncated excerpt.
+                let first_column = 1 + line[..first.start].chars().count();
+                let text_start = line[..first.start].char_indices().rev().nth(119)
+                    .map_or(0, |(offset, _)| offset);
+                let text = line[text_start..].chars().take(400).collect();
+                let hit = SearchHit {
+                    path: path.to_owned(),
+                    line: index + 1,
+                    text,
+                    score: 0,
+                    content: true,
+                    match_ranges,
+                    first_column,
+                    text_start,
+                };
+                let mut hits = hits.lock().unwrap();
+                if hits.len() == MAX_HITS || cancel.load(Ordering::Relaxed) {
+                    return WalkState::Quit;
+                }
+                on_hit(&hit);
+                hits.push(hit);
+                if hits.len() == MAX_HITS {
+                    full.store(true, Ordering::Relaxed);
+                    return WalkState::Quit;
                 }
             }
             WalkState::Continue
@@ -334,13 +468,102 @@ mod tests {
                 .ranges(&context.lines[1]),
             [regex_hit]
         );
-        assert!(ContentMatcher::new("NEEDLE", false)
-            .unwrap()
-            .ranges(&context.lines[1])
-            .is_empty());
+        assert_eq!(ContentMatcher::new("NEEDLE", false)
+            .unwrap().ranges(&context.lines[1]), [3..9]);
+        let case_sensitive = SearchOptions { match_case: true, ..Default::default() };
+        assert!(ContentMatcher::with_options("NEEDLE", &case_sensitive)
+            .unwrap().ranges(&context.lines[1]).is_empty());
         assert!(ContentMatcher::new("[", true).is_err());
         cancel.store(true, Ordering::Relaxed);
         assert!(ContentContext::load(&path, &cancel).is_err());
+    }
+
+    #[test]
+    fn content_matching_options_are_shared_and_byte_exact() {
+        let rootdir = tempfile::tempdir().unwrap();
+        let root = rootdir.path();
+        let text = "Needle needle needlex\nC++ c++ xC++ C++x\n中文 中文词，中文\n\n界needle[42]";
+        fs::write(root.join("a.txt"), text).unwrap();
+        let cancel = AtomicBool::new(false);
+        let context = ContentContext::load(&root.join("a.txt"), &cancel).unwrap();
+        let mut options = SearchOptions { content: true, ..Default::default() };
+        for (query, case, word, regex, expected_count) in [
+            ("needle", false, false, false, 2),
+            ("needle", true, true, false, 1),
+            ("Needle", true, true, false, 1),
+            ("C++", false, true, false, 1),
+            ("中文", false, true, false, 1),
+            (r"needle\[\d+\]", false, false, true, 1),
+            ("^$", true, false, true, 1),
+        ] {
+            options.match_case = case;
+            options.whole_word = word;
+            options.regex = regex;
+            let matcher = ContentMatcher::with_options(query, &options).unwrap();
+            let hits = search(root, query, &options, &cancel).unwrap();
+            assert_eq!(hits.len(), expected_count, "{query}");
+            for hit in hits {
+                let line = &context.lines[hit.line - 1];
+                assert_eq!(hit.match_ranges, matcher.ranges(line));
+                assert_eq!(hit.first_column, line[..hit.match_ranges[0].start].chars().count() + 1);
+                for range in &hit.match_ranges {
+                    assert!(line.is_char_boundary(range.start) && line.is_char_boundary(range.end));
+                }
+            }
+        }
+        options.regex = false;
+        options.whole_word = true;
+        options.match_case = false;
+        let m = ContentMatcher::with_options("C++", &options).unwrap();
+        assert_eq!(m.ranges("C++ c++ xC++ C++x"), [0..3, 4..7]);
+        let m = ContentMatcher::with_options("中文", &options).unwrap();
+        assert_eq!(m.ranges("中文 中文词，中文"), [0..6, 19..25]);
+        options.regex = true;
+        assert!(ContentMatcher::with_options("[", &options).is_err());
+    }
+
+    #[test]
+    fn overlays_replace_only_eligible_disk_files_and_excerpt_contains_late_hit() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("workspace");
+        fs::create_dir(&root).unwrap();
+        fs::create_dir(root.join(".git")).unwrap();
+        fs::create_dir(root.join("target")).unwrap();
+        for name in ["real.txt", "wrong.rs", "oversized.txt", ".git/no.txt", "target/no.txt"] {
+            fs::write(root.join(name), "old needle").unwrap();
+        }
+        fs::write(dir.path().join("outside.txt"), "old needle").unwrap();
+        let draft = format!("new first\n{}fresh needle tail", "界".repeat(650));
+        let overlays = HashMap::from([
+            (root.join("real.txt"), draft.clone()),
+            (root.join("wrong.rs"), "fresh needle".into()),
+            (root.join("oversized.txt"), "x".repeat(MAX_FILE_BYTES as usize + 1)),
+            (root.join("target/no.txt"), "fresh needle".into()),
+            (root.join(".git/no.txt"), "fresh needle".into()),
+            (root.join("not-existing.txt"), "fresh needle".into()),
+            (dir.path().join("outside.txt"), "fresh needle".into()),
+        ]);
+        let options = SearchOptions { content: true, extension: "txt".into(), ..Default::default() };
+        let cancel = AtomicBool::new(false);
+        let found = search_stream_with_overlays(&root, "fresh needle", &options, &overlays, &cancel, |_| {}).unwrap();
+        assert_eq!(found.len(), 1);
+        let hit = &found[0];
+        assert_eq!(hit.path, root.join("real.txt"));
+        assert_eq!(hit.line, 2);
+        assert_eq!(hit.match_ranges, [1950..1962]);
+        assert!(hit.text_start > 0);
+        assert!(hit.text.contains("fresh needle"));
+        let range = &hit.match_ranges[0];
+        assert_eq!(&hit.text[range.start - hit.text_start..range.end - hit.text_start], "fresh needle");
+        assert!(search_stream_with_overlays(&root, "old needle", &options, &overlays, &cancel, |_| {}).unwrap().is_empty());
+        assert_eq!(fs::read_to_string(root.join("real.txt")).unwrap(), "old needle");
+        let context = ContentContext::from_text(&draft, &cancel).unwrap();
+        assert!(context.lines[1].ends_with("fresh needle tail"));
+        let mut excluded = options.clone();
+        excluded.allowed = Some(HashSet::new());
+        assert!(search_stream_with_overlays(&root, "needle", &excluded, &overlays, &cancel, |_| {}).unwrap().is_empty());
+        cancel.store(true, Ordering::Relaxed);
+        assert!(search_stream_with_overlays(&root, "needle", &options, &overlays, &cancel, |_| {}).unwrap().is_empty());
     }
 
     #[test]

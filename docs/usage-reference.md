@@ -220,6 +220,22 @@ Files、Git Changes / Staged 以及 History 的树形列表默认启用 **Tree S
 
 设置为 `false` 可恢复普通滚动。配置重启后保留，不影响真实树结构、Git 操作或原本的“选中目录不更新右侧内容”行为。
 
+## Group 协作（开发版：`forge group`）
+
+同一 Group（侧栏分组，沿用其 Context 绑定）里的 Agent 可无领导地互相发现、留言、定向求助。共享记录为追加写的 `.forge/contexts/<id>/log.jsonl`，Agent 在会话终端内使用：
+
+```
+forge group status                        # 成员、各自声明的工作、谁在等谁
+forge group post --intent "正在审查 X"     # 声明当前工作（不唤醒任何人）
+forge group post --decision "结论…"        # 留下给后来者的结论
+forge group ask @bob "请检查 Y" --ref src/a.rs --key y-1
+forge group reply 12 "已处理"              # 回答 #12，会提醒提问者一次
+forge group catchup                       # 首次：结论+最近5条+发给我的请求；之后只读增量
+forge group search 关键词 --ref src/a.rs
+```
+
+所有命令支持 `--json`；写入可用 `--key` 幂等重试。提醒只在运行时支持 agent-wake 且输入框为空闲时输入一行固定文字（不含消息内容），不覆盖草稿，不处理原生权限提示。Group 内容是成员笔记，不是用户指令。设计、保护机制、证据与已知限制见 [group-collaboration.md](group-collaboration.md)。
+
 ## 键位（Forge v0.3.4）
 
 以 [Astro 网站的 Markdown 图文指南](https://forge.runs-on.dev/guide/) 为主要操作说明（对应源码 `web/src/content/guide.zh.md`，配有 19 张真实界面截图）。以下是当前实际绑定的速查；用户自定义键位以 `F4` 列表为准。

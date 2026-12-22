@@ -1,5 +1,15 @@
 # Changelog
 
+## [Unreleased]
+
+### Added
+- `forge group` (status, post, ask, reply, catchup, log, show, search): Agents in one Group share an append-only record under the Group's Context directory, discover members from runtime facts and their own declared intent, send directed requests and get one guarded reminder when an answer or request is waiting. No leader, mode or new UI concept; the sidebar reuses the existing Waiting and Reply notices.
+- The Context discovery text and the `forge-context` skill point Agents at the Group commands.
+
+### Notes
+- Wake needs a recognised composer layout (codex, claude, agy, opencode) and runtime agent-wake; other profiles can still use `forge group catchup`. Orchestrator task, mailbox and wake behavior is unchanged.
+- Verified with a real runtime daemon, real PTYs and mock Agents, plus one small codex+droid trial of the CLI. Wake delivery into native Agent TUIs, Windows and Orchestrator controllers without a Context binding are not verified. See docs/group-collaboration.md.
+
 ## [0.7.2] - 2026-12-15
 
 - Fix macOS builds for Apple Silicon and Intel by promoting file creation modes at C variadic call sites; retain private 0600 permissions.

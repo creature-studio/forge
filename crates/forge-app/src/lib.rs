@@ -32,6 +32,9 @@ mod agent_awareness;
 pub use agent_awareness::{prompt_state, wake_prompt, PromptState};
 mod agent_shadow;
 pub mod agent_skill;
+pub mod group_context;
+pub mod group_space;
+mod group_context_launch;
 mod agent_training;
 mod desktop;
 mod layout_state;
@@ -54,6 +57,7 @@ use layout_state::terminal_panel_height;
 mod blame;
 mod file_find;
 mod file_find_ui;
+mod find_bar;
 mod inline_diff;
 mod input;
 mod input_router;
@@ -66,6 +70,7 @@ mod preview_selection;
 mod splitter;
 use preview_selection::PreviewSelection;
 mod editor;
+mod editor_commands;
 mod embedded_terminal;
 mod git_sync_badge;
 mod history;
@@ -133,6 +138,8 @@ enum WriteOp {
     Commit(String),
     Push,
     Pull,
+    Fetch,
+    Sync,
 }
 
 struct PendingWrite {
@@ -167,6 +174,7 @@ struct TerminalCopyNotice {
 struct SessionState {
     status: String,
     write_status: Option<String>,
+    toasts: forge_ui::ToastStack,
     persistence_error: Option<String>,
     terminal_copy_notice: Option<TerminalCopyNotice>,
     /// Transient write-operation notification; tracked separately from
@@ -605,6 +613,7 @@ fn create_workspace_model(
         session: SessionState {
             status: config_warning.unwrap_or_else(|| format!("palette:{}", color_mode.as_str())),
             write_status: None,
+            toasts: forge_ui::ToastStack::default(),
             persistence_error: None,
             terminal_copy_notice: None,
             notice_lease: None,
@@ -877,6 +886,18 @@ impl App {
                     Some((message, self.session.status.clone(), Instant::now()));
             }
         }
+    }
+
+    /// Result notices never create a panel or change the keyboard owner.
+    fn notify(&mut self, level: forge_ui::ToastLevel, title: impl Into<String>, body: impl Into<String>) {
+        self.session.toasts.push(level, title, body);
+    }
+
+    fn notifications_visible(&self) -> bool {
+        !self.session.toasts.is_empty()
+            && (self.modal_owner().is_none()
+                || (self.editing.in_preview && self.modal_owner() == Some(input_router::KeyOwner::Editor)
+                    && !self.editing.exit_confirmation()))
     }
 
     fn repo_root(&self) -> Option<PathBuf> {
@@ -1261,6 +1282,15 @@ impl App {
     /// Open a document by explicit identity. The caller may be the file
     /// tree, a navigation command, or another user-facing entry point.
     fn request_file_preview(&mut self, target: Option<(PathBuf, EntryKind)>) {
+        if self.editing.in_preview
+            && target.as_ref().is_none_or(|(path, kind)| *kind != EntryKind::Directory && self.active_editor_path() != Some(path.as_path()))
+        {
+            if self.editing.exit_confirmation() {
+                return;
+            }
+            self.remember_workspace_tab();
+            self.park_inline_editor();
+        }
         if target
             .as_ref()
             .is_some_and(|(_, kind)| *kind == EntryKind::Directory)
@@ -2022,7 +2052,16 @@ impl App {
                 pending.handle.try_join()
             })
         {
-            let refresh = !matches!(&pending.op, WriteOp::Push);
+            let refresh = !matches!(&pending.op, WriteOp::Push | WriteOp::Fetch);
+            let sync = matches!(&pending.op, WriteOp::Sync);
+            let fetch = matches!(&pending.op, WriteOp::Fetch);
+            let operation_name = match &pending.op {
+                WriteOp::Push => "Push",
+                WriteOp::Pull => "Pull",
+                WriteOp::Fetch => "Fetch",
+                WriteOp::Sync => "Sync",
+                _ => "Git operation",
+            };
             let preserve_diff = matches!(
                 &pending.op,
                 WriteOp::Stage
@@ -2031,7 +2070,7 @@ impl App {
                     | WriteOp::UnstageHunk
                     | WriteOp::Commit(_)
             );
-            let remote = matches!(&pending.op, WriteOp::Pull | WriteOp::Push);
+            let remote = matches!(&pending.op, WriteOp::Pull | WriteOp::Push | WriteOp::Fetch | WriteOp::Sync);
             let op = match pending.op {
                 WriteOp::Stage => "staged",
                 WriteOp::Unstage => "unstaged",
@@ -2040,6 +2079,8 @@ impl App {
                 WriteOp::Commit(_) => "committed",
                 WriteOp::Push => "pushed",
                 WriteOp::Pull => "pulled",
+                WriteOp::Fetch => "fetched",
+                WriteOp::Sync => "synced",
             }
             .to_string();
             let target = pending.target;
@@ -2049,6 +2090,11 @@ impl App {
                     let detail = msg.unwrap_or_default();
                     if remote {
                         self.tools.remote_result = format!("{op}: {detail}");
+                        self.notify(forge_ui::ToastLevel::Success, format!("{operation_name} completed"),
+                            if detail.is_empty() { "Remote operation completed".into() } else { detail.clone() });
+                        if fetch {
+                            self.tools.last_fetch = detail.clone();
+                        }
                         self.request_sync_status();
                     }
                     if refresh {
@@ -2073,17 +2119,29 @@ impl App {
                     self.scm.cancel_transfer();
                     self.session.status = format!("{op} failed: {err}");
                     self.session.write_status = Some(self.session.status.clone());
+                    let detail = err.to_string();
+                    let hint = if detail.contains("unstaged changes") || detail.contains("uncommitted changes")
+                        || detail.contains("index contains uncommitted changes")
+                    {
+                        "Commit or stash your local changes, then retry."
+                    } else if detail.contains("Not possible to fast-forward") || detail.contains("divergent branches") {
+                        "Branches have diverged. Resolve the divergence before retrying."
+                    } else {
+                        ""
+                    };
+                    let body = if hint.is_empty() { detail } else { format!("{hint}\n{detail}") };
+                    self.notify(forge_ui::ToastLevel::Error, format!("{operation_name} failed"), body);
                     if remote {
                         self.tools.remote_result = self.session.status.clone();
-                        let message = self.session.status.clone();
-                        self.open_tools(tools::PanelKind::Text);
-                        if let Some(panel) = &mut self.tools.panel {
-                            panel.title = "Remote operation failed".into();
-                            panel.detail = format!(
-                                "{message}\n\nUse Ctrl+K Commands → Conflicts to resolve conflicts. Pull uses --ff-only and refuses divergent histories."
-                            );
+                        self.request_sync_status();
+                        if sync {
+                            // Pull may already have succeeded before Push failed.
+                            self.on_workspace_change(workspace_changes::WorkspaceChange::GitWrite {
+                                preserve_diff: false,
+                            });
+                        } else {
+                            self.request_status();
                         }
-                        self.request_status();
                     }
                 }
                 Err(JobError::Cancelled) | Err(JobError::Shutdown) => {
@@ -2282,6 +2340,7 @@ impl App {
         }
         match result {
             Ok(Ok(preview)) => {
+                let preview = self.with_draft_preview(preview);
                 if self.preview_state.install_file_preview(&path, preview) {
                     self.start_file_find();
                 }
@@ -2296,6 +2355,7 @@ impl App {
                     }
                     self.session.focus = focus;
                 }
+                self.maybe_open_direct_editor();
             }
             Ok(Err(err)) => {
                 self.workspace_tabs.take_restore(&path);
@@ -2312,6 +2372,11 @@ impl App {
 
     #[track_caller]
     fn enter_git_sidebar(&mut self) {
+        if self.editing.in_preview {
+            if self.editing.exit_confirmation() { return; }
+            self.remember_workspace_tab();
+            self.park_inline_editor();
+        }
         // Entering Source Control must reconcile changes missed by the shallow
         // file watcher, including edits in collapsed directories.
         let refresh_on_entry = !self.in_git_sidebar();
@@ -2401,6 +2466,7 @@ impl App {
             self.request_preview_for_selection();
         }
         self.session.status = self.hint_bar();
+        self.maybe_open_direct_editor();
     }
 
     fn expand_staging(&mut self) {
@@ -2462,11 +2528,7 @@ impl App {
             return;
         };
         let path = entry.path.clone();
-        let can_discard = column == StagingColumn::Unstaged
-            && !matches!(
-                entry.status,
-                forge_git::GitStatus::Untracked | forge_git::GitStatus::Conflicted
-            );
+        let can_discard = entry.status != forge_git::GitStatus::Conflicted;
         let Some(root) = self.repo_root() else {
             self.session.status = "Refresh Git status first".into();
             return;
@@ -2504,14 +2566,6 @@ impl App {
             row,
             ContextTarget::Staging { column, root, path },
         );
-        if !can_discard {
-            if let Some(menu) = &mut self.session.context_menu {
-                menu.labels.insert(
-                    ContextAction::DiscardChanges,
-                    "Discard (tracked only)".into(),
-                );
-            }
-        }
     }
 
     fn open_staging_folder_menu(&mut self, flat: usize, col: u16, row: u16) {
@@ -2538,7 +2592,9 @@ impl App {
         items.retain(|item| item.action != ContextAction::OpenFile);
         let can_discard = self
             .repo_root()
-            .is_some_and(|root| self.has_discardable_changes_under(&root.join(&path)));
+            .is_some_and(|root| {
+                column == StagingColumn::Staged || self.has_discardable_changes_under(&root.join(&path))
+            });
         if !can_discard {
             items.retain(|item| item.action != ContextAction::DiscardChanges);
         }
@@ -2587,7 +2643,7 @@ impl App {
         let discardable = status.unstaged.iter().any(|e| {
             !matches!(
                 e.status,
-                forge_git::GitStatus::Untracked | forge_git::GitStatus::Conflicted
+                forge_git::GitStatus::Conflicted
             )
         });
         use forge_ui::ContextMenuItem;
@@ -2706,6 +2762,20 @@ impl App {
         };
         self.dismiss_menu();
         match menu.target {
+            ContextTarget::RemoteSync { root } => {
+                if self.repo_root().as_ref() != Some(&root) {
+                    self.session.status = "Repository changed; open the menu again".into();
+                    return;
+                }
+                match action {
+                    ContextAction::SyncRemote => self.request_remote_sync(),
+                    ContextAction::FetchRemote => self.request_remote_fetch(),
+                    ContextAction::Pull => self.request_pull(),
+                    ContextAction::Push => self.request_push(),
+                    ContextAction::RemoteStatus => self.run_command(tools::Command::Sync),
+                    _ => {}
+                }
+            }
             ContextTarget::AgentSession { id, group } => {
                 self.apply_agent_context(id, group, action)
             }
@@ -2904,7 +2974,9 @@ impl App {
                     }
                     ContextAction::OpenFile => self.open_selected_worktree_file(),
                     ContextAction::DiscardChanges => {
-                        if column == StagingColumn::Unstaged {
+                        if column == StagingColumn::Staged {
+                            self.revert_staged_scope(vec![root.join(path)]);
+                        } else {
                             self.discard_scope(vec![root.join(path)]);
                         }
                     }
@@ -2929,7 +3001,11 @@ impl App {
                     ContextAction::Open => self.toggle_scm_expand_at(flat),
                     ContextAction::DiscardChanges => {
                         if let Some(root) = self.repo_root() {
-                            self.discard_scope(vec![root.join(&path)]);
+                            if column == StagingColumn::Staged {
+                                self.revert_staged_scope(vec![root.join(&path)]);
+                            } else {
+                                self.discard_scope(vec![root.join(&path)]);
+                            }
                         }
                     }
                     ContextAction::CopyPath => self.copy_staging_path(),
@@ -2947,8 +3023,7 @@ impl App {
                 match (column, action) {
                     (StagingColumn::Unstaged, ContextAction::DiscardAllChanges) => {
                         if let Some(root) = self.repo_root() {
-                            // Protect untracked/conflicted files and the index, like
-                            // the existing scoped Discard action.
+                            // Confirm exact unstaged paths; protect conflicts and the index.
                             self.discard_scope(vec![root]);
                         }
                     }
@@ -3219,8 +3294,81 @@ impl App {
         });
     }
 
+    /// Pull can modify an open buffer's backing file. Refuse to lose drafts.
+    fn remote_worktree_ready(&mut self) -> bool {
+        if self.any_editor_dirty() {
+            self.session.status = "Save or close modified documents before Pull / Sync".into();
+            return false;
+        }
+        if self.editing.in_preview { self.park_inline_editor(); }
+        true
+    }
+
+    fn request_remote_fetch(&mut self) {
+        if self.write_busy() { return; }
+        let Some(repo) = self.repo_root() else {
+            self.session.status = "not a git repository".into();
+            return;
+        };
+        let git = self.services.git;
+        let handle = self.services.jobs.spawn(JobPriority::High, Some("git:write".into()), async move {
+            git.write.action(&repo, forge_git::GitAction::Fetch).await.map(Some)
+        });
+        self.session.status = "fetching...".into();
+        self.session.write_status = Some(self.session.status.clone());
+        self.scm.pending_write = Some(PendingWrite {
+            id: handle.id, op: WriteOp::Fetch, target: "repository".into(), handle,
+        });
+    }
+
+    /// Sync is a single serialized job. Never push after a failed pull.
+    fn request_remote_sync(&mut self) {
+        if self.write_busy() { return; }
+        let Some(repo) = self.repo_root() else {
+            self.session.status = "not a git repository".into();
+            return;
+        };
+        if self.scm.branch.trim().is_empty() || self.scm.branch == "HEAD" {
+            self.session.status = "Select a branch before synchronizing".into();
+            self.session.write_status = Some(self.session.status.clone());
+            return;
+        }
+        if self.unpublished_branch().is_some() {
+            if self.editing.direct {
+                self.session.focus = PaneFocus::List;
+            }
+            self.request_push();
+            return;
+        }
+        if !self.remote_worktree_ready() { return; }
+        let git = self.services.git;
+        let handle = self.services.jobs.spawn(JobPriority::High, Some("git:write".into()), async move {
+            git.sync(&repo).await.map(Some)
+        });
+        self.session.status = "syncing (push only if needed)...".into();
+        self.session.write_status = Some(self.session.status.clone());
+        self.scm.pending_write = Some(PendingWrite {
+            id: handle.id, op: WriteOp::Sync, target: "repository".into(), handle,
+        });
+    }
+
+    fn open_remote_sync_menu(&mut self, col: u16, row: u16) {
+        let Some(root) = self.repo_root() else { return; };
+        if self.editing.direct {
+            self.session.focus = PaneFocus::List;
+        }
+        let enabled = self.scm.pending_write.is_none()
+            && self.tools.pending_task.is_none() && !self.editing.saving();
+        self.session.context_menu = ContextMenu::new(
+            [ContextAction::SyncRemote, ContextAction::FetchRemote, ContextAction::Pull,
+             ContextAction::Push, ContextAction::RemoteStatus]
+                .into_iter().map(|action| forge_ui::ContextMenuItem { action, enabled }).collect(),
+            col, row, ContextTarget::RemoteSync { root },
+        );
+    }
+
     fn request_pull(&mut self) {
-        if self.write_busy() {
+        if self.write_busy() || !self.remote_worktree_ready() {
             return;
         }
         let Some(repo) = self.repo_root() else {

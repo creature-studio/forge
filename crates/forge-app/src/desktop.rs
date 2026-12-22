@@ -247,7 +247,7 @@ impl App {
         if self.active_desktop() == desktop {
             return;
         }
-        if self.modal_open() || self.write_busy() {
+        if self.navigation_modal_open() || self.navigation_busy() {
             self.session.status = "Finish current dialog or write before switching desktop".into();
             return;
         }
@@ -257,6 +257,10 @@ impl App {
     pub(super) fn change_desktop(&mut self, desktop: Desktop) {
         if self.active_desktop() == desktop {
             return;
+        }
+        if self.editing.in_preview {
+            self.remember_workspace_tab();
+            self.park_inline_editor();
         }
         self.cancel_pointer_capture();
         self.cancel_tab_drag();
@@ -315,6 +319,7 @@ impl App {
                 term.maximized = false;
             }
             self.clear_detached_terminal();
+            self.maybe_open_direct_editor();
         }
     }
 }
@@ -331,6 +336,7 @@ mod tests {
             app.workspace_storage = None;
             let mut group = terminal_sessions::RestorableGroup::default();
             group.tabs.push(embedded_terminal::RestorableTab {
+                context_binding: crate::group_context::Binding::Unbound,
                 runtime_id: None,
                 profile_id: None,
                 sidebar_rank: None,

@@ -30,6 +30,21 @@ if child == 0:
                     os.dup2(null.fileno(), target)
     os.write(w, b"1")
     os.close(w)
+    if sys.argv[1].startswith("late-fork-"):
+        # The test opens this gate only after the leader was reaped.
+        signal.alarm(20)
+        while not Path("fork").exists():
+            time.sleep(.01)
+        if os.fork() == 0:
+            os.setpgid(0, 0)
+            if sys.argv[1] != "late-fork-pty":
+                with open(os.devnull, "rb+") as null:
+                    for target in (0, 1, 2):
+                        os.dup2(null.fileno(), target)
+            Path("grand.tmp").write_text(str(os.getpid()))
+            Path("grand.tmp").rename("grand")
+        elif sys.argv[1] == "late-fork-orphan":
+            os._exit(0)
     if sys.argv[1] == "leave-late":
         deadline = time.monotonic() + 10
         while not Path("move").exists() and time.monotonic() < deadline:
@@ -110,6 +125,31 @@ def check(host_bin, case):
                 assert update["cursor"]["revision"] == cursor["revision"] + 2, update
                 assert not query(update["cursor"])["sessions"], "repeat idle notification"
                 close(sid)
+            elif case.startswith("late-fork-"):
+                owned_sid = os.getsid(job)
+                (Path(directory) / "fork").touch()
+                grand_file = Path(directory) / "grand"
+                until(grand_file.exists)
+                grand = int(grand_file.read_text())
+                fds.append(os.pidfd_open(grand))
+                grand_fd = fds[-1]
+                assert os.getsid(grand) == owned_sid and os.getpgid(grand) == grand
+                assert not ready(grand_fd)
+                if case == "late-fork-orphan":
+                    assert ready(job_fd, 1000)
+                    until(lambda: any(i["id"] == sid and i["eof"] for i in call("List")["Sessions"]))
+                    try:
+                        close(sid)
+                    except AssertionError as error:
+                        assert "unverified" in str(error), error
+                    else:
+                        raise AssertionError("reported success without a live ownership witness")
+                    assert not ready(grand_fd), "numeric SID alone must not authorize a kill"
+                    assert any(i["id"] == sid for i in call("List")["Sessions"]), "retry record missing"
+                    signal.pidfd_send_signal(grand_fd, signal.SIGKILL)
+                    assert ready(grand_fd, 1000)
+                close(sid)
+                assert ready(job_fd) and ready(grand_fd), "late job still alive after close"
             elif case in ("separate", "leave-late"):
                 if case == "leave-late":
                     # The job was ours when pinned, but no longer is.
@@ -154,7 +194,8 @@ def check(host_bin, case):
 
 if __name__ == "__main__":
     failed = []
-    for case in ("natural", "parent-first", "redirected", "separate", "leave-late"):
+    for case in ("natural", "parent-first", "redirected", "separate", "leave-late",
+                 "late-fork-pty", "late-fork-redirected", "late-fork-orphan"):
         try:
             check(sys.argv[1] if len(sys.argv) > 1 else "target/debug/examples/host", case)
         except Exception as exc:

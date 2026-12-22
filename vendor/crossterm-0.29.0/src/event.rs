@@ -915,7 +915,7 @@ pub enum KeyEventKind {
 bitflags! {
     /// Represents extra state about the key event.
     ///
-    /// **Note:** This state can only be read if
+    /// **Note:** Except for the Unix legacy-byte marker, enhanced state is only read if
     /// [`KeyboardEnhancementFlags::DISAMBIGUATE_ESCAPE_CODES`] has been enabled with
     /// [`PushKeyboardEnhancementFlags`].
     #[derive(Debug, PartialOrd, PartialEq, Eq, Clone, Copy, Hash)]
@@ -931,6 +931,10 @@ bitflags! {
         ///
         /// **Note:** this is set for the initial press of Num Lock itself.
         const NUM_LOCK = 0b0000_0100;
+        /// Forge terminal adapter: the Unix decoder received a literal BS (0x08),
+        /// which legacy terminals cannot distinguish from physical Ctrl+H.
+        /// The key code/modifiers stay Ctrl+H for transparent child PTY forwarding.
+        const LEGACY_BACKSPACE = 0b0000_1000;
         const NONE = 0b0000_0000;
     }
 }
@@ -951,7 +955,7 @@ pub struct KeyEvent {
     pub kind: KeyEventKind,
     /// Keyboard state.
     ///
-    /// Only set if [`KeyboardEnhancementFlags::DISAMBIGUATE_ESCAPE_CODES`] has been enabled with
+    /// Except for the Unix legacy-byte marker, only set if [`KeyboardEnhancementFlags::DISAMBIGUATE_ESCAPE_CODES`] has been enabled with
     /// [`PushKeyboardEnhancementFlags`].
     pub state: KeyEventState,
 }

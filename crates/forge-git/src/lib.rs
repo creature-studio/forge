@@ -141,7 +141,23 @@ impl GitService {
         self.write.push(repo).await
     }
 
-    /// `git pull --ff-only`.
+    /// Fast-forward pull followed by a push only when the live upstream is behind HEAD.
+    /// A failed pull or uncertain divergence prevents any push.
+    pub async fn sync(&self, repo: impl AsRef<Path>) -> Result<String, GitWriteError> {
+        let repo = repo.as_ref();
+        let pulled = self.pull(repo).await?;
+        let (behind, ahead) = self.write.upstream_counts(repo).await?;
+        if behind > 0 {
+            return Err(GitWriteError::UpstreamChanged { behind });
+        }
+        if ahead == 0 {
+            return Ok(format!("{pulled}; nothing to push"));
+        }
+        let pushed = self.push(repo).await?;
+        Ok(format!("{pulled}; {pushed}"))
+    }
+
+    /// `git pull --ff-only --no-rebase`.
     pub async fn pull(&self, repo: impl AsRef<Path>) -> Result<String, GitWriteError> {
         self.write.pull(repo).await
     }

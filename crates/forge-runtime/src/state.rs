@@ -66,6 +66,7 @@ struct Callbacks {
     cwd_report: Option<Vec<u8>>,
     program_status: crate::program_status::ProgramStatus,
     colors: crate::terminal_colors::TerminalColors,
+    last_working: Option<u64>,
 }
 impl vt100::Callbacks for Callbacks {
     fn unhandled_osc(&mut self, _: &mut vt100::Screen, params: &[&[u8]]) {
@@ -94,6 +95,10 @@ impl vt100::Callbacks for Callbacks {
                 .filter(|p| p.len() <= 8192)
                 .map(|p| p.to_vec());
         }
+        // Observe even a working→done pair received in one PTY read.
+        if self.program_status.phase == Some(crate::program_status::Phase::Working) {
+            self.last_working = Some(self.program_status.generation);
+        }
     }
     fn on_scroll(&mut self, _: vt100::capture::RowContents<'_>, alternate: bool) {
         if !alternate {
@@ -118,23 +123,42 @@ impl vt100::Callbacks for Callbacks {
         params: &[&[u16]],
         c: char,
     ) {
-        let response = match (i1, i2, params, c) {
-            (None, None, [p], 'n') if *p == [5] => "\x1b[0n".to_owned(),
-            (None | Some(b'?'), None, [p], 'n') if *p == [6] => {
-                let (r, c) = screen.cursor_position();
-                let prefix = if i1.is_some() { "?" } else { "" };
-                format!("\x1b[{prefix}{};{}R", r + 1, c + 1)
-            }
-            _ => return,
+        let Some(response) = csi_query_reply(i1, i2, params, c, screen.cursor_position()) else {
+            return;
         };
         // Never block the reader waiting for a full PTY input queue.
         if self
             .input
-            .try_send(crate::InputPacket::Bytes(response.into_bytes()))
+            .try_send(crate::InputPacket::Bytes(response))
             .is_err()
         {
             self.reply_overflow = true;
         }
+    }
+}
+
+/// Answers terminal identity/status queries for both local and hosted PTYs.
+/// Only DA1's default parameter is a query. Private replies, other device
+/// attributes and malformed parameter lists must not generate input.
+pub fn csi_query_reply(
+    i1: Option<u8>,
+    i2: Option<u8>,
+    params: &[&[u16]],
+    action: char,
+    cursor: (u16, u16),
+) -> Option<Vec<u8>> {
+    match (i1, i2, params, action) {
+        (None, None, p, 'c') if p.is_empty() || p == [&[0u16][..]] => {
+            // VT100 with advanced video. DA1 also terminates capability probes.
+            Some(b"\x1b[?1;2c".to_vec())
+        }
+        (None, None, [p], 'n') if *p == [5] => Some(b"\x1b[0n".to_vec()),
+        (None | Some(b'?'), None, [p], 'n') if *p == [6] => {
+            let (row, col) = cursor;
+            let prefix = if i1.is_some() { "?" } else { "" };
+            Some(format!("\x1b[{prefix}{};{}R", row + 1, col + 1).into_bytes())
+        }
+        _ => None,
     }
 }
 
@@ -256,6 +280,7 @@ impl Archive {
             discarded: self.info.discarded_rows,
             cwd_report: self.info.cwd_report.clone(),
             program_status: self.info.program_status,
+            last_working: None, // Replayed output is not proof of a live submission.
             colors: self.info.colors.clone(),
         };
         Ok(Terminal {
@@ -298,6 +323,7 @@ impl Terminal {
                     cwd_report: None,
                     program_status: Default::default(),
                     colors: Default::default(),
+                    last_working: None,
                 },
             ),
             revision: 1,
@@ -394,6 +420,10 @@ impl Terminal {
         })
     }
 
+    pub(crate) fn wake_status(&self) -> (crate::program_status::ProgramStatus, Option<u64>) {
+        let cb = self.parser.callbacks();
+        (cb.program_status, cb.last_working)
+    }
     pub(crate) fn revision(&self) -> u64 {
         self.revision
     }
@@ -939,6 +969,28 @@ mod tests {
             Some(crate::program_status::Phase::Idle)
         );
         assert_ne!(idle.view.revision, blocked.view.revision);
+    }
+
+    #[test]
+    fn native_status_probe_ends_with_primary_device_attributes() {
+        let (tx, rx) = std::sync::mpsc::sync_channel(8);
+        let mut t = Terminal::new(8, 20, tx);
+        t.process(b"\x1b]7501;?\x1b\\\x1b[");
+        assert!(
+            matches!(rx.try_recv().unwrap(), crate::InputPacket::Bytes(b)
+            if b == crate::program_status::QUERY_REPLY)
+        );
+        assert!(rx.try_recv().is_err());
+        t.process(b"c\x1b[0c");
+        for _ in 0..2 {
+            assert!(
+                matches!(rx.try_recv().unwrap(), crate::InputPacket::Bytes(b)
+                if b == b"\x1b[?1;2c")
+            );
+        }
+        // Do not answer secondary/tertiary DA, reply packets or malformed DA1.
+        t.process(b"\x1b[>c\x1b[=c\x1b[?1;2c\x1b[1c\x1b[0;0c\x1b[0:0c");
+        assert!(rx.try_recv().is_err());
     }
 
     #[test]

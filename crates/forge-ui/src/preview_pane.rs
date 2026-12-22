@@ -805,7 +805,7 @@ fn gutter_num_fg(theme: &Theme) -> forge_theme::Rgb {
     )
 }
 
-fn numbered_line_with_body(theme: &Theme, n: usize, body: Line<'static>) -> Line<'static> {
+pub fn source_gutter_spans(theme: &Theme, n: usize) -> [Span<'static>; 2] {
     let num = Span::styled(
         format!("{n:>4}"),
         Style::default()
@@ -819,7 +819,11 @@ fn numbered_line_with_body(theme: &Theme, n: usize, body: Line<'static>) -> Line
             .fg(rgb(theme.muted))
             .bg(rgb(theme.panel_bg)),
     );
-    let mut spans = vec![num, sep];
+    [num, sep]
+}
+
+fn numbered_line_with_body(theme: &Theme, n: usize, body: Line<'static>) -> Line<'static> {
+    let mut spans = source_gutter_spans(theme, n).to_vec();
     spans.extend(body.spans);
     Line::from(spans)
 }

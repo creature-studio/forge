@@ -6,7 +6,7 @@ use std::path::{Component, Path, PathBuf};
 use anyhow::{bail, Context, Result};
 
 mod search;
-pub use search::{search, search_stream, ContentContext, ContentMatcher, FileIndex};
+pub use search::{search, search_stream, search_stream_with_matcher, search_stream_with_overlays, ContentContext, ContentMatcher, FileIndex};
 
 #[derive(Clone, Debug)]
 pub struct SearchHit {
@@ -17,12 +17,22 @@ pub struct SearchHit {
     /// Filename and content matches have distinct display semantics.
     /// An empty content match (e.g. regex ^$) still has a real line number.
     pub content: bool,
+    /// UTF-8 byte offsets in the original untruncated line. Empty ranges
+    /// (such as ^$) are legitimate matches, not fabricated characters.
+    pub match_ranges: Vec<std::ops::Range<usize>>,
+    /// One-based character column of the first match in the complete source line.
+    /// Compute this once while scanning, never rescan a multi-MiB prefix on repaint.
+    pub first_column: usize,
+    /// Byte offset in the original line where the displayed excerpt begins.
+    pub text_start: usize,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SearchOptions {
     pub content: bool,
     pub regex: bool,
+    pub match_case: bool,
+    pub whole_word: bool,
     pub show_hidden: bool,
     pub extension: String,
     pub allowed: Option<HashSet<PathBuf>>,
@@ -34,6 +44,8 @@ impl Default for SearchOptions {
         Self {
             content: false,
             regex: false,
+            match_case: false,
+            whole_word: false,
             show_hidden: false,
             extension: String::new(),
             allowed: None,

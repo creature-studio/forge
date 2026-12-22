@@ -315,7 +315,7 @@ impl Pump {
     }
 }
 
-pub(super) fn prompt_state(
+pub(crate) fn prompt_state(
     me: &SessionInfo,
     frame: &forge_runtime::FrameInfo,
     bytes: &[u8],

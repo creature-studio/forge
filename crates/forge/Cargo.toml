@@ -27,3 +27,6 @@ tempfile = { workspace = true }
 notify = { workspace = true }
 libc = "0.2"
 walkdir = { workspace = true }
+
+[target.'cfg(unix)'.dev-dependencies]
+sha2 = "0.10.9"

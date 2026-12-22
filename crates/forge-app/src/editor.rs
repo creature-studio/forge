@@ -9,16 +9,26 @@ use ratatui::{
     Frame,
 };
 use std::sync::OnceLock;
-use unicode_width::UnicodeWidthChar;
+use unicode_segmentation::UnicodeSegmentation;
+use unicode_width_editor::{UnicodeWidthChar, UnicodeWidthStr};
 
 #[derive(Default)]
 pub(super) struct EditingState {
     pub view: Option<TextEditor>,
     pending_load: Option<JobHandle<Result<TextEditor>>>,
-    pending_save: Option<JobHandle<Result<TextDocument>>>,
+    loading_path: Option<PathBuf>,
+    parked: Vec<TextEditor>,
+    search_jump: Option<(PathBuf, usize, usize)>, // 1-based line, byte column
+    next_untitled: u64,
+    closing_tab: Option<PathBuf>,
     return_focus: Option<PaneFocus>,
-    close_after_save: bool,
     terminal_config: bool,
+    pub(super) in_preview: bool,
+    pub(super) direct: bool,
+    inline_preview_tab: Rect,
+    inline_code_tab: Rect,
+    return_markdown_code: Option<bool>,
+    save_as: Option<String>,
     clipboard: String,
     clipboard_line: bool,
     system_clipboard: Option<arboard::Clipboard>,
@@ -27,21 +37,61 @@ pub(super) struct EditingState {
 /// A successful save is an editor-owned result. The workbench decides
 /// whether to refresh workspace data or reload the terminal configuration.
 struct EditorSaved {
+    previous_path: PathBuf,
     path: PathBuf,
     terminal_config: bool,
     close: bool,
 }
 
 impl EditingState {
+    pub(super) fn copy_field_text(&mut self, value: String) {
+        write_editor_clipboard(&mut self.system_clipboard, &value);
+        self.clipboard = value;
+        self.clipboard_line = false;
+    }
+
+    pub(super) fn paste_field_text(&mut self) -> String {
+        read_editor_clipboard(&mut self.system_clipboard).unwrap_or_else(|| self.clipboard.clone())
+    }
+
+    pub(super) fn workspace_search_overlays(&self, root: &Path) -> HashMap<PathBuf, String> {
+        self.view.iter().chain(&self.parked)
+            .filter(|v| v.document.path.starts_with(root) && v.dirty())
+            .map(|v| (v.document.path.clone(), v.value())).collect()
+    }
+
+    fn apply_search_jump(&mut self) {
+        let Some((path, line, byte)) = self.search_jump.as_ref() else { return; };
+        let Some(view) = self.view.as_mut() else { return; };
+        if &view.document.path != path { return; }
+        let row = line.saturating_sub(1).min(view.lines.len().saturating_sub(1));
+        let text = &view.lines[row];
+        // A clean file can change after scanning. Even then use a legal
+        // grapheme boundary, never cut a codepoint or an emoji in half.
+        let mut col = (*byte).min(text.len());
+        while !text.is_char_boundary(col) { col -= 1; }
+        view.row = row;
+        view.col = grapheme_floor(text, col);
+        view.preferred_col = None;
+        view.anchor = None;
+        view.follow_cursor = true;
+        view.typing_run = None;
+        view.top = row.saturating_sub(3);
+        self.search_jump = None;
+    }
+
     fn poll_load(&mut self) -> Option<Result<(), String>> {
         if let Some(view) = &mut self.view {
             view.syntax_cache.poll();
+            view.poll_disk_check();
         }
         let result = self.pending_load.as_mut()?.try_join()?;
         self.pending_load = None;
+        self.loading_path = None;
         Some(match result {
             Ok(Ok(view)) => {
                 self.view = Some(view);
+                self.apply_search_jump();
                 Ok(())
             }
             Ok(Err(error)) => Err(error.to_string()),
@@ -49,54 +99,23 @@ impl EditingState {
         })
     }
 
-    fn poll_save(&mut self) -> Option<EditorSaved> {
-        let result = self.pending_save.as_mut()?.try_join()?;
-        self.pending_save = None;
-        self.finish_save(result)
-    }
-
-    fn finish_save(
-        &mut self,
-        result: Result<Result<TextDocument>, JobError>,
-    ) -> Option<EditorSaved> {
-        let close = std::mem::take(&mut self.close_after_save);
-        match result {
-            Ok(Ok(doc)) => {
-                let path = doc.path.clone();
-                if let Some(view) = &mut self.view {
-                    view.document = doc;
-                    view.dirty_cache = OnceLock::from(false);
-                    view.confirm_close = false;
-                    view.message = "Saved".into();
-                }
-                Some(EditorSaved {
-                    path,
-                    terminal_config: self.terminal_config,
-                    close,
-                })
-            }
-            other => {
-                if let Some(view) = &mut self.view {
-                    view.message = match other {
-                        Ok(Err(error)) => error.to_string(),
-                        Err(error) => error.to_string(),
-                        _ => unreachable!(),
-                    };
-                    view.confirm_close = false;
-                }
-                None
-            }
-        }
+    // A save belongs to its document, not to whichever tab has focus when
+    // disk I/O completes. Parked documents continue to receive their receipts.
+    fn poll_save(&mut self, jobs: &JobScheduler) -> Option<Result<EditorSaved, String>> {
+        self.view.iter_mut().chain(self.parked.iter_mut()).find_map(|view| view.poll_save(jobs))
     }
 
     pub fn active(&self) -> bool {
         self.view.is_some() || self.pending_load.is_some()
     }
     pub fn saving(&self) -> bool {
-        self.pending_save.is_some()
+        self.active_saving() || self.parked.iter().any(|v| v.pending_save.is_some())
+    }
+    pub fn active_saving(&self) -> bool {
+        self.view.as_ref().is_some_and(|v| v.pending_save.is_some())
     }
     pub fn exit_confirmation(&self) -> bool {
-        self.view.as_ref().is_some_and(|v| v.confirm_close)
+        self.save_as.is_some() || self.view.as_ref().is_some_and(|v| v.confirm_close)
     }
     pub fn has_selection(&self) -> bool {
         self.view.as_ref().is_some_and(|v| v.selection().is_some())
@@ -303,17 +322,101 @@ struct EditorFind {
     replace_field: bool,
     query: String,
     replacement: String,
-    matches: Vec<(usize, usize)>,
+    match_case: bool,
+    whole_word: bool,
+    regex: bool,
+    error: Option<String>,
+    capped: bool,
+    origin: Option<(usize, usize, Option<(usize, usize)>, usize, usize)>,
+    query_cursor: FindCursor,
+    replacement_cursor: FindCursor,
+    bar: crate::find_bar::Geometry,
+    // Actual UTF-8 byte ranges in the current source line. The expression's
+    // length is unrelated to the length of a regular expression match.
+    matches: Vec<(usize, usize, usize)>,
     current: Option<usize>,
+}
+
+/// A second explicit save during I/O replaces only the next requested
+/// snapshot. Edits made after that keystroke are *not* implicitly saved.
+struct SaveIntent {
+    value: String,
+    revision: u64,
+    close: bool,
+    destination: Option<(PathBuf, PathBuf)>,
+}
+
+struct BufferSave {
+    job: JobHandle<Result<TextDocument>>,
+    revision: u64,
+    close: bool,
+    queued: Option<SaveIntent>,
+}
+
+#[derive(Default)]
+struct FindCursor {
+    caret: usize,
+    anchor: Option<usize>,
+}
+
+impl FindCursor {
+    fn selection(&self) -> Option<std::ops::Range<usize>> {
+        let a = self.anchor?;
+        (a != self.caret).then_some(a.min(self.caret)..a.max(self.caret))
+    }
+
+    fn replace(&mut self, field: &mut String, value: &str) {
+        let range = self.selection().unwrap_or(self.caret..self.caret);
+        if field.len() - range.len() + value.len() > 512 {
+            return;
+        }
+        let at = range.start + value.len();
+        field.replace_range(range, value);
+        self.caret = grapheme_ceil(field, at);
+        self.anchor = None;
+    }
+
+    fn move_to(&mut self, at: usize, extend: bool) {
+        if extend {
+            self.anchor.get_or_insert(self.caret);
+        } else {
+            self.anchor = None;
+        }
+        self.caret = at;
+    }
+}
+
+impl EditorFind {
+    #[cfg(test)]
+    fn active(&self) -> (&str, &FindCursor) {
+        if self.replacing && self.replace_field {
+            (&self.replacement, &self.replacement_cursor)
+        } else {
+            (&self.query, &self.query_cursor)
+        }
+    }
+    fn active_mut(&mut self) -> (&mut String, &mut FindCursor) {
+        if self.replacing && self.replace_field {
+            (&mut self.replacement, &mut self.replacement_cursor)
+        } else {
+            (&mut self.query, &mut self.query_cursor)
+        }
+    }
 }
 
 pub(super) struct TextEditor {
     document: TextDocument,
+    revision: u64,
+    pending_save: Option<BufferSave>,
+    // Distinguishes configuration saves even if another view has taken focus.
+    config_document: bool,
+    disk_check: Option<(u64, JobHandle<Result<TextDocument>>)>,
     lines: Vec<String>,
     byte_len: usize,
     dirty_cache: OnceLock<bool>,
     row: usize,
     col: usize, // UTF-8 byte boundary
+    preferred_col: Option<usize>,
     top: usize,
     left: usize, // display cells
     viewport: Rect,
@@ -321,6 +424,7 @@ pub(super) struct TextEditor {
     confirm_close: bool,
     anchor: Option<(usize, usize)>,
     dragging: bool,
+    drag_pointer: Option<(u16, u16)>,
     last_click: Option<(std::time::Instant, u16, u16, u8)>,
     // Wheel scrolling does not move the editing cursor.
     follow_cursor: bool,
@@ -329,6 +433,7 @@ pub(super) struct TextEditor {
     // Consecutive printable keystrokes form a single undo action.
     typing_run: Option<(usize, usize)>,
     find: Option<EditorFind>,
+    goto_line: Option<String>,
     syntax_cache: EditorSyntaxCache,
     conflict_cache: OnceLock<Vec<ConflictBlock>>,
     conflict_mode: bool,
@@ -336,16 +441,34 @@ pub(super) struct TextEditor {
 }
 
 impl TextEditor {
+    fn extend_mouse_selection(&mut self, x: u16, y: u16) {
+        self.follow_cursor = true;
+        self.preferred_col = None;
+        self.last_click = None;
+        let y = y.clamp(self.viewport.y, self.viewport.bottom() - 1);
+        self.row = (self.top + (y - self.viewport.y) as usize).min(self.lines.len() - 1);
+        let x = x.clamp(self.viewport.x, self.viewport.right() - 1);
+        self.col = byte_at_cell(
+            &self.lines[self.row],
+            self.left + (x - self.viewport.x) as usize,
+        );
+    }
+
     fn new(document: TextDocument, line: usize) -> Self {
         let lines: Vec<_> = document.text.split('\n').map(str::to_owned).collect();
         let row = line.saturating_sub(1).min(lines.len() - 1);
         Self {
             byte_len: document.text.len(),
+            revision: 0,
+            pending_save: None,
+            config_document: false,
+            disk_check: None,
             dirty_cache: OnceLock::from(false),
             document,
             lines,
             row,
             col: 0,
+            preferred_col: None,
             top: row.saturating_sub(3),
             left: 0,
             viewport: Rect::default(),
@@ -353,18 +476,115 @@ impl TextEditor {
             confirm_close: false,
             anchor: None,
             dragging: false,
+            drag_pointer: None,
             last_click: None,
             follow_cursor: true,
             undo: Vec::new(),
             redo: Vec::new(),
             typing_run: None,
             find: None,
+            goto_line: None,
             syntax_cache: EditorSyntaxCache::default(),
             conflict_cache: OnceLock::new(),
             conflict_mode: false,
             conflict_hits: Vec::new(),
         }
     }
+    // Freshen a pinned, clean buffer after it was in the background. It is
+    // immediately usable; an intervening keystroke wins over the disk read.
+    fn revalidate_clean(&mut self, jobs: &JobScheduler, root: PathBuf) {
+        if self.dirty() || self.document.is_new() || self.pending_save.is_some() { return; }
+        let path = self.document.path.clone();
+        let job = jobs.spawn(JobPriority::Normal, None, async move {
+            tokio::task::spawn_blocking(move || text::load(&root, &path)).await?
+        });
+        self.disk_check = Some((self.revision, job));
+    }
+
+    fn poll_disk_check(&mut self) {
+        let Some(result) = self.disk_check.as_mut().and_then(|(_, job)| job.try_join()) else { return; };
+        let (revision, _) = self.disk_check.take().unwrap();
+        if self.pending_save.is_some() || self.revision != revision || self.dirty() { return; }
+        match result {
+            Ok(Ok(doc)) if doc.text == self.document.text => self.document = doc,
+            Ok(Ok(doc)) => {
+                let (row, col, top, left) = (self.row, self.col, self.top, self.left);
+                let mut fresh = Self::new(doc, row + 1);
+                let line = &fresh.lines[fresh.row];
+                let mut byte = col.min(line.len());
+                while !line.is_char_boundary(byte) { byte -= 1; }
+                fresh.col = grapheme_floor(line, byte);
+                fresh.top = top.min(fresh.lines.len() - 1);
+                fresh.left = left;
+                fresh.message = "Reloaded changes from disk".into();
+                *self = fresh;
+            }
+            _ => self.message = "Could not reload file · current buffer retained".into(),
+        }
+    }
+
+    fn start_save(&mut self, jobs: &JobScheduler, intent: SaveIntent) {
+        if let Some(pending) = &mut self.pending_save {
+            if intent.revision == pending.revision {
+                pending.close |= intent.close;
+            } else {
+                pending.queued = Some(intent);
+            }
+            return;
+        }
+        let SaveIntent { value, revision, close, destination } = intent;
+        let base = self.document.clone();
+        self.message = "Saving…".into();
+        self.confirm_close = false;
+        // No latest-wins key: unrelated documents must never cancel each other.
+        let job = jobs.spawn(JobPriority::High, None, async move {
+            tokio::task::spawn_blocking(move || {
+                let base = match destination {
+                    Some((root, path)) => text::new_document(&root, &path)?,
+                    None => base,
+                };
+                text::save(base, value)
+            }).await?
+        });
+        self.pending_save = Some(BufferSave { job, revision, close, queued: None });
+    }
+
+    fn poll_save(&mut self, jobs: &JobScheduler) -> Option<Result<EditorSaved, String>> {
+        let result = self.pending_save.as_mut()?.job.try_join()?;
+        let BufferSave { revision, close, queued, .. } = self.pending_save.take().unwrap();
+        let saved = match result {
+            Ok(Ok(doc)) => doc,
+            other => {
+                let error = match other {
+                    Ok(Err(error)) => error.to_string(),
+                    Err(error) => error.to_string(),
+                    Ok(Ok(_)) => unreachable!(),
+                };
+                // External change or write failure: keep both the live text
+                // and its original disk baseline. Never retry over a conflict.
+                self.message = error.clone();
+                self.confirm_close = false;
+                return Some(Err(format!("Cannot save {}: {error}", self.document.path.display())));
+            }
+        };
+        let previous_path = self.document.path.clone();
+        self.document = saved;
+        self.dirty_cache.take();
+        let current = self.revision == revision;
+        if current { self.dirty_cache = OnceLock::from(false); }
+        self.message = if current { "Saved" } else { "Saved earlier edit · newer changes not saved" }.into();
+        let mut close = close && current;
+        if let Some(mut intent) = queued {
+            // The first (possibly Save As) write established the new base.
+            intent.destination = None;
+            self.start_save(jobs, intent);
+            close = false;
+        }
+        Some(Ok(EditorSaved {
+            previous_path, path: self.document.path.clone(), terminal_config: self.config_document, close,
+        }))
+    }
+
     fn enable_conflicts(&mut self, jump: bool) {
         self.conflict_mode = true;
         if jump {
@@ -448,6 +668,15 @@ impl TextEditor {
         self.conflict_hits.clear();
     }
 
+    fn preview_snapshot(&self) -> Preview {
+        // The renderer has its normal bounded excerpt, never writes the file,
+        // and never obtains unsaved bytes by trying to read the disk.
+        let v = self.value();
+        let mut end = v.len().min(forge_fs::PREVIEW_MAX_BYTES);
+        while !v.is_char_boundary(end) { end -= 1; }
+        forge_fs::preview_from_bytes(&self.document.path, &v.as_bytes()[..end], v.len() as u64)
+    }
+
     fn value(&self) -> String {
         self.lines.join("\n")
     }
@@ -477,9 +706,11 @@ impl TextEditor {
             snapshot.lines,
         );
         self.byte_len = self.lines.iter().map(String::len).sum::<usize>() + self.lines.len() - 1;
+        self.revision = self.revision.wrapping_add(1);
         self.dirty_cache.take();
         self.conflict_cache.take();
         self.conflict_hits.clear();
+        self.preferred_col = None;
         self.row = snapshot.row;
         self.col = snapshot.col;
         self.anchor = snapshot.anchor;
@@ -493,11 +724,13 @@ impl TextEditor {
     }
     fn checkpoint_range(&mut self, start: usize, end: usize) {
         self.typing_run = None;
+        self.preferred_col = None;
         self.undo.push(self.snapshot(start, end));
         if self.undo.len() > 32 {
             self.undo.remove(0);
         }
         self.redo.clear();
+        self.revision = self.revision.wrapping_add(1);
         self.dirty_cache.take();
         self.conflict_cache.take();
         self.conflict_hits.clear();
@@ -570,9 +803,12 @@ impl TextEditor {
             return false;
         }
         self.checkpoint();
-        self.remove_selection()
+        let deleted = self.remove_selection();
+        self.col = grapheme_floor(&self.lines[self.row], self.col);
+        deleted
     }
     fn select_line(&mut self) {
+        self.preferred_col = None;
         self.anchor = Some((self.row, 0));
         if self.row + 1 < self.lines.len() {
             self.row += 1;
@@ -586,6 +822,7 @@ impl TextEditor {
         }
     }
     fn select_all(&mut self) {
+        self.preferred_col = None;
         self.anchor = Some((0, 0));
         self.row = self.lines.len() - 1;
         self.col = self.lines[self.row].len();
@@ -612,6 +849,7 @@ impl TextEditor {
         if !typing || self.typing_run != Some((self.row, self.col)) {
             self.checkpoint();
         } else {
+            self.revision = self.revision.wrapping_add(1);
             self.dirty_cache.take();
             self.conflict_cache.take();
             self.conflict_hits.clear();
@@ -633,6 +871,8 @@ impl TextEditor {
             self.lines.splice(self.row + 1..self.row + 1, added);
             self.row += parts.len() - 1;
         }
+        self.col = grapheme_ceil(&self.lines[self.row], self.col);
+        self.preferred_col = None;
         self.typing_run = typing.then_some((self.row, self.col));
     }
 
@@ -641,9 +881,14 @@ impl TextEditor {
             .selected_text()
             .filter(|s| !s.is_empty() && s.len() <= 256 && !s.contains('\n'));
         let mut find = self.find.take().unwrap_or_default();
-        if let Some(selected) = selected {
-            find.query = selected;
+        if !find.open {
+            find.origin = Some((self.row, self.col, self.anchor, self.top, self.left));
+            if let Some(selected) = selected { find.query = selected; }
         }
+        find.query_cursor.caret = find.query.len();
+        find.query_cursor.anchor = Some(0);
+        find.replacement_cursor.caret = find.replacement.len();
+        find.replacement_cursor.anchor = None;
         find.open = true;
         find.replacing = replacing;
         find.replace_field = false;
@@ -651,52 +896,155 @@ impl TextEditor {
         self.refresh_find();
     }
 
+    fn find_pattern(&self) -> Result<Option<regex::Regex>, String> {
+        let Some(find) = self.find.as_ref() else { return Ok(None); };
+        if find.query.is_empty() { return Ok(None); }
+        forge_fs::workspace::ContentMatcher::compile_regex(
+            &find.query, find.match_case, find.whole_word, find.regex
+        ).map(Some).map_err(|e| format!("Invalid expression: {e}"))
+    }
+
     fn refresh_find(&mut self) {
-        let Some(query) = self.find.as_ref().map(|f| f.query.clone()) else {
-            return;
-        };
+        if self.find.is_none() { return; }
         let mut matches = Vec::new();
-        if !query.is_empty() {
-            'scan: for (row, line) in self.lines.iter().enumerate() {
-                for (col, _) in line.match_indices(query.as_str()) {
-                    matches.push((row, col));
-                    // Cap match metadata even for 2 MiB of repeated text.
-                    if matches.len() == 10_000 {
-                        break 'scan;
+        let mut capped = false;
+        let mut error = None;
+        match self.find_pattern() {
+            Ok(Some(pattern)) => {
+                'scan: for (row, line) in self.lines.iter().enumerate() {
+                    for found in pattern.find_iter(line) {
+                        if matches.len() == 10_000 {
+                            capped = true;
+                            break 'scan;
+                        }
+                        matches.push((row, found.start(), found.end()));
                     }
                 }
             }
+            Err(err) => error = Some(err),
+            Ok(None) => {}
         }
-        let origin = self
-            .selection()
-            .map_or((self.row, self.col), |(start, _)| start);
+        let origin = self.selection().map_or((self.row, self.col), |(start, _)| start);
         let current = if matches.is_empty() {
             None
         } else {
-            Some(matches.iter().position(|pos| *pos >= origin).unwrap_or(0))
+            Some(matches.iter().position(|&(row, start, _)| (row, start) >= origin).unwrap_or(0))
         };
         let find = self.find.as_mut().unwrap();
+        let origin = find.origin;
         find.matches = matches;
+        find.capped = capped;
+        find.error = error;
         find.current = current;
         if let Some(i) = current {
             self.reveal_find_match(i);
         } else {
-            self.message = "No matches".into();
+            if let Some((row, col, anchor, top, left)) = origin {
+                self.row = row;
+                self.col = col;
+                self.anchor = anchor;
+                self.top = top;
+                self.left = left;
+            } else {
+                self.anchor = None;
+            }
+            self.message = find.error.clone().unwrap_or_else(|| {
+                if find.query.is_empty() { String::new() } else { "No matches".into() }
+            });
         }
+    }
+
+    // After Esc the prompt no longer owns the caret, but F3 still searches
+    // from the current source position. A zero-width current match has
+    // equal anchor/caret; use its exact byte coordinate to advance once.
+    fn repeat_find(&mut self, backward: bool) -> bool {
+        let Some(find) = self.find.as_ref().filter(|f| !f.query.is_empty()) else { return false; };
+        let selected = self.selection();
+        let visited = find.current.and_then(|i| find.matches.get(i)).copied().filter(|&(row, start, end)| {
+            self.lines.get(row).is_some_and(|line| {
+                if start > end || end > line.len() || !line.is_char_boundary(start) || !line.is_char_boundary(end) {
+                    return false;
+                }
+                let left = grapheme_floor(line, start);
+                let right = if start == end { left } else { grapheme_ceil(line, end) };
+                self.anchor == Some((row, left)) && (self.row, self.col) == (row, right)
+            })
+        });
+        let point = visited.map(|(row, start, _)| (row, start))
+            .unwrap_or_else(|| selected.map_or((self.row, self.col), |(start, _)| start));
+        let skip = visited.is_some() || selected.is_some();
+        self.refresh_find();
+        let find = self.find.as_ref().unwrap();
+        if find.matches.is_empty() { return true; }
+        let i = if backward {
+            find.matches.partition_point(|&(row, start, _)| (row, start) < point)
+                .checked_sub(1).unwrap_or(find.matches.len() - 1)
+        } else {
+            let n = find.matches.partition_point(|&(row, start, _)| {
+                (row, start) < point || (skip && (row, start) == point)
+            });
+            if n < find.matches.len() { n } else { 0 }
+        };
+        self.reveal_find_match(i);
+        true
+    }
+
+    fn open_goto_line(&mut self) {
+        if self.find.as_ref().is_some_and(|f| f.open) {
+            self.find_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+        }
+        self.goto_line = Some(String::new());
+        self.typing_run = None;
+        self.message.clear();
+    }
+
+    fn goto_input(&mut self, value: &str) {
+        let Some(input) = self.goto_line.as_mut() else { return; };
+        let value = value.trim();
+        if value.chars().all(|c| c.is_ascii_digit() || c == ':') && input.len() + value.len() <= 24 {
+            input.push_str(value);
+        }
+    }
+
+    fn goto_key(&mut self, key: KeyEvent) -> bool {
+        if self.goto_line.is_none() { return false; }
+        match (key.code, key.modifiers) {
+            (KeyCode::Esc, _) => { self.goto_line = None; self.message.clear(); }
+            (KeyCode::Backspace, _) => { self.goto_line.as_mut().unwrap().pop(); }
+            (KeyCode::Char('a'|'A'), KeyModifiers::CONTROL) => self.goto_line.as_mut().unwrap().clear(),
+            (KeyCode::Char(c), mods) if !mods.intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) => {
+                self.goto_input(&c.to_string());
+            }
+            (KeyCode::Enter, _) => {
+                let input = self.goto_line.as_deref().unwrap();
+                let (row, col) = input.split_once(':').unwrap_or((input, "1"));
+                let parsed = row.parse::<usize>().ok().filter(|n| *n > 0)
+                    .zip(col.parse::<usize>().ok().filter(|n| *n > 0));
+                if let Some((row,col)) = parsed {
+                    self.row = row.saturating_sub(1).min(self.lines.len() - 1);
+                    self.col = byte_at_cell(&self.lines[self.row], col - 1);
+                    self.goto_line = None; self.anchor = None; self.preferred_col = None;
+                    self.follow_cursor = true; self.typing_run = None; self.message.clear();
+                } else { self.message = "Use a positive line number or line:column".into(); }
+            }
+            _ => {}
+        }
+        true
     }
 
     fn reveal_find_match(&mut self, i: usize) {
         let Some(find) = self.find.as_mut() else {
             return;
         };
-        let Some(&(row, col)) = find.matches.get(i) else {
+        let Some(&(row, start, end)) = find.matches.get(i) else {
             return;
         };
-        let length = find.query.len();
+        let left = grapheme_floor(&self.lines[row], start);
         find.current = Some(i);
         self.row = row;
-        self.anchor = Some((row, col));
-        self.col = col + length;
+        self.anchor = Some((row, left));
+        self.col = if start == end { left } else { grapheme_ceil(&self.lines[row], end) };
+        self.preferred_col = None;
         self.follow_cursor = true;
         self.typing_run = None;
         self.message.clear();
@@ -708,7 +1056,7 @@ impl TextEditor {
         };
         let len = find.matches.len();
         if len == 0 {
-            self.message = "No matches".into();
+            self.message = find.error.clone().unwrap_or_else(|| "No matches".into());
             return;
         }
         let next = match find.current {
@@ -720,54 +1068,105 @@ impl TextEditor {
     }
 
     fn replace_find_current(&mut self) {
-        let Some(find) = self.find.as_ref() else {
-            return;
-        };
-        let Some(index) = find.current else { return };
-        let Some(&(row, start)) = find.matches.get(index) else {
-            return;
-        };
-        let query = find.query.clone();
+        let Some(find) = self.find.as_ref().filter(|f| f.replacing) else { return; };
+        let Some(index) = find.current else { return; };
+        let Some(&(row, start, end)) = find.matches.get(index) else { return; };
         let replacement = find.replacement.clone();
-        if self.byte_len - query.len() + replacement.len() > text::MAX_TEXT_BYTES {
+        let Ok(Some(pattern)) = self.find_pattern() else { self.refresh_find(); return; };
+        let valid = self.lines.get(row).is_some_and(|line| {
+            start <= end && line.is_char_boundary(start) && line.is_char_boundary(end)
+                && pattern.find_at(line, start).is_some_and(|m| m.start() == start && m.end() == end)
+        });
+        if !valid { self.refresh_find(); return; }
+        let new_len = self.byte_len - (end - start) + replacement.len();
+        if new_len > text::MAX_TEXT_BYTES {
             self.message = "Replacement exceeds 2 MiB limit".into();
             return;
         }
-        if self.lines[row].get(start..start + query.len()) != Some(query.as_str()) {
-            self.refresh_find();
+        if self.lines[row][start..end] == replacement {
+            // No-op and empty/zero-width replacements advance without an
+            // unnecessary edit or undo snapshot.
+            self.find_next(false);
             return;
         }
+        self.checkpoint_range(row, row + 1);
+        // Replace only the actual regex bytes, not the grapheme-expanded
+        // visual selection. This also handles zero-width insertion.
+        self.lines[row].replace_range(start..end, &replacement);
+        self.byte_len = new_len;
         self.row = row;
-        self.anchor = Some((row, start));
-        self.col = start + query.len();
-        if replacement.is_empty() {
-            self.delete_selection();
-        } else {
-            self.insert(&replacement);
-        }
+        self.col = grapheme_ceil(&self.lines[row], start + replacement.len());
+        self.anchor = None;
+        let after = (self.row, self.col);
+        self.find.as_mut().unwrap().origin = None;
         self.refresh_find();
+        if start == end {
+            // Never reselect the same boundary on automatic replace-next.
+            // F3 can deliberately cycle to earlier matches.
+            let point = (row, start + replacement.len());
+            let n = self.find.as_ref().unwrap().matches.partition_point(|&(r, c, _)| (r, c) <= point);
+            if n < self.find.as_ref().unwrap().matches.len() {
+                self.reveal_find_match(n);
+            } else {
+                self.find.as_mut().unwrap().current = None;
+                self.row = after.0;
+                self.col = after.1;
+                self.anchor = None;
+                self.message = "No later match · F3 to cycle".into();
+            }
+        }
     }
 
     fn replace_find_all(&mut self) {
-        let Some(find) = self.find.as_ref() else {
-            return;
+        let Some(find) = self.find.as_ref().filter(|f| f.replacing && !f.query.is_empty()) else { return; };
+        let replacement = find.replacement.clone();
+        let pattern = match self.find_pattern() {
+            Ok(Some(pattern)) => pattern,
+            _ => { self.refresh_find(); return; }
         };
-        if !find.replacing || find.query.is_empty() || find.matches.is_empty() {
+        // Enumerate the original lines exactly once; replacements are
+        // literal and can neither get matched again nor form a zero-width
+        // loop. Refuse the entire operation rather than modify a prefix.
+        let mut rewritten = String::with_capacity(self.byte_len);
+        let mut count = 0usize;
+        for (row, line) in self.lines.iter().enumerate() {
+            if row > 0 { rewritten.push('\n'); }
+            let mut cursor = 0;
+            for found in pattern.find_iter(line) {
+                count += 1;
+                if count > 10_000 {
+                    self.message = "More than 10,000 matches · replace all cancelled".into();
+                    return;
+                }
+                if rewritten.len() + found.start() - cursor + replacement.len() > text::MAX_TEXT_BYTES {
+                    self.message = "Replacement exceeds 2 MiB limit".into();
+                    return;
+                }
+                rewritten.push_str(&line[cursor..found.start()]);
+                rewritten.push_str(&replacement);
+                cursor = found.end();
+            }
+            if rewritten.len() + line.len() - cursor > text::MAX_TEXT_BYTES {
+                self.message = "Replacement exceeds 2 MiB limit".into();
+                return;
+            }
+            rewritten.push_str(&line[cursor..]);
+        }
+        if count == 0 { self.refresh_find(); return; }
+        if rewritten.split('\n').eq(self.lines.iter().map(String::as_str)) {
+            self.message = format!("{count} matches · no changes");
             return;
         }
-        let original = self.value();
-        let count = original.matches(&find.query).count();
-        let rewritten = original.replace(&find.query, &find.replacement);
-        if rewritten.len() > text::MAX_TEXT_BYTES {
-            self.message = "Replacement exceeds 2 MiB limit".into();
-            return;
-        }
-        self.select_all();
-        if rewritten.is_empty() {
-            self.delete_selection();
-        } else {
-            self.insert(&rewritten);
-        }
+        self.checkpoint_range(0, self.lines.len());
+        self.byte_len = rewritten.len();
+        self.lines = rewritten.split('\n').map(str::to_owned).collect();
+        self.row = self.row.min(self.lines.len() - 1);
+        let line = &self.lines[self.row];
+        self.col = self.col.min(line.len());
+        while !line.is_char_boundary(self.col) { self.col -= 1; }
+        self.col = grapheme_floor(line, self.col);
+        self.anchor = None;
+        self.find.as_mut().unwrap().origin = None;
         self.refresh_find();
         self.message = format!("Replaced {count} matches · Ctrl-Z to undo");
     }
@@ -776,75 +1175,108 @@ impl TextEditor {
         let Some(find) = self.find.as_mut().filter(|f| f.open) else {
             return;
         };
-        let field = if find.replacing && find.replace_field {
-            &mut find.replacement
-        } else {
-            &mut find.query
-        };
-        let normalized = value.replace("\r\n", " ").replace(['\n', '\r'], " ");
-        if field.len().saturating_add(normalized.len()) > 512 {
-            return;
-        }
-        field.push_str(&normalized);
-        if !find.replace_field {
-            self.refresh_find();
+        let normalized: String = value.replace("\r\n", " ").replace(['\n', '\r'], " ")
+            .chars().filter(|c| !c.is_control()).collect();
+        if normalized.is_empty() { return; }
+        let (field, cursor) = find.active_mut();
+        cursor.replace(field, &normalized);
+        if !find.replace_field { self.refresh_find(); }
+    }
+
+    fn apply_find_panel_action(&mut self, action: crate::find_bar::Action) {
+        use crate::find_bar::Action;
+        match action {
+            Action::Close => {
+                let f = self.find.as_mut().unwrap();
+                f.open = false;
+                if let Some((row,col,anchor,top,left)) = f.origin.take() {
+                    self.row = row;
+                    self.col = col;
+                    self.anchor = anchor;
+                    self.top = top;
+                    self.left = left;
+                    self.follow_cursor = true;
+                } else {
+                    self.anchor = None;
+                }
+                self.preferred_col = None;
+                self.message.clear();
+            }
+            Action::Previous => self.find_next(true),
+            Action::Next => self.find_next(false),
+            Action::Replace => self.replace_find_current(),
+            Action::ReplaceAll => self.replace_find_all(),
+            Action::Case | Action::Word | Action::Regex => {
+                let f = self.find.as_mut().unwrap();
+                let flag = match action {
+                    Action::Case => &mut f.match_case,
+                    Action::Word => &mut f.whole_word,
+                    _ => &mut f.regex,
+                };
+                *flag = !*flag;
+                self.refresh_find();
+            }
         }
     }
 
     fn find_key(&mut self, key: KeyEvent) -> bool {
-        let Some(find) = self.find.as_ref() else {
-            return false;
-        };
-        if !find.open {
-            return false;
+        let Some(find) = self.find.as_ref() else { return false };
+        if !find.open { return false; }
+        if let Some(action) = crate::find_bar::Action::from_key(key, find.replacing, find.replace_field) {
+            self.apply_find_panel_action(action);
+            return true;
         }
         let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
         let alt = key.modifiers.contains(KeyModifiers::ALT);
+        let shift = key.modifiers.contains(KeyModifiers::SHIFT);
         match key.code {
-            KeyCode::Esc => {
-                self.find.as_mut().unwrap().open = false;
-                self.message.clear();
-            }
             KeyCode::Tab | KeyCode::BackTab => {
-                if self.find.as_ref().unwrap().replacing {
-                    let f = self.find.as_mut().unwrap();
-                    f.replace_field = !f.replace_field;
-                }
+                let f = self.find.as_mut().unwrap();
+                if f.replacing { f.replace_field = !f.replace_field; }
             }
-            KeyCode::F(3) => self.find_next(key.modifiers.contains(KeyModifiers::SHIFT)),
             KeyCode::Char('z') if ctrl => {
                 self.undo(false);
+                self.find.as_mut().unwrap().origin = None;
                 self.refresh_find();
             }
             KeyCode::Char('y') if ctrl => {
                 self.undo(true);
+                self.find.as_mut().unwrap().origin = None;
                 self.refresh_find();
             }
-            KeyCode::Enter => {
-                if key.modifiers.contains(KeyModifiers::SHIFT) {
-                    self.find_next(true);
-                } else if self.find.as_ref().unwrap().replacing
-                    && self.find.as_ref().unwrap().replace_field
-                {
-                    self.replace_find_current();
-                } else {
-                    self.find_next(false);
-                }
+            KeyCode::Char('a') if ctrl => {
+                let (field, cursor) = self.find.as_mut().unwrap().active_mut();
+                cursor.anchor = Some(0);
+                cursor.caret = field.len();
             }
-            KeyCode::Char('a') if alt && self.find.as_ref().unwrap().replacing => {
-                self.replace_find_all();
-            }
-            KeyCode::Backspace => {
-                let f = self.find.as_mut().unwrap();
-                let field = if f.replacing && f.replace_field {
-                    &mut f.replacement
-                } else {
-                    &mut f.query
+            KeyCode::Left | KeyCode::Right | KeyCode::Home | KeyCode::End => {
+                let (field, cursor) = self.find.as_mut().unwrap().active_mut();
+                let left = key.code == KeyCode::Left;
+                let at = match key.code {
+                    KeyCode::Home => 0,
+                    KeyCode::End => field.len(),
+                    _ if !shift && cursor.selection().is_some() && !ctrl => {
+                        let range = cursor.selection().unwrap();
+                        if left { range.start } else { range.end }
+                    }
+                    _ if ctrl && left => word_start(field, cursor.caret),
+                    _ if ctrl => word_end(field, cursor.caret),
+                    _ if left => grapheme_prev(field, cursor.caret),
+                    _ => grapheme_next(field, cursor.caret),
                 };
-                field.pop();
-                if !f.replace_field {
-                    self.refresh_find();
+                cursor.move_to(at, shift);
+            }
+            KeyCode::Backspace | KeyCode::Delete => {
+                let f = self.find.as_mut().unwrap();
+                let (field, cursor) = f.active_mut();
+                if cursor.selection().is_none() {
+                    let at = if key.code == KeyCode::Backspace {
+                        if ctrl { word_start(field, cursor.caret) } else { grapheme_prev(field, cursor.caret) }
+                    } else if ctrl { word_end(field, cursor.caret) } else { grapheme_next(field, cursor.caret) };
+                    cursor.anchor = Some(at);
                 }
+                cursor.replace(field, "");
+                if !f.replace_field { self.refresh_find(); }
             }
             KeyCode::Char(c) if !ctrl && !alt => self.find_paste(&c.to_string()),
             _ => {}
@@ -877,6 +1309,7 @@ impl TextEditor {
     }
 
     fn select_word(&mut self) {
+        self.preferred_col = None;
         let line = &self.lines[self.row];
         if line.is_empty() {
             return;
@@ -1066,11 +1499,7 @@ impl TextEditor {
         self.anchor = None;
         if self.col > 0 {
             self.checkpoint();
-            let start = self.lines[self.row][..self.col]
-                .char_indices()
-                .last()
-                .unwrap()
-                .0;
+            let start = grapheme_prev(&self.lines[self.row], self.col);
             self.lines[self.row].drain(start..self.col);
             self.byte_len -= self.col - start;
             self.col = start;
@@ -1082,6 +1511,7 @@ impl TextEditor {
             self.lines[self.row].push_str(&line);
             self.byte_len -= 1;
         }
+        self.col = grapheme_floor(&self.lines[self.row], self.col);
     }
     fn delete(&mut self) {
         if self.delete_selection() {
@@ -1090,12 +1520,7 @@ impl TextEditor {
         self.anchor = None;
         if self.col < self.lines[self.row].len() {
             self.checkpoint();
-            let end = self.col
-                + self.lines[self.row][self.col..]
-                    .chars()
-                    .next()
-                    .unwrap()
-                    .len_utf8();
+            let end = grapheme_next(&self.lines[self.row], self.col);
             self.lines[self.row].drain(self.col..end);
             self.byte_len -= end - self.col;
         } else if self.row + 1 < self.lines.len() {
@@ -1104,9 +1529,40 @@ impl TextEditor {
             self.lines[self.row].push_str(&next);
             self.byte_len -= 1;
         }
+        self.col = grapheme_floor(&self.lines[self.row], self.col);
     }
+    fn pan_horizontal(&mut self, right: bool) {
+        let width = usize::from(self.viewport.width);
+        if width == 0 { return; }
+        let step = (width / 5).clamp(4, 24);
+        if right {
+            let target = self.left.saturating_add(step);
+            let budget = target.saturating_add(width);
+            // Bound this wheel event to the visible lines and only the prefix required
+            // to prove we can pan that far. Do not scan the whole document for its width.
+            let mut extent = 0;
+            for line in self.lines.iter().skip(self.top).take(self.viewport.height as usize) {
+                let mut cells = 0;
+                for g in line.graphemes(true) {
+                    cells += grapheme_width(g);
+                    if cells >= budget { break; }
+                }
+                extent = extent.max(cells);
+                if extent >= budget { break; }
+            }
+            // Right must not jump left merely because the user scrolled vertically
+            // into shorter lines; a left gesture or the next caret movement can return.
+            // Include the virtual end-of-line caret cell, just as End does. Otherwise
+            // a wide grapheme clipped at the left can conceal the last cell at the right.
+            self.left = self.left.max(target.min(extent.saturating_add(1).saturating_sub(width)));
+        } else {
+            self.left = self.left.saturating_sub(step);
+        }
+        self.follow_cursor = false;
+    }
+
     fn up_down(&mut self, delta: isize) {
-        let cells = display_width(&self.lines[self.row][..self.col]);
+        let cells = *self.preferred_col.get_or_insert_with(|| display_width(&self.lines[self.row][..self.col]));
         self.row = self
             .row
             .saturating_add_signed(delta)
@@ -1151,73 +1607,69 @@ fn read_editor_clipboard(clipboard: &mut Option<arboard::Clipboard>) -> Option<S
     }
 }
 
-fn char_width(c: char) -> usize {
-    if c == '\t' {
-        4
-    } else {
-        c.width().unwrap_or(0)
-    }
+fn grapheme_width(g: &str) -> usize {
+    if g == "\t" { 4 } else { g.width() }
 }
-fn display_width(s: &str) -> usize {
-    s.chars().map(char_width).sum()
+pub(super) fn display_width(s: &str) -> usize {
+    // Same width model as ratatui, including ZWJ emoji and flags.
+    s.graphemes(true).map(grapheme_width).sum()
 }
-fn byte_at_cell(s: &str, cell: usize) -> usize {
+pub(super) fn byte_at_cell(s: &str, cell: usize) -> usize {
     let mut width = 0;
-    for (idx, ch) in s.char_indices() {
-        if width + char_width(ch) > cell {
-            return idx;
-        }
-        width += char_width(ch);
+    for (idx, g) in s.grapheme_indices(true) {
+        let n = grapheme_width(g);
+        if width + n > cell { return idx; }
+        width += n;
     }
     s.len()
 }
-
-fn is_word_char(c: char) -> bool {
-    c.is_alphanumeric() || c == '_'
+fn grapheme_prev(s: &str, at: usize) -> usize {
+    // Cursor uses contextual segmentation of the whole line, not a suffix;
+    // regional indicators and ZWJ clusters can depend on preceding characters.
+    let mut cursor = unicode_segmentation::GraphemeCursor::new(at, s.len(), true);
+    cursor.prev_boundary(s, 0).expect("complete line").unwrap_or(0)
 }
-
+fn grapheme_next(s: &str, at: usize) -> usize {
+    let mut cursor = unicode_segmentation::GraphemeCursor::new(at, s.len(), true);
+    cursor.next_boundary(s, 0).expect("complete line").unwrap_or(s.len())
+}
+fn grapheme_floor(s: &str, at: usize) -> usize {
+    let mut cursor = unicode_segmentation::GraphemeCursor::new(at, s.len(), true);
+    if cursor.is_boundary(s, 0).expect("complete line") { at } else { grapheme_prev(s, at) }
+}
+fn grapheme_ceil(s: &str, at: usize) -> usize {
+    let mut cursor = unicode_segmentation::GraphemeCursor::new(at, s.len(), true);
+    if cursor.is_boundary(s, 0).expect("complete line") { at } else { grapheme_next(s, at) }
+}
+fn word_kind(g: &str) -> u8 {
+    let ch = g.chars().next().unwrap_or(' ');
+    if ch.is_whitespace() { 0 }
+    else if ch.is_alphanumeric() || ch == '_' { 1 }
+    else { 2 }
+}
 fn word_start(line: &str, col: usize) -> usize {
     let mut pos = col.min(line.len());
+    let mut kind = None;
     while pos > 0 {
-        let (index, ch) = line[..pos].char_indices().next_back().unwrap();
-        if !ch.is_whitespace() {
-            break;
-        }
-        pos = index;
-    }
-    if pos == 0 {
-        return 0;
-    }
-    let kind = is_word_char(line[..pos].chars().next_back().unwrap());
-    while pos > 0 {
-        let (index, ch) = line[..pos].char_indices().next_back().unwrap();
-        if ch.is_whitespace() || is_word_char(ch) != kind {
-            break;
-        }
+        let index = grapheme_prev(line, pos);
+        let next = word_kind(&line[index..pos]);
+        if let Some(k) = kind {
+            if k != next { break; }
+        } else if next != 0 { kind = Some(next); }
         pos = index;
     }
     pos
 }
-
 fn word_end(line: &str, col: usize) -> usize {
     let mut pos = col.min(line.len());
+    let mut kind = None;
     while pos < line.len() {
-        let ch = line[pos..].chars().next().unwrap();
-        if !ch.is_whitespace() {
-            break;
-        }
-        pos += ch.len_utf8();
-    }
-    if pos == line.len() {
-        return pos;
-    }
-    let kind = is_word_char(line[pos..].chars().next().unwrap());
-    while pos < line.len() {
-        let ch = line[pos..].chars().next().unwrap();
-        if ch.is_whitespace() || is_word_char(ch) != kind {
-            break;
-        }
-        pos += ch.len_utf8();
+        let end = grapheme_next(line, pos);
+        let next = word_kind(&line[pos..end]);
+        if let Some(k) = kind {
+            if k != next { break; }
+        } else if next != 0 { kind = Some(next); }
+        pos = end;
     }
     pos
 }
@@ -1227,7 +1679,62 @@ impl App {
         self.editing.view = Some(TextEditor::new(document, 1));
     }
 
+    // Standalone stays lightweight until the user actually opens a second
+    // document. Preserve this live buffer and its undo stack when promoting.
+    fn enable_document_tabs(&mut self) {
+        if !self.standalone_editor { return; }
+        if let Some(path) = self.active_editor_path().map(Path::to_owned) {
+            self.open_editor_workspace();
+            self.editing.in_preview = true;
+            self.editing.direct = true;
+            self.pin_editor_document(&path);
+            self.session.focus = PaneFocus::Preview;
+        }
+    }
+
+    pub(super) fn editor_quick_open(&mut self, path: PathBuf, line: usize) {
+        if self.editing.exit_confirmation() { return; }
+        if self.active_editor_path() == Some(path.as_path()) {
+            self.session.focus = PaneFocus::Preview;
+            return;
+        }
+        if !path.starts_with(self.files.root()) { return; }
+        self.enable_document_tabs();
+        self.park_inline_editor();
+        self.reveal_file_with_focus(path.clone(), line, PaneFocus::Preview);
+        self.open_text_editor(path.clone(), line);
+        if self.active_editor_path() == Some(path.as_path()) {
+            self.editing.direct = true;
+            self.pin_editor_document(&path);
+            self.session.focus = PaneFocus::Preview;
+        }
+    }
+
+    pub(super) fn open_workspace_search_hit(&mut self, hit: &forge_fs::workspace::SearchHit) {
+        if self.editing.exit_confirmation() || !hit.path.starts_with(self.files.root()) { return; }
+        if self.active_editor_path() != Some(hit.path.as_path()) {
+            self.editor_quick_open(hit.path.clone(), hit.line);
+        } else if !self.standalone_editor {
+            // Update the file tree and its preview even for a hit in the same document.
+            self.reveal_file_with_focus(hit.path.clone(), hit.line, PaneFocus::Preview);
+        }
+        if self.active_editor_path() == Some(hit.path.as_path()) {
+            self.session.focus = PaneFocus::Preview;
+            self.editing.search_jump = Some((hit.path.clone(), hit.line,
+                hit.match_ranges.first().map_or(0, |r| r.start)));
+            self.editing.apply_search_jump();
+        }
+    }
+
     pub(super) fn open_text_editor(&mut self, path: PathBuf, line: usize) {
+        if self.editing.in_preview && self.editing.active() {
+            if self.editing.exit_confirmation() { return; }
+            if self.active_editor_path() == Some(path.as_path()) {
+                self.session.focus = PaneFocus::Preview;
+                return;
+            }
+            self.park_inline_editor();
+        }
         let conflict = self.scm.status().as_ref().is_some_and(|status| {
             status.entries().iter().any(|(relative, kind)| {
                 *kind == forge_git::GitStatus::Conflicted && status.repo_root.join(relative) == path
@@ -1236,12 +1743,209 @@ impl App {
         self.load_text_editor(path, line, conflict);
     }
 
+    /// Source documents use the same live editor as explicit editing.
+    /// Keep the tree's keyboard focus when a file is selected.
+    pub(super) fn maybe_open_direct_editor(&mut self) {
+        if self.editing.active() || self.agent_desktop() || self.in_git_sidebar()
+            || self.standalone_editor || self.modal_open()
+            || self.preview_state.preview_loading
+            || !matches!(self.preview_state.preview_mode, PreviewMode::File)
+            || (self.markdown_available() && !self.preview_state.markdown_code)
+        {
+            return;
+        }
+        let Some(path) = self.preview_state.preview.as_ref().and_then(|p| {
+            matches!(p.content, PreviewContent::Text { .. }).then(|| p.path.clone())
+        }) else { return; };
+        if self.editing.parked.iter().any(|v| v.document.path == path) && !path.is_file() {
+            let focus = self.session.focus;
+            self.restore_parked_inline(&path);
+            self.session.focus = focus;
+            return;
+        }
+        if !path.metadata().is_ok_and(|m| m.is_file() && m.len() <= text::MAX_TEXT_BYTES as u64) {
+            return;
+        }
+        let focus = self.session.focus;
+        let line = self.preview_state.navigation.pending_source_line.unwrap_or_else(|| self.preview_source_line());
+        self.open_text_editor(path, line);
+        if self.editing.active() {
+            self.editing.direct = true;
+            self.session.focus = focus;
+        }
+    }
+
+    pub(super) fn active_editor_path(&self) -> Option<&Path> {
+        self.editing.view.as_ref().map(|v| v.document.path.as_path())
+            .or(self.editing.loading_path.as_deref())
+    }
+
+    pub(super) fn editor_path_dirty(&self, path: &Path) -> bool {
+        self.editing.view.iter().chain(&self.editing.parked).any(|v| v.document.path == path && v.dirty())
+    }
+
+    pub(super) fn any_editor_dirty(&self) -> bool {
+        self.editing.view.iter().chain(&self.editing.parked).any(TextEditor::dirty)
+    }
+
+    // The actual live TextEditor moves between front and shelf; switching files
+    // never serializes text or reconstructs history, selection or scroll.
+    pub(super) fn park_inline_editor(&mut self) {
+        if self.standalone_editor || !self.editing.in_preview || self.editing.exit_confirmation() { return; }
+        if let Some(mut view) = self.editing.view.take() {
+            let path = &view.document.path;
+            if view.revision != 0 || view.pending_save.is_some() || self.workspace_tabs.for_path(path).is_some() {
+                if view.revision != 0 { self.pin_editor_document(path); }
+                view.dragging = false;
+                view.drag_pointer = None;
+                view.last_click = None;
+                view.typing_run = None;
+                self.editing.parked.push(view);
+            }
+        }
+        self.services.jobs.cancel_key("editor:load");
+        self.editing.pending_load = None;
+        self.editing.loading_path = None;
+        self.editing.search_jump = None;
+        self.editing.in_preview = false;
+        self.editing.direct = false;
+        self.editing.terminal_config = false;
+        self.editing.return_focus = None;
+        self.editing.closing_tab = None;
+        self.editing.return_markdown_code = None;
+    }
+
+    fn take_parked_view(&mut self, path: &Path) -> Option<TextEditor> {
+        let index = self.editing.parked.iter().position(|v| v.document.path == path)?;
+        Some(self.editing.parked.swap_remove(index))
+    }
+
+    // Existing users may open a never-saved draft or one no longer on disk.
+    pub(super) fn restore_parked_inline(&mut self, path: &Path) -> bool {
+        if self.editing.exit_confirmation() || !self.editing.parked.iter().any(|v| v.document.path == path) { return false; }
+        if self.agent_desktop() { self.change_desktop(desktop::Desktop::Files); }
+        if self.in_git_sidebar() { self.leave_git_sidebar(); }
+        self.focus_workspace_input();
+        self.park_inline_editor();
+        let Some(view) = self.take_parked_view(path) else { return false; };
+        self.editing.return_focus = Some(self.session.focus);
+        self.editing.in_preview = true;
+        self.editing.direct = true;
+        self.session.focus = PaneFocus::Preview;
+        self.services.jobs.cancel_key("fs:preview");
+        self.preview_state.pending_preview = None;
+        self.preview_state.preview_mode = PreviewMode::File;
+        let preview = view.preview_snapshot();
+        self.preview_state.install_file_preview(path, preview);
+        self.preview_state.markdown_code = true;
+        self.editing.view = Some(view);
+        true
+    }
+
+    // Explicit destructive actions are separate from navigation.
+    pub(super) fn request_close_editor_path(&mut self, path: &Path) -> bool {
+        if self.editing.exit_confirmation() { return false; }
+        if self.editing.view.iter().chain(&self.editing.parked)
+            .any(|v| v.document.path == path && v.pending_save.is_some())
+        {
+            self.session.status = "Saving this document · close after the write completes".into();
+            return false;
+        }
+        let active = self.active_editor_path() == Some(path);
+        if !self.editor_path_dirty(path) {
+            if active { self.close_text_editor(); }
+            else { self.editing.parked.retain(|v| v.document.path != path); }
+            return true;
+        }
+        if !active && !self.restore_parked_inline(path) { return false; }
+        self.editing.closing_tab = Some(path.to_path_buf());
+        self.request_inline_editor_close(None)
+    }
+
+    pub(super) fn request_editor_exit(&mut self) -> bool {
+        if self.editing.saving() {
+            self.session.status = "Saving documents · wait before leaving the workspace".into();
+            return false;
+        }
+        if self.editing.exit_confirmation() { return false; }
+        if let Some(path) = self.editing.view.iter().chain(&self.editing.parked)
+            .find(|v| v.dirty()).map(|v| v.document.path.clone())
+        {
+            self.request_close_editor_path(&path);
+            return false;
+        }
+        true
+    }
+
+    pub(super) fn with_draft_preview(&self, disk: Preview) -> Preview {
+        if forge_ui::TextLang::from_name(&disk.path.to_string_lossy()) == forge_ui::TextLang::Markdown {
+            if let Some(v) = self.editing.view.iter().chain(&self.editing.parked)
+                .find(|v| v.document.path == disk.path && v.dirty()) {
+                return v.preview_snapshot();
+            }
+        }
+        disk
+    }
+
+    pub(super) fn open_preview_editor(&mut self) {
+        if self.editing.direct {
+            self.session.focus = PaneFocus::Preview;
+            return;
+        }
+        if self.editing.active() || self.navigation_busy() {
+            return;
+        }
+        let Some(path) = self.preview_state.preview.as_ref().and_then(|preview| {
+            matches!(preview.content, PreviewContent::Text { .. }).then(|| preview.path.clone())
+        }) else {
+            return;
+        };
+        let line = self.preview_source_line();
+        self.open_text_editor(path, line);
+        if self.editing.active() && !self.markdown_available() {
+            self.editing.direct = true;
+        }
+    }
+
+    pub(super) fn new_untitled_editor(&mut self) {
+        if self.editing.in_preview && !self.editing.exit_confirmation() { self.park_inline_editor(); }
+        if self.editing.active() || self.navigation_busy() {
+            return;
+        }
+        match text::untitled_document(self.files.root()) {
+            Ok(mut document) => {
+                loop {
+                    self.editing.next_untitled += 1;
+                    let path = self.files.root().join(format!("Untitled-{}", self.editing.next_untitled));
+                    if !path.exists() && !self.editing.parked.iter().any(|v| v.document.path == path) {
+                        document.path = path;
+                        break;
+                    }
+                }
+                self.close_tools();
+                self.dismiss_menu();
+                self.editing.return_focus = Some(self.session.focus);
+                self.editing.in_preview = true;
+                self.editing.direct = true;
+                let view = TextEditor::new(document, 1);
+                self.pin_editor_document(&view.document.path);
+                self.services.jobs.cancel_key("fs:preview");
+                self.preview_state.pending_preview = None;
+                self.preview_state.preview_mode = PreviewMode::File;
+                self.preview_state.install_file_preview(&view.document.path, view.preview_snapshot());
+                self.editing.view = Some(view);
+                self.session.focus = PaneFocus::Preview;
+            }
+            Err(error) => self.session.status = format!("New file: {error}"),
+        }
+    }
+
     pub(super) fn open_conflict_editor(&mut self, path: PathBuf) {
         self.load_text_editor(path, 1, true);
     }
 
     fn load_text_editor(&mut self, path: PathBuf, line: usize, conflict: bool) {
-        if self.editing.active() || self.write_busy() {
+        if self.editing.active() || self.navigation_busy() {
             return;
         }
         self.close_tools();
@@ -1258,17 +1962,26 @@ impl App {
             self.leave_git_sidebar();
             self.reveal_file_with_focus(path.clone(), line, PaneFocus::List);
         }
+        if self.agent_desktop() {
+            self.change_desktop(desktop::Desktop::Files);
+        }
         self.editing.return_focus = Some(self.session.focus);
         let root = self.files.root().to_path_buf();
         self.editing.terminal_config = false;
-        self.load_editor_document(root, path, line, conflict);
+        self.editing.in_preview = !self.standalone_editor;
+        let initial_x = if self.preview_state.preview.as_ref().is_some_and(|p| p.path == path)
+            && self.preview_source_line() == line {
+            self.preview_state.presentation.preview_scroll_x
+        } else { 0 };
+        self.session.focus = PaneFocus::Preview;
+        self.load_editor_document(root, path, line, conflict, self.editing.in_preview.then_some(initial_x));
     }
 
     // Configuration is a single explicitly selected file outside the workspace.
     // Use its parent as the editor's containment root; do not switch workspace
     // or suspend Forge, so every existing PTY remains alive.
     pub(super) fn open_terminal_config_editor(&mut self, path: PathBuf) {
-        if self.editing.active() || self.write_busy() {
+        if self.editing.active() || self.navigation_busy() {
             return;
         }
         let Some(root) = path.parent().map(Path::to_path_buf) else {
@@ -1278,10 +1991,17 @@ impl App {
         self.dismiss_menu();
         self.editing.return_focus = Some(self.session.focus);
         self.editing.terminal_config = true;
-        self.load_editor_document(root, path, 1, false);
+        self.load_editor_document(root, path, 1, false, None);
     }
 
-    fn load_editor_document(&mut self, root: PathBuf, path: PathBuf, line: usize, conflict: bool) {
+    fn load_editor_document(&mut self, root: PathBuf, path: PathBuf, line: usize, conflict: bool, inline_x: Option<usize>) {
+        if let Some(mut view) = self.take_parked_view(&path) {
+            if conflict && !view.conflict_mode { view.enable_conflicts(false); }
+            view.revalidate_clean(&self.services.jobs, root);
+            self.editing.view = Some(view);
+            return;
+        }
+        self.editing.loading_path = Some(path.clone());
         self.editing.pending_load = Some(self.services.jobs.spawn(
             JobPriority::High,
             Some("editor:load".into()),
@@ -1294,6 +2014,11 @@ impl App {
                     let mut editor = TextEditor::new(document, line);
                     if conflict {
                         editor.enable_conflicts(line == 1);
+                    } else if let Some(x) = inline_x {
+                        editor.top = editor.row;
+                        editor.left = x;
+                        editor.col = byte_at_cell(&editor.lines[editor.row], x);
+                        editor.follow_cursor = false;
                     }
                     Ok(editor)
                 })
@@ -1305,31 +2030,94 @@ impl App {
         self.services.jobs.cancel_key("editor:load");
         self.services.jobs.cancel_key("editor:syntax");
         self.editing.pending_load = None;
+        self.editing.loading_path = None;
+        self.editing.search_jump = None;
+        let closed_tab = self.editing.closing_tab.take();
         self.editing.view = None;
         self.editing.terminal_config = false;
+        self.editing.in_preview = false;
+        let direct = std::mem::take(&mut self.editing.direct);
+        self.editing.inline_preview_tab = Rect::default();
+        self.editing.inline_code_tab = Rect::default();
+        self.editing.save_as = None;
         if self.standalone_editor {
             self.session.should_quit = true;
         }
         if let Some(focus) = self.editing.return_focus.take() {
-            self.session.focus = focus;
+            if !direct {
+                self.session.focus = focus;
+            }
+        }
+        if let Some(code) = self.editing.return_markdown_code.take() {
+            self.set_markdown_code(code);
+            self.session.focus = PaneFocus::Preview;
+        }
+        if let Some(id) = closed_tab.as_deref().and_then(|p| self.workspace_tabs.for_path(p)).map(|tab| tab.id) {
+            // Run the same neighbor/empty-view transition as a clean tab's ×.
+            // The document was already removed, so no second prompt is shown.
+            self.handle_workspace_tab_action(workspace_tabs::TabAction::Close(id));
         }
     }
+
+    /// Keep a dirty buffer in place until the user explicitly saves or discards.
+    pub(super) fn request_inline_editor_close(&mut self, mode: Option<bool>) -> bool {
+        if self.editing.save_as.is_some() { return false; }
+        if mode == Some(false) && self.editing.in_preview && !self.editing.exit_confirmation() {
+            if let Some(view) = self.editing.view.as_ref() {
+                let path = view.document.path.clone();
+                let preview = view.preview_snapshot();
+                self.services.jobs.cancel_key("fs:preview");
+                self.preview_state.pending_preview = None;
+                self.preview_state.preview_mode = PreviewMode::File;
+                self.preview_state.install_file_preview(&path, preview);
+                self.park_inline_editor();
+                self.set_markdown_code(false);
+                self.session.focus = PaneFocus::Preview;
+                return true;
+            }
+        }
+        if self.editing.active_saving() { return false; }
+        if self.editing.view.as_ref().is_some_and(|view| view.confirm_close) {
+            return false;
+        }
+        self.editing.return_markdown_code = mode;
+        if let Some(view) = &mut self.editing.view {
+            if view.dirty() {
+                view.confirm_close = true;
+                self.session.focus = PaneFocus::Preview;
+                return false;
+            }
+        }
+        self.close_text_editor();
+        true
+    }
+
     fn save_text_editor(&mut self, close: bool) {
-        if self.editing.saving() {
+        if self.editing.view.as_ref().is_some_and(|v| v.document.is_untitled() && v.pending_save.is_none()) {
+            self.editing.save_as = Some(String::new());
             return;
         }
-        let Some(view) = &mut self.editing.view else {
-            return;
-        };
-        if !view.dirty() && !view.document.is_new() {
+        self.save_text_editor_to(close, None);
+    }
+
+    fn save_text_editor_to(&mut self, close: bool, path: Option<PathBuf>) {
+        if let Some(requested) = path.as_ref() {
+            let absolute = self.files.root().join(requested);
+            if self.editing.parked.iter().any(|v| v.document.path == absolute) {
+                if let Some(view) = &mut self.editing.view {
+                    view.message = "Another open document already owns that path. Draft retained".into();
+                    view.confirm_close = false;
+                }
+                return;
+            }
+        }
+        let Some(view) = &mut self.editing.view else { return; };
+        if view.pending_save.is_none() && !view.dirty() && !view.document.is_new() {
             view.confirm_close = false;
             view.message = "Saved".into();
-            if close {
-                self.close_text_editor();
-            }
+            if close { self.close_text_editor(); }
             return;
         }
-        let document = view.document.clone();
         let value = view.value();
         if self.editing.terminal_config {
             if let Err(error) = Config::parse(&value) {
@@ -1337,21 +2125,44 @@ impl App {
                 view.confirm_close = false;
                 return;
             }
+            view.config_document = true;
         }
-        view.message = "Saving…".into();
-        self.editing.close_after_save = close;
-        self.editing.pending_save = Some(self.services.jobs.spawn(
-            JobPriority::High,
-            Some("editor:save".into()),
-            async move { tokio::task::spawn_blocking(move || text::save(document, value)).await? },
-        ));
+        let intent = SaveIntent {
+            value, revision: view.revision, close,
+            destination: path.map(|p| (self.files.root().to_path_buf(), p)),
+        };
+        view.start_save(&self.services.jobs, intent);
     }
     pub(super) fn poll_editor(&mut self) {
         if let Some(Err(error)) = self.editing.poll_load() {
             self.session.status = format!("Text editor error: {error}");
             self.close_text_editor();
         }
-        if let Some(saved) = self.editing.poll_save() {
+        // Pin on the first actual change (keyboard, paste, cut, or conflict
+        // action), not on a focus/selection change.
+        if let Some(path) = self.editing.view.as_ref().filter(|v| self.editing.in_preview && v.revision != 0)
+            .filter(|v| self.workspace_tabs.for_path(&v.document.path).is_none()).map(|v| v.document.path.clone())
+        { self.pin_editor_document(&path); }
+        while let Some(receipt) = self.editing.poll_save(&self.services.jobs) {
+            let saved = match receipt {
+                Ok(saved) => saved,
+                Err(error) => {
+                    self.editing.return_markdown_code = None;
+                    self.session.status = error;
+                    continue;
+                }
+            };
+            if saved.previous_path != saved.path {
+                self.rename_editor_tab(&saved.previous_path, &saved.path);
+                if let Some(view) = self.editing.view.as_ref().filter(|v| v.document.path == saved.path) {
+                    let preview = view.preview_snapshot();
+                    self.preview_state.install_file_preview(&saved.path, preview);
+                }
+                if self.editing.closing_tab.as_deref() == Some(&saved.previous_path) {
+                    self.editing.closing_tab = Some(saved.path.clone());
+                }
+            }
+            let foreground = self.active_editor_path() == Some(saved.path.as_path());
             self.session.status = format!("Saved {}", saved.path.display());
             if saved.terminal_config {
                 match Config::load_checked() {
@@ -1364,21 +2175,33 @@ impl App {
                     Err(error) => self.session.status = error,
                 }
             } else if !self.standalone_editor {
-                self.on_workspace_change(workspace_changes::WorkspaceChange::FileSaved {
-                    path: saved.path,
-                });
+                if foreground && !self.agent_desktop() {
+                    self.on_workspace_change(workspace_changes::WorkspaceChange::FileSaved {
+                        path: saved.path.clone(),
+                    });
+                } else {
+                    // A background receipt must not reveal the old path,
+                    // change workbench/SCM selection, or steal focus.
+                    self.invalidate_search_cache();
+                    self.refresh_tree_in_place();
+                    self.request_status();
+                }
             }
-            if saved.close {
-                self.close_text_editor();
+            if saved.close && foreground { self.close_text_editor(); }
+            else if saved.close {
+                self.editing.parked.retain(|v| v.document.path != saved.path);
+                self.forget_editor_tab(&saved.path);
             }
         }
     }
     pub(super) fn handle_editor_paste(&mut self, value: &str) {
-        if self.editing.saving() {
+        if let Some(path) = &mut self.editing.save_as {
+            path.extend(value.chars().filter(|ch| !ch.is_control()));
             return;
         }
         if let Some(view) = &mut self.editing.view {
             if !view.confirm_close {
+                if view.goto_line.is_some() { view.goto_input(value); return; }
                 view.follow_cursor = true;
                 if view.find.as_ref().is_some_and(|find| find.open) {
                     view.find_paste(value);
@@ -1389,6 +2212,39 @@ impl App {
         }
     }
     pub(super) fn handle_editor_key(&mut self, mut key: KeyEvent) {
+        if key.state.contains(crossterm::event::KeyEventState::LEGACY_BACKSPACE)
+            && key.code == KeyCode::Char('h') && key.modifiers == KeyModifiers::CONTROL {
+            key = KeyEvent::new(KeyCode::Backspace, KeyModifiers::NONE);
+        }
+        if let Some(path) = &mut self.editing.save_as {
+            match (key.code, key.modifiers) {
+                (KeyCode::Esc, _) => {
+                    self.editing.save_as = None;
+                    if let Some(view) = &mut self.editing.view {
+                        view.confirm_close = false;
+                    }
+                    self.editing.return_markdown_code = None;
+                }
+                (KeyCode::Enter, _) if !path.trim().is_empty() => {
+                    let destination = PathBuf::from(path.trim());
+                    self.editing.save_as = None;
+                    let close = self.editing.view.as_ref().is_some_and(|v| v.confirm_close);
+                    self.save_text_editor_to(close, Some(destination));
+                }
+                (KeyCode::Backspace, _) => { path.pop(); }
+                (KeyCode::Char('v'), KeyModifiers::CONTROL) => {
+                    if let Some(value) = read_editor_clipboard(&mut self.editing.system_clipboard) {
+                        path.extend(value.chars().filter(|ch| !ch.is_control()));
+                    }
+                }
+                (KeyCode::Char(ch), modifiers)
+                    if !modifiers.intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) && !ch.is_control() => {
+                    path.push(ch);
+                }
+                _ => {}
+            }
+            return;
+        }
         if key.code == KeyCode::F(4) && key.modifiers.is_empty() {
             self.keys.open = true;
             return;
@@ -1409,18 +2265,37 @@ impl App {
             }
             _ => key,
         };
-        if self.editing.saving() {
+        if self.editing.view.as_ref().is_some_and(|v| v.goto_line.is_some()) {
+            if key.code == KeyCode::Char('v') && key.modifiers == KeyModifiers::CONTROL {
+                let value = read_editor_clipboard(&mut self.editing.system_clipboard)
+                    .unwrap_or_else(|| self.editing.clipboard.clone());
+                self.editing.view.as_mut().unwrap().goto_input(&value);
+            } else { self.editing.view.as_mut().unwrap().goto_key(key); }
             return;
         }
+        if !self.editing.exit_confirmation() {
+            if key.modifiers == KeyModifiers::CONTROL && key.code == KeyCode::Char('n')
+                && (self.editing.in_preview || self.standalone_editor) {
+                self.enable_document_tabs();
+                self.new_untitled_editor();
+                return;
+            }
+            if self.dispatch_editor_command(key) { return; }
+        }
         let Some(view) = &mut self.editing.view else {
-            if key.code == KeyCode::Esc {
+            if key.code == KeyCode::Esc && !self.editing.direct {
                 self.close_text_editor();
             }
             return;
         };
+        view.dragging = false;
+        view.drag_pointer = None;
         // Keyboard input resumes caret following after wheel scrolling.
         view.follow_cursor = true;
         let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+        if !matches!(key.code, KeyCode::Up | KeyCode::Down | KeyCode::PageUp | KeyCode::PageDown) || key.modifiers.contains(KeyModifiers::ALT) {
+            view.preferred_col = None;
+        }
         if !matches!(key.code, KeyCode::Char(_))
             || ctrl
             || key
@@ -1437,8 +2312,18 @@ impl App {
         if view.confirm_close {
             match key.code {
                 // Do not let an accidental Enter silently throw away a draft.
-                KeyCode::Char('d' | 'D') => self.close_text_editor(),
-                KeyCode::Enter | KeyCode::Esc => view.confirm_close = false,
+                // Ctrl+D selects a word in the editor; pressing it again in
+                // this confirmation must never discard the document.
+                KeyCode::Char('d' | 'D')
+                    if key.modifiers.is_empty() || key.modifiers == KeyModifiers::SHIFT =>
+                {
+                    self.close_text_editor()
+                }
+                KeyCode::Enter | KeyCode::Esc => {
+                    view.confirm_close = false;
+                    self.editing.return_markdown_code = None;
+                    self.editing.closing_tab = None;
+                }
                 _ => {}
             }
             return;
@@ -1447,19 +2332,52 @@ impl App {
             self.open_editor_workspace();
             return;
         }
-        if ctrl && key.code == KeyCode::Char('f') {
+        if key.modifiers == KeyModifiers::CONTROL && key.code == KeyCode::Char('g') {
+            view.open_goto_line(); return;
+        }
+        if key.modifiers == KeyModifiers::CONTROL && key.code == KeyCode::Char('f') {
             view.open_find(false);
             return;
         }
-        if ctrl && key.code == KeyCode::Char('r') {
+        if key.modifiers == KeyModifiers::CONTROL && key.code == KeyCode::Char('r') {
             view.open_find(true);
             return;
+        }
+        if view.find.as_ref().is_some_and(|f| f.open) && ctrl {
+            match key.code {
+                KeyCode::Char('c' | 'x') => {
+                    let f = view.find.as_mut().unwrap();
+                    let (field, cursor) = f.active_mut();
+                    if let Some(range) = cursor.selection() {
+                        let text = field[range].to_owned();
+                        self.editing.clipboard = text.clone();
+                        self.editing.clipboard_line = false;
+                        write_editor_clipboard(&mut self.editing.system_clipboard, &text);
+                        if key.code == KeyCode::Char('x') {
+                            cursor.replace(field, "");
+                            if !f.replace_field { view.refresh_find(); }
+                        }
+                    }
+                    return;
+                }
+                KeyCode::Char('v') => {
+                    let text = read_editor_clipboard(&mut self.editing.system_clipboard)
+                        .unwrap_or_else(|| self.editing.clipboard.clone());
+                    view.find_paste(&text);
+                    return;
+                }
+                _ => {}
+            }
         }
         if view.find_key(key) {
             return;
         }
-        if key.code == KeyCode::F(3) && view.find.is_some() {
-            view.refresh_find();
+        if key.code == KeyCode::F(3) && matches!(key.modifiers, KeyModifiers::NONE | KeyModifiers::SHIFT)
+            && view.repeat_find(key.modifiers == KeyModifiers::SHIFT) { return; }
+        if key.code == KeyCode::F(3) && key.modifiers.is_empty() && self.editing.in_preview
+            && matches!(forge_ui::TextLang::from_name(&view.document.path.to_string_lossy()), forge_ui::TextLang::Markdown)
+        {
+            self.request_inline_editor_close(Some(false));
             return;
         }
         if view.conflict_mode && key.modifiers == KeyModifiers::ALT {
@@ -1482,17 +2400,24 @@ impl App {
             view.message = "Selection cleared".into();
             return;
         }
+        if key.code == KeyCode::Esc && (self.editing.direct || self.standalone_editor) {
+            return;
+        }
         if key.code == KeyCode::Esc || (ctrl && matches!(key.code, KeyCode::Char('q'))) {
-            if view.dirty() {
+            if view.pending_save.is_some() {
+                view.message = "Saving this document · close after the write completes".into();
+            } else if view.dirty() {
+                self.editing.closing_tab = Some(view.document.path.clone());
                 view.confirm_close = true;
             } else {
+                self.editing.closing_tab = Some(view.document.path.clone());
                 self.close_text_editor();
             }
             return;
         }
         if ctrl {
             match key.code {
-                KeyCode::Char('w') => {
+                KeyCode::Char('d') if key.modifiers == KeyModifiers::CONTROL => {
                     view.select_word();
                     return;
                 }
@@ -1606,11 +2531,7 @@ impl App {
                 if ctrl {
                     view.col = word_start(&view.lines[view.row], view.col);
                 } else if view.col > 0 {
-                    view.col = view.lines[view.row][..view.col]
-                        .char_indices()
-                        .last()
-                        .unwrap()
-                        .0;
+                    view.col = grapheme_prev(&view.lines[view.row], view.col);
                 } else if view.row > 0 {
                     view.row -= 1;
                     view.col = view.lines[view.row].len();
@@ -1620,11 +2541,7 @@ impl App {
                 if ctrl {
                     view.col = word_end(&view.lines[view.row], view.col);
                 } else if view.col < view.lines[view.row].len() {
-                    view.col += view.lines[view.row][view.col..]
-                        .chars()
-                        .next()
-                        .unwrap()
-                        .len_utf8();
+                    view.col = grapheme_next(&view.lines[view.row], view.col);
                 } else if view.row + 1 < view.lines.len() {
                     view.row += 1;
                     view.col = 0;
@@ -1651,14 +2568,84 @@ impl App {
             _ => {}
         }
     }
-    pub(super) fn handle_editor_mouse(&mut self, mouse: MouseEvent) {
-        if self.editing.saving() {
+    pub(super) fn editor_selection_autoscroll_active(&self) -> bool {
+        if self.modal_owner() != Some(crate::input_router::KeyOwner::Editor)
+        {
+            return false;
+        }
+        self.editing.view.as_ref().is_some_and(|view| {
+            if !view.dragging || view.confirm_close || view.viewport.is_empty() {
+                return false;
+            }
+            let Some((_, y)) = view.drag_pointer else {
+                return false;
+            };
+            let max_top = view
+                .lines
+                .len()
+                .saturating_sub(view.viewport.height as usize);
+            match crate::preview_selection::edge_scroll_direction(view.viewport, y) {
+                -1 => view.top > 0,
+                1 => view.top < max_top,
+                _ => false,
+            }
+        })
+    }
+
+    pub(super) fn tick_editor_selection_autoscroll(&mut self) {
+        if !self.editor_selection_autoscroll_active() {
             return;
+        }
+        let view = self.editing.view.as_mut().unwrap();
+        let (x, y) = view.drag_pointer.unwrap();
+        let direction = crate::preview_selection::edge_scroll_direction(view.viewport, y);
+        let max_top = view
+            .lines
+            .len()
+            .saturating_sub(view.viewport.height as usize);
+        view.top = view.top.saturating_add_signed(direction).min(max_top);
+        view.extend_mouse_selection(x, y);
+    }
+
+    pub(super) fn handle_editor_mouse(&mut self, mouse: MouseEvent) {
+        if self.editing.save_as.is_some() || self.editing.view.as_ref().is_some_and(|v| v.goto_line.is_some()) {
+            return;
+        }
+        if self.editing.in_preview && mouse.kind == MouseEventKind::Down(MouseButton::Left) {
+            let point = (mouse.column, mouse.row).into();
+            let mode = if self.editing.inline_preview_tab.contains(point) {
+                Some(false)
+            } else if self.editing.inline_code_tab.contains(point) {
+                Some(true)
+            } else {
+                None
+            };
+            if let Some(code) = mode {
+                self.request_inline_editor_close(Some(code));
+                return;
+            }
         }
         let Some(view) = &mut self.editing.view else {
             return;
         };
         if view.confirm_close {
+            return;
+        }
+        if let Some(hit) = view.find.as_ref().filter(|f| f.open)
+            .and_then(|f| f.bar.hit((mouse.column, mouse.row).into())) {
+            use crate::find_bar::Hit;
+            if mouse.kind == MouseEventKind::Down(MouseButton::Left) {
+                match hit {
+                    Hit::Field { replacement, cell } => {
+                        let f = view.find.as_mut().unwrap();
+                        f.replace_field = replacement;
+                        let (field, cursor) = f.active_mut();
+                        cursor.move_to(byte_at_cell(field, cell), mouse.modifiers.contains(KeyModifiers::SHIFT));
+                    }
+                    Hit::Action(action) => view.apply_find_panel_action(action),
+                    Hit::Background => {}
+                }
+            }
             return;
         }
         if mouse.kind == MouseEventKind::Down(MouseButton::Left) {
@@ -1689,6 +2676,7 @@ impl App {
                 if view.viewport.contains((mouse.column, mouse.row).into()) =>
             {
                 view.follow_cursor = true;
+                view.preferred_col = None;
                 if !mouse.modifiers.contains(KeyModifiers::SHIFT) {
                     view.anchor = None;
                 } else {
@@ -1702,8 +2690,10 @@ impl App {
                 );
                 view.anchor.get_or_insert((view.row, view.col));
                 view.dragging = true;
+                view.drag_pointer = None;
                 view.typing_run = None;
                 if let Some(find) = view.find.as_mut() {
+                    find.origin = None;
                     find.open = false;
                 }
                 let now = std::time::Instant::now();
@@ -1734,25 +2724,27 @@ impl App {
             MouseEventKind::Drag(MouseButton::Left)
                 if view.dragging && view.viewport.width > 0 && view.viewport.height > 0 =>
             {
-                view.follow_cursor = true;
-                view.last_click = None;
-                if mouse.row < view.viewport.y {
-                    view.top = view.top.saturating_sub(1);
+                view.drag_pointer = Some((mouse.column, mouse.row));
+                view.extend_mouse_selection(mouse.column, mouse.row);
+                if crate::preview_selection::edge_scroll_direction(view.viewport, mouse.row) != 0 {
+                    self.selection_scroll_notify.notify_one();
                 }
-                if mouse.row >= view.viewport.bottom() {
-                    view.top = (view.top + 1).min(view.lines.len() - 1);
-                }
-                let y = mouse.row.clamp(view.viewport.y, view.viewport.bottom() - 1);
-                view.row = (view.top + (y - view.viewport.y) as usize).min(view.lines.len() - 1);
-                let x = mouse
-                    .column
-                    .clamp(view.viewport.x, view.viewport.right() - 1);
-                view.col = byte_at_cell(
-                    &view.lines[view.row],
-                    view.left + (x - view.viewport.x) as usize,
-                );
             }
-            MouseEventKind::Up(MouseButton::Left) => view.dragging = false,
+            MouseEventKind::Up(MouseButton::Left) => {
+                if view.dragging && !view.viewport.is_empty() {
+                    view.extend_mouse_selection(mouse.column, mouse.row);
+                }
+                view.dragging = false;
+                view.drag_pointer = None;
+            }
+            MouseEventKind::ScrollLeft | MouseEventKind::ScrollRight
+            | MouseEventKind::ScrollUp | MouseEventKind::ScrollDown
+                if view.viewport.contains((mouse.column, mouse.row).into())
+                    && (matches!(mouse.kind, MouseEventKind::ScrollLeft | MouseEventKind::ScrollRight)
+                        || mouse.modifiers.contains(KeyModifiers::SHIFT)) =>
+            {
+                view.pan_horizontal(matches!(mouse.kind, MouseEventKind::ScrollRight | MouseEventKind::ScrollDown));
+            }
             MouseEventKind::ScrollUp | MouseEventKind::ScrollDown => {
                 // Pan the viewport; never move the caret or selection anchor.
                 let max_top = view
@@ -1772,7 +2764,7 @@ impl App {
 
 // Build borrowed style runs for the horizontal viewport. Work and allocations
 // after locating its left edge depend on screen width, not source-line length.
-fn editor_line<'a>(
+pub(super) fn editor_line<'a>(
     source: &'a str,
     colored: Option<&Line<'_>>,
     selection: Option<std::ops::Range<usize>>,
@@ -1793,9 +2785,9 @@ fn editor_line<'a>(
     let mut run_start = start;
     let mut run_end = start;
     let mut run_style = Style::default();
-    for (offset, ch) in source[start..].char_indices() {
+    for (offset, g) in source[start..].grapheme_indices(true) {
         let byte = start + offset;
-        if cell >= left + width && char_width(ch) > 0 {
+        if cell >= left + width && grapheme_width(g) > 0 {
             break;
         }
         while byte >= syntax_end {
@@ -1811,19 +2803,19 @@ fn editor_line<'a>(
         } else {
             syntax_style
         };
-        if style != run_style || ch == '\t' {
+        if style != run_style || g == "\t" {
             if run_start < byte {
                 spans.push(Span::styled(&source[run_start..byte], run_style));
             }
             run_start = byte;
             run_style = style;
         }
-        run_end = byte + ch.len_utf8();
-        if ch == '\t' {
+        run_end = byte + g.len();
+        if g == "\t" {
             spans.push(Span::styled("    ", style));
             run_start = run_end;
         }
-        cell += char_width(ch);
+        cell += grapheme_width(g);
     }
     if run_start < run_end {
         spans.push(Span::styled(&source[run_start..run_end], run_style));
@@ -1843,7 +2835,16 @@ fn editor_line<'a>(
 
 pub(super) fn draw_editor(frame: &mut Frame<'_>, area: Rect, app: &mut App, p: Palette) {
     frame.render_widget(Clear, area);
-    let saving = app.editing.saving();
+    let inline = app.editing.in_preview;
+    let direct = app.editing.direct;
+    let focused = app.session.focus == PaneFocus::Preview || !direct;
+    app.editing.inline_preview_tab = Rect::default();
+    app.editing.inline_code_tab = Rect::default();
+    if inline {
+        frame.buffer_mut().set_style(area, Style::default().fg(p.fg).bg(p.bg));
+    }
+    let saving = app.editing.active_saving();
+    let save_as = app.editing.save_as.clone();
     let binding_help = app.keys.editor_help();
     let binding_help = if app.standalone_editor {
         format!("Ctrl+Q Quit · Ctrl+O Workspace · {binding_help}")
@@ -1855,12 +2856,13 @@ pub(super) fn draw_editor(frame: &mut Frame<'_>, area: Rect, app: &mut App, p: P
         app.keys.action_key("save")
     );
     let Some(view) = &mut app.editing.view else {
+        let loading = Paragraph::new("Loading text… · Esc cancel");
         frame.render_widget(
-            Paragraph::new("Loading text… · Esc cancel").block(
-                Block::default()
-                    .borders(Borders::ALL)
-                    .title(" Text editor "),
-            ),
+            if inline {
+                loading.style(Style::default().fg(p.fg_dim).bg(p.bg))
+            } else {
+                loading.block(Block::default().borders(Borders::ALL).title(" Text editor "))
+            },
             area,
         );
         return;
@@ -1874,12 +2876,47 @@ pub(super) fn draw_editor(frame: &mut Frame<'_>, area: Rect, app: &mut App, p: P
             .display(),
         if view.dirty() { " *" } else { "" }
     );
-    let block = Block::default()
-        .borders(Borders::ALL)
-        .title(title)
-        .style(Style::default().fg(p.fg).bg(p.bg));
-    let inner = block.inner(area);
-    frame.render_widget(block, area);
+    let inner = if inline {
+        let untitled = view.document.is_untitled();
+        let markdown = matches!(forge_ui::TextLang::from_name(&view.document.path.to_string_lossy()), forge_ui::TextLang::Markdown);
+        let show_modes = area.width >= 24 && !untitled && markdown;
+        let mode_width = if show_modes { 16 } else { 0 };
+        let title_rect = Rect::new(area.x, area.y, area.width.saturating_sub(mode_width), area.height.min(1));
+        let path = view.document.path.strip_prefix(app.files.root()).unwrap_or(&view.document.path);
+        let filename = path.file_name().unwrap_or(path.as_os_str()).to_string_lossy();
+        let label = format!(" {}{} ", filename, if view.dirty() { " *" } else { "" });
+        frame.render_widget(
+            Paragraph::new(label).style(Style::default().fg(p.accent).bg(p.bg).add_modifier(Modifier::BOLD)),
+            title_rect,
+        );
+        if show_modes {
+            let mut x = title_rect.right();
+            let preview = Rect::new(x, area.y, 9, area.height.min(1));
+            app.editing.inline_preview_tab = preview;
+            frame.render_widget(Paragraph::new(" Preview ").style(Style::default().fg(p.fg_dim).bg(p.bg)), preview);
+            x = preview.right();
+            frame.render_widget(
+                Paragraph::new(" Edit ").style(Style::default().fg(p.on_accent).bg(p.selection).add_modifier(Modifier::BOLD | Modifier::UNDERLINED)),
+                Rect::new(x, area.y, area.right().saturating_sub(x), area.height.min(1)),
+            );
+        }
+        let heading_rows = if area.height >= 6 { 2 } else { area.height.min(1) };
+        if heading_rows == 2 && !untitled {
+            frame.render_widget(
+                Paragraph::new(format!("   {}", path.display())).style(Style::default().fg(p.fg_dim).bg(p.bg)),
+                Rect::new(area.x, area.y + 1, area.width, 1),
+            );
+        }
+        Rect::new(area.x, area.y + heading_rows, area.width, area.height.saturating_sub(heading_rows))
+    } else {
+        let block = Block::default()
+            .borders(Borders::ALL)
+            .title(title)
+            .style(Style::default().fg(p.fg).bg(p.bg));
+        let inner = block.inner(area);
+        frame.render_widget(block, area);
+        inner
+    };
     view.conflict_hits.clear();
     let conflict_blocks = if view.conflict_mode {
         view.conflicts().to_vec()
@@ -1939,8 +2976,7 @@ pub(super) fn draw_editor(frame: &mut Frame<'_>, area: Rect, app: &mut App, p: P
                     break;
                 }
                 let rect = Rect::new(x, inner.y + 1, width, 1);
-                let enabled = !saving
-                    && !view.confirm_close
+                let enabled = !view.confirm_close
                     && (active.is_some()
                         || matches!(action, ConflictAction::Previous | ConflictAction::Next));
                 frame.render_widget(
@@ -1965,16 +3001,10 @@ pub(super) fn draw_editor(frame: &mut Frame<'_>, area: Rect, app: &mut App, p: P
         inner.height -= 2;
     }
     let find_open = view.find.as_ref().is_some_and(|find| find.open);
-    let footer_height = if find_open && inner.height > 4 {
-        3
-    } else if inner.height > 2 {
-        2
-    } else {
-        1
-    };
+    let footer_height = if inner.height > 2 { 2 } else { 1 };
     let rows =
         Layout::vertical([Constraint::Min(0), Constraint::Length(footer_height)]).split(inner);
-    let gutter = (view.lines.len().to_string().len() + 2)
+    let gutter = (if inline { 5 } else { view.lines.len().to_string().len() + 2 })
         .min(rows[0].width.saturating_sub(1) as usize) as u16;
     let text_area = Rect::new(
         rows[0].x + gutter,
@@ -2008,6 +3038,24 @@ pub(super) fn draw_editor(frame: &mut Frame<'_>, area: Rect, app: &mut App, p: P
             view.left = cursor.saturating_sub(text_area.width.saturating_sub(1) as usize);
         }
     }
+    // The right-hand bar is fixed. If a revealed match lands under it, reveal that
+    // real source line just above the bar instead; manual wheel panning stays put.
+    // Avoid unnecessary viewport jumps when the match is to the left of the bar.
+    if view.follow_cursor && !view.confirm_close && !text_area.is_empty() {
+        if let Some(find) = view.find.as_ref().filter(|f| f.open) {
+            if let Some(&(row, start, end)) = find.current.and_then(|i| find.matches.get(i)) {
+                if row == view.row && row >= view.top && row - view.top < text_area.height as usize {
+                    let panel = crate::find_bar::bounds(rows[0], find.replacing);
+                    let end_cell = if start == end { cursor } else { cursor.saturating_sub(1) };
+                    let x = text_area.x + end_cell.saturating_sub(view.left).min(text_area.width as usize - 1) as u16;
+                    let y = text_area.y + (row - view.top) as u16;
+                    if panel.y > text_area.y && panel.contains((x, y).into()) {
+                        view.top = row.saturating_sub(usize::from(panel.y - text_area.y - 1));
+                    }
+                }
+            }
+        }
+    }
     // Only tokenize the visible editor window. Keep per-line styles separate
     // from selection, which must always take precedence over syntax colors.
     let syntax_theme = super::view::bridge_theme(p);
@@ -2030,6 +3078,12 @@ pub(super) fn draw_editor(frame: &mut Frame<'_>, area: Rect, app: &mut App, p: P
         .take(text_area.height as usize)
     {
         let y = text_area.y + (offset - view.top) as u16;
+        if inline && !view.conflict_mode {
+            frame.render_widget(
+                Paragraph::new(Line::from(forge_ui::source_gutter_spans(&syntax_theme, offset + 1).to_vec())),
+                Rect::new(rows[0].x, y, gutter, 1),
+            );
+        } else {
         frame.render_widget(
             Paragraph::new(format!(
                 "{:>width$} ",
@@ -2058,6 +3112,7 @@ pub(super) fn draw_editor(frame: &mut Frame<'_>, area: Rect, app: &mut App, p: P
             ),
             Rect::new(rows[0].x, y, gutter, 1),
         );
+        }
         let highlight = Style::default().fg(p.on_accent).bg(p.selection);
         let selected = selection.and_then(|((sr, sc), (er, ec))| {
             (offset >= sr && offset <= er).then_some(
@@ -2080,8 +3135,7 @@ pub(super) fn draw_editor(frame: &mut Frame<'_>, area: Rect, app: &mut App, p: P
             Paragraph::new(visible).scroll((0, scroll)),
             Rect::new(text_area.x, y, text_area.width, 1),
         );
-        if !saving
-            && !view.confirm_close
+        if !view.confirm_close
             && view.left == 0
             && conflict_blocks.iter().any(|b| b.start == offset)
             && display_width(line) + 30 <= text_area.width as usize
@@ -2112,87 +3166,82 @@ pub(super) fn draw_editor(frame: &mut Frame<'_>, area: Rect, app: &mut App, p: P
         &binding_help
     };
     let tip = if view.message.is_empty() {
-        "Tab/Shift-Tab Indent · Ctrl-W Word · Alt-Up/Down Move lines"
+        if view.dirty() { "Modified" } else { "Saved" }
     } else {
         &view.message
     };
     let message = format!(
         "{}:{}  {}",
         view.row + 1,
-        view.lines[view.row][..view.col].chars().count() + 1,
+        cursor + 1,
         tip
     );
     let footer = rows[1];
-    let help_area = if find_open && footer.height > 1 {
-        Rect::new(footer.x, footer.y + 1, footer.width, footer.height - 1)
-    } else {
-        footer
-    };
-    if let Some(find) = view.find.as_ref().filter(|f| f.open) {
-        let count = find.matches.len();
-        let number = find.current.map_or(0, |i| i + 1);
-        let prompt = if find.replacing {
-            format!("{}Find: {}  {}Replace: {}  [{number}/{count}]  Tab Field · Enter Replace · Alt+A All · Esc",
-                if find.replace_field { " " } else { "> " },
-                find.query,
-                if find.replace_field { "> " } else { " " },
-                find.replacement)
-        } else {
-            format!(
-                "Find: {}  [{number}/{count}]  Enter Next · Shift+Enter Prev · Esc",
-                find.query
-            )
-        };
-        frame.render_widget(
-            Paragraph::new(prompt).style(Style::default().fg(p.accent)),
-            Rect::new(footer.x, footer.y, footer.width, 1),
-        );
-    }
-    if !find_open || footer.height > 1 {
-        frame.render_widget(
-            Paragraph::new(vec![
-                Line::from(Span::styled(
-                    help,
-                    Style::default()
-                        .fg(if view.confirm_close {
-                            p.warning
-                        } else {
-                            p.fg_dim
-                        })
-                        .add_modifier(Modifier::BOLD),
-                )),
-                Line::from(message),
-            ]),
-            help_area,
-        );
-    }
-    if find_open {
-        // The text caret must not stay visible while the find prompt owns
-        // input. Keep the active prompt's caret positioned over its field.
-        if let Some(find) = view.find.as_ref() {
-            if footer.width > 0 {
-                let col = if find.replacing {
-                    if find.replace_field {
-                        display_width(&format!(
-                            "  Find: {}  > Replace: {}",
-                            find.query, find.replacement
-                        ))
-                    } else {
-                        display_width(&format!("> Find: {}", find.query))
-                    }
-                } else {
-                    display_width(&format!("Find: {}", find.query))
-                };
-                frame.set_cursor_position((
-                    footer.x + col.min(footer.width as usize - 1) as u16,
-                    footer.y,
-                ));
-            }
+    if let Some(input) = view.goto_line.as_deref() {
+        let prompt = format!("Go to line: {input}");
+        let detail = if view.message.is_empty() { "Line[:column] · Enter go · Esc cancel" } else { &view.message };
+        frame.render_widget(Paragraph::new(vec![Line::from(prompt.clone()), Line::from(detail)])
+            .style(Style::default().fg(p.accent).bg(p.bg)), footer);
+        if focused && footer.height > 0 && footer.width > 0 {
+            frame.set_cursor_position((footer.x + display_width(&prompt).min(footer.width as usize - 1) as u16, footer.y));
         }
         return;
     }
-    if !view.confirm_close
-        && !saving
+    // Status remains in its usual place; local find no longer consumes document rows.
+    let help = if find_open && !view.confirm_close {
+        if view.find.as_ref().is_some_and(|f| f.replacing) {
+            "Tab field · Enter next/replace · Alt+A replace all · Esc"
+        } else { "Enter/F3 next · Shift+F3 previous · Esc" }
+    } else { help };
+    frame.render_widget(Paragraph::new(vec![
+        Line::from(Span::styled(help, Style::default()
+            .fg(if view.confirm_close { p.warning } else { p.fg_dim })
+            .add_modifier(Modifier::BOLD))),
+        Line::from(message),
+    ]), footer);
+    if let Some(path) = save_as {
+        if footer.width > 0 && footer.height > 0 {
+            let prompt = format!("Save as (workspace path): {path}");
+            let shown = if display_width(&prompt) >= footer.width as usize {
+                prompt
+                    .chars()
+                    .rev()
+                    .scan(0usize, |width, ch| {
+                        *width += ch.width().unwrap_or(0);
+                        (*width < footer.width as usize).then_some(ch)
+                    })
+                    .collect::<Vec<_>>()
+                    .into_iter()
+                    .rev()
+                    .collect::<String>()
+            } else {
+                prompt
+            };
+            frame.render_widget(Clear, footer);
+            frame.render_widget(
+                Paragraph::new(vec![Line::from(shown.clone()), Line::from("Enter Save · Esc Cancel")])
+                    .style(Style::default().fg(p.accent).bg(p.bg)),
+                footer,
+            );
+            frame.set_cursor_position((footer.x + display_width(&shown).min(footer.width as usize - 1) as u16, footer.y));
+        }
+        return;
+    }
+    if let Some(f) = view.find.as_mut().filter(|f| f.open && !view.confirm_close) {
+        use crate::find_bar::{Field, Panel};
+        let replacement = f.replacing.then(|| Field { text: &f.replacement,
+            caret: f.replacement_cursor.caret, selection: f.replacement_cursor.selection() });
+        f.bar = crate::find_bar::draw(frame, rows[0], Panel {
+            query: Field { text: &f.query, caret: f.query_cursor.caret,
+                selection: f.query_cursor.selection() },
+            replacement, replace_focused: f.replace_field, focused,
+            match_case: f.match_case, whole_word: f.whole_word, regex: f.regex,
+            error: f.error.as_deref(), pending: false, current: f.current,
+            count: f.matches.len(), capped: f.capped,
+        }, p);
+        return;
+    }
+    if focused && !view.confirm_close
         && text_area.width > 0
         && text_area.height > 0
         && view.row >= view.top
@@ -2209,6 +3258,210 @@ pub(super) fn draw_editor(frame: &mut Frame<'_>, area: Rect, app: &mut App, p: P
 
 #[cfg(test)]
 mod tests {
+    #[tokio::test]
+    async fn editor_find_regex_ranges_and_literal_replacements_undo_once() {
+        let (dir, _, path) = fixture("id=1 id=222\nID=33333");
+        let mut v = TextEditor::new(text::load(dir.path(), &path).unwrap(), 1);
+        v.open_find(true);
+        v.find_key(KeyEvent::new(KeyCode::Char('r'), KeyModifiers::ALT));
+        v.find_paste(r"id=\d+");
+        assert_eq!(v.find.as_ref().unwrap().matches, vec![(0, 0, 4), (0, 5, 11), (1, 0, 8)]);
+        v.find_key(KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE));
+        v.find_paste("$1");
+        v.replace_find_current();
+        assert_eq!(v.value(), "$1 id=222\nID=33333");
+        v.replace_find_all();
+        assert_eq!(v.value(), "$1 $1\n$1");
+        v.undo(false);
+        assert_eq!(v.value(), "$1 id=222\nID=33333");
+        v.undo(false);
+        assert_eq!(v.value(), "id=1 id=222\nID=33333");
+    }
+
+    #[tokio::test]
+    async fn editor_find_whole_word_case_unicode_invalid_and_zero_width() {
+        let (dir, _, path) = fixture("C++ C++x xC++ c++\n汉字 汉字甲 甲汉字");
+        let mut v = TextEditor::new(text::load(dir.path(), &path).unwrap(), 1);
+        v.open_find(false);
+        v.find_paste("C++");
+        v.find_key(KeyEvent::new(KeyCode::Char('w'), KeyModifiers::ALT));
+        assert_eq!(v.find.as_ref().unwrap().matches, vec![(0, 0, 3), (0, 14, 17)]);
+        v.find_key(KeyEvent::new(KeyCode::Char('c'), KeyModifiers::ALT));
+        assert_eq!(v.find.as_ref().unwrap().matches, vec![(0, 0, 3)]);
+        v.find_key(KeyEvent::new(KeyCode::Char('a'), KeyModifiers::CONTROL));
+        v.find_paste("汉字");
+        assert_eq!(v.find.as_ref().unwrap().matches, vec![(1, 0, 6)]);
+        v.find_key(KeyEvent::new(KeyCode::Char('r'), KeyModifiers::ALT));
+        v.find_key(KeyEvent::new(KeyCode::Char('a'), KeyModifiers::CONTROL));
+        v.find_paste("[");
+        assert!(v.find.as_ref().unwrap().error.is_some());
+        assert!(v.find.as_ref().unwrap().matches.is_empty());
+
+        let (dir, _, path) = fixture("甲\n乙");
+        let mut v = TextEditor::new(text::load(dir.path(), &path).unwrap(), 1);
+        v.open_find(true);
+        v.find_key(KeyEvent::new(KeyCode::Char('r'), KeyModifiers::ALT));
+        v.find_paste("^");
+        assert_eq!(v.find.as_ref().unwrap().matches, vec![(0, 0, 0), (1, 0, 0)]);
+        v.find_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+        assert!(v.repeat_find(false));
+        assert_eq!(v.row, 0);
+        assert!(v.repeat_find(false));
+        assert_eq!(v.row, 1);
+        assert!(v.repeat_find(true));
+        assert_eq!(v.row, 0);
+        v.open_find(true);
+        v.find_key(KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE));
+        v.find_paste("!");
+        v.replace_find_current();
+        assert_eq!(v.value(), "!甲\n乙");
+        assert_eq!(v.row, 1);
+        v.replace_find_current();
+        assert_eq!(v.value(), "!甲\n!乙");
+        v.replace_find_current();
+        assert_eq!(v.value(), "!甲\n!乙");
+        v.undo(false);
+        v.undo(false);
+        v.replace_find_all();
+        assert_eq!(v.value(), "!甲\n!乙");
+        v.undo(false);
+        assert_eq!(v.value(), "甲\n乙");
+    }
+
+    #[tokio::test]
+    async fn replace_all_refuses_navigation_overflow_without_partial_edits() {
+        let original = "a".repeat(10_001);
+        let (dir, _, path) = fixture(&original);
+        let mut v = TextEditor::new(text::load(dir.path(), &path).unwrap(), 1);
+        v.open_find(true);
+        v.find_paste("a");
+        assert_eq!(v.find.as_ref().unwrap().matches.len(), 10_000);
+        assert!(v.find.as_ref().unwrap().capped);
+        v.find_key(KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE));
+        v.find_paste("b");
+        v.replace_find_all();
+        assert_eq!(v.value(), original);
+        assert!(v.undo.is_empty());
+        assert!(v.message.contains("cancelled"));
+    }
+
+    #[tokio::test]
+    async fn trusted_editor_find_repeat_selects_each_direction_from_current_caret() {
+        let (dir, _, path) = fixture("first second first third first");
+        let mut v = TextEditor::new(text::load(dir.path(), &path).unwrap(), 1);
+        v.open_find(false);
+        v.find_paste("first");
+        v.find_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+        assert!(v.repeat_find(false));
+        assert_eq!(v.anchor, Some((0, 0)));
+        assert!(v.repeat_find(false));
+        assert_eq!(v.anchor, Some((0, 13)));
+        assert!(v.repeat_find(true));
+        assert_eq!(v.anchor, Some((0, 0)));
+    }
+
+    #[tokio::test]
+    async fn goto_line_is_one_based_preserves_cancel_and_never_splits_wide_text() {
+        let (dir, _, path) = fixture("alpha\n中x\nlast");
+        let mut v = TextEditor::new(text::load(dir.path(), &path).unwrap(), 1);
+        v.col = 4;
+        v.anchor = Some((0, 1));
+        v.open_goto_line();
+        v.goto_input("2:3");
+        v.goto_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+        assert_eq!((v.row, v.col, v.anchor), (0, 4, Some((0, 1))));
+        v.open_goto_line();
+        v.goto_input("2:3");
+        v.goto_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        assert_eq!((v.row, v.col, v.anchor), (1, "中".len(), None));
+        v.open_goto_line();
+        v.goto_input("0");
+        v.goto_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        assert!(v.goto_line.is_some());
+        assert_eq!((v.row, v.col), (1, "中".len()));
+    }
+
+    #[tokio::test]
+    async fn dirty_document_only_plain_d_may_discard_it() {
+        let (_dir, mut app, path) = fixture("saved");
+        app.open_text_editor(path.clone(), 1);
+        finish(&mut app).await;
+        app.handle_editor_paste("draft ");
+        key(&mut app, KeyCode::Esc, KeyModifiers::NONE);
+        assert!(app.editing.view.as_ref().unwrap().confirm_close);
+        key(&mut app, KeyCode::Char('d'), KeyModifiers::CONTROL);
+        assert_eq!(app.editing.view.as_ref().unwrap().value(), "draft saved");
+        key(&mut app, KeyCode::Char('d'), KeyModifiers::NONE);
+        assert!(!app.editing.active());
+        assert_eq!(std::fs::read_to_string(path).unwrap(), "saved");
+    }
+
+    #[tokio::test]
+    async fn editor_visual_column_survives_short_lines_and_graphemes() {
+        let (dir, _, path) = fixture("0123456789\nx\nabcdefghij");
+        let mut v = TextEditor::new(text::load(dir.path(), &path).unwrap(), 1);
+        v.col = 10;
+        v.up_down(1);
+        assert_eq!(v.col, 1);
+        v.up_down(1);
+        assert_eq!(v.col, 10);
+        v.insert("X");
+        assert!(v.value().ends_with("abcdefghijX"));
+        let combined = "e\u{301}👩‍👩‍👧‍👦🇨🇳";
+        let (dir, _, path) = fixture(combined);
+        let mut v = TextEditor::new(text::load(dir.path(), &path).unwrap(), 1);
+        v.col = combined.len();
+        v.backspace();
+        assert_eq!(v.value(), "e\u{301}👩‍👩‍👧‍👦");
+        v.backspace();
+        assert_eq!(v.value(), "e\u{301}");
+        v.backspace();
+        assert_eq!(v.value(), "");
+        v.undo(false);
+        assert_eq!(v.value(), "e\u{301}");
+        assert_eq!(display_width("e\u{301}👩‍👩‍👧‍👦🇨🇳"), 5);
+        assert_eq!(byte_at_cell("e\u{301}👩‍👩‍👧‍👦", 1), "e\u{301}".len());
+        assert_eq!(byte_at_cell("e\u{301}👩‍👩‍👧‍👦", 2), "e\u{301}".len());
+    }
+
+    #[tokio::test]
+    async fn editor_find_escape_restores_origin_without_replacing_match() {
+        let (dir, _, path) = fixture("anchor needle end");
+        let mut v = TextEditor::new(text::load(dir.path(), &path).unwrap(), 1);
+        v.col = v.lines[0].len();
+        v.open_find(false);
+        v.find_paste("needle");
+        assert_eq!(v.selected_text().as_deref(), Some("needle"));
+        v.find_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+        assert!(v.selection().is_none());
+        v.insert("!");
+        assert_eq!(v.value(), "anchor needle end!");
+    }
+
+    #[tokio::test]
+    async fn editor_find_field_caret_selection_and_paste() {
+        let (dir, _, path) = fixture("hello hello");
+        let mut v = TextEditor::new(text::load(dir.path(), &path).unwrap(), 1);
+        v.open_find(true);
+        v.find_paste("hllo");
+        v.find_key(KeyEvent::new(KeyCode::Home, KeyModifiers::NONE));
+        v.find_key(KeyEvent::new(KeyCode::Right, KeyModifiers::NONE));
+        v.find_paste("e");
+        assert_eq!(v.find.as_ref().unwrap().active().0, "hello");
+        assert_eq!(v.find.as_ref().unwrap().matches.len(), 2);
+        v.find_key(KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE));
+        v.find_paste("abc");
+        v.find_key(KeyEvent::new(KeyCode::Left, KeyModifiers::SHIFT));
+        v.find_paste("Z");
+        assert_eq!(v.find.as_ref().unwrap().active().0, "abZ");
+        v.find_key(KeyEvent::new(KeyCode::Char('a'), KeyModifiers::CONTROL));
+        v.find_paste("中文");
+        v.find_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        assert_eq!(v.value(), "中文 hello");
+        v.find_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+        assert!(!v.find.as_ref().unwrap().open);
+    }
+
     #[tokio::test]
     async fn editor_search_bar_undo_redo_after_replace_all() {
         let (dir, _, path) = fixture("word word");
@@ -2431,7 +3684,7 @@ mod tests {
         app.open_text_editor(path, 1);
         finish(&mut app).await;
         app.editing.view.as_mut().unwrap().col = 2;
-        key(&mut app, KeyCode::Char('w'), KeyModifiers::CONTROL);
+        key(&mut app, KeyCode::Char('d'), KeyModifiers::CONTROL);
         assert_eq!(
             app.editing
                 .view
@@ -2456,35 +3709,65 @@ mod tests {
         assert_eq!(app.editing.view.as_ref().unwrap().lines[0], "   bar");
     }
 
-    #[test]
-    fn save_completion_owns_dirty_and_close_state_without_app() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("note.txt");
-        std::fs::write(&path, "original").unwrap();
-        let doc = super::text::load(dir.path(), &path).unwrap();
-        let mut state = super::EditingState {
-            view: Some(super::TextEditor::new(doc, 1)),
-            close_after_save: true,
-            ..Default::default()
-        };
-        state.view.as_mut().unwrap().insert("new ");
-        assert!(state.view.as_ref().unwrap().dirty());
-        assert!(state
-            .finish_save(Ok(Err(anyhow::anyhow!("save failed"))))
-            .is_none());
-        assert!(state.view.as_ref().unwrap().dirty());
-        assert!(!state.close_after_save);
-        assert_eq!(state.view.as_ref().unwrap().message, "save failed");
+    #[tokio::test]
+    async fn saving_keeps_new_edits_dirty_and_coalesces_requested_snapshots() {
+        let (_dir, mut app, path) = fixture("");
+        app.open_text_editor(path.clone(), 1);
+        finish(&mut app).await;
+        app.handle_editor_paste("A");
+        app.save_text_editor(false);
+        app.handle_editor_paste("甲");
+        // A later request is queued against the base established by the first.
+        app.save_text_editor(false);
+        app.handle_editor_paste("乙");
+        finish(&mut app).await;
+        let v = app.editing.view.as_ref().unwrap();
+        assert_eq!(v.value(), "A甲乙");
+        assert!(v.dirty());
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "A甲");
+        app.save_text_editor(false);
+        finish(&mut app).await;
+        assert!(!app.editing.view.as_ref().unwrap().dirty());
+        assert_eq!(std::fs::read_to_string(path).unwrap(), "A甲乙");
+    }
 
-        let view = state.view.as_ref().unwrap();
-        let saved_doc = super::text::save(view.document.clone(), view.value()).unwrap();
-        state.close_after_save = true;
-        let event = state.finish_save(Ok(Ok(saved_doc))).unwrap();
-        assert_eq!(event.path, path.canonicalize().unwrap());
-        assert!(event.close);
-        assert!(!event.terminal_config);
-        assert!(!state.view.as_ref().unwrap().dirty());
-        assert!(!state.close_after_save);
+    #[tokio::test]
+    async fn close_after_save_does_not_discard_later_typing() {
+        let (_dir, mut app, path) = fixture("");
+        app.open_text_editor(path.clone(), 1);
+        finish(&mut app).await;
+        app.handle_editor_paste("old");
+        app.save_text_editor(true);
+        app.handle_editor_paste("-new");
+        finish(&mut app).await;
+        let view = app.editing.view.as_ref().unwrap();
+        assert_eq!(view.value(), "old-new");
+        assert!(view.dirty());
+        assert!(!view.confirm_close);
+        assert_eq!(std::fs::read_to_string(path).unwrap(), "old");
+    }
+
+    #[tokio::test]
+    async fn delayed_receipt_after_switch_does_not_touch_other_draft_or_its_focus() {
+        let (dir, mut app, a) = fixture("A");
+        let b = dir.path().join("b.txt");
+        std::fs::write(&b, "B").unwrap();
+        app.open_text_editor(a.clone(), 1);
+        finish(&mut app).await;
+        app.handle_editor_paste("1");
+        app.save_text_editor(false);
+        app.handle_editor_paste("2");
+        app.park_inline_editor();
+        app.open_text_editor(b.clone(), 1);
+        finish(&mut app).await;
+        app.handle_editor_paste("3");
+        app.park_inline_editor();
+        app.open_text_editor(a.clone(), 1);
+        finish(&mut app).await;
+        assert_eq!(app.editing.view.as_ref().unwrap().value(), "12A");
+        assert!(app.editor_path_dirty(&a) && app.editor_path_dirty(&b));
+        assert_eq!(std::fs::read_to_string(a).unwrap(), "1A");
+        assert_eq!(std::fs::read_to_string(b).unwrap(), "B");
     }
 
     #[tokio::test]
@@ -2779,13 +4062,84 @@ mod tests {
     }
     async fn finish(app: &mut App) {
         tokio::time::timeout(Duration::from_secs(4), async {
-            while app.editing.pending_load.is_some() || app.editing.pending_save.is_some() {
+            while app.editing.pending_load.is_some() || app.editing.saving() {
                 app.poll_editor();
                 tokio::time::sleep(Duration::from_millis(5)).await;
             }
         })
         .await
         .unwrap();
+    }
+
+    #[tokio::test]
+    async fn normal_file_editor_has_no_dialog_frame_and_protects_mode_switch() {
+        let (dir, mut app, _) = fixture("other");
+        let path = dir.path().join("README.md");
+        std::fs::write(&path, "# source").unwrap();
+        app.open_text_editor(path, 1);
+        assert!(app.editing.in_preview);
+        assert_eq!(app.session.focus, PaneFocus::Preview);
+        finish(&mut app).await;
+        let mut term = ratatui::Terminal::new(ratatui::backend::TestBackend::new(100, 24)).unwrap();
+        let area = Rect::new(30, 2, 70, 20);
+        term.draw(|f| {
+            f.buffer_mut()[(0, 2)].set_symbol("S");
+            draw_editor(f, area, &mut app, Palette::default());
+        }).unwrap();
+        let buf = term.backend().buffer();
+        assert_eq!(buf[(0, 2)].symbol(), "S");
+        assert_ne!(buf[(area.x, area.y)].symbol(), "┌");
+        assert_ne!(buf[(area.x, area.bottom() - 1)].symbol(), "└");
+        let preview = app.editing.inline_preview_tab;
+        assert!(preview.width > 0);
+        assert!(app.editing.inline_code_tab.is_empty());
+        assert!(area.contains((preview.x, preview.y).into()));
+        let click = MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Left),
+            column: preview.x + 1,
+            row: preview.y,
+            modifiers: KeyModifiers::NONE,
+        };
+        app.handle_editor_paste("draft ");
+        app.handle_editor_mouse(click);
+        assert!(!app.editing.exit_confirmation());
+        assert!(!app.editing.active());
+        let path = dir.path().join("README.md");
+        assert!(app.editor_path_dirty(&path));
+        assert!(matches!(app.preview_state.preview.as_ref().map(|p| &p.content),
+            Some(PreviewContent::Text {lines, ..}) if lines[0] == "draft # source"));
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "# source");
+        app.open_text_editor(path, 1);
+        finish(&mut app).await;
+        assert_eq!(app.editing.view.as_ref().unwrap().value(), "draft # source");
+    }
+
+    #[tokio::test]
+    async fn untitled_ctrl_n_save_as_never_overwrites_or_creates_before_save() {
+        let (dir, mut app, existing) = fixture("original");
+        key(&mut app, KeyCode::Char('n'), KeyModifiers::CONTROL);
+        assert!(app.editing.in_preview);
+        assert!(app.editing.view.as_ref().unwrap().document.is_untitled());
+        assert!(!dir.path().join("Untitled-1").exists());
+        app.handle_editor_paste("draft content");
+        key(&mut app, KeyCode::Char('s'), KeyModifiers::CONTROL);
+        app.handle_editor_paste("text.txt");
+        key(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+        finish(&mut app).await;
+        assert_eq!(std::fs::read_to_string(existing).unwrap(), "original");
+        assert_eq!(app.editing.view.as_ref().unwrap().value(), "draft content");
+        key(&mut app, KeyCode::Char('s'), KeyModifiers::CONTROL);
+        app.handle_editor_paste("draft.md");
+        key(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+        finish(&mut app).await;
+        assert_eq!(std::fs::read_to_string(dir.path().join("draft.md")).unwrap(), "draft content");
+        assert!(!app.editing.view.as_ref().unwrap().document.is_untitled());
+        assert!(!app.editing.view.as_ref().unwrap().dirty());
+        key(&mut app, KeyCode::Esc, KeyModifiers::NONE);
+        assert!(app.editing.active(), "Esc must not close an inline document");
+        let id = app.workspace_tabs.for_path(&dir.path().join("draft.md")).unwrap().id;
+        app.handle_workspace_tab_action(workspace_tabs::TabAction::Close(id));
+        assert!(!app.editing.active());
     }
 
     const CONFLICTS: &str = "prefix\n<<<<<<< HEAD\nours\n||||||| base\nold\n=======\ntheirs\n>>>>>>> branch\nmiddle\n<<<<<<< HEAD\n=======\nincoming\n>>>>>>> branch\nsuffix\n";
@@ -3194,6 +4548,65 @@ mod tests {
         assert!(v.follow_cursor);
         assert!(v.row >= v.top && v.row < v.top + v.viewport.height as usize);
         assert!(v.selection().is_none());
+    }
+
+    #[tokio::test]
+    async fn editor_drag_autoscroll_extends_both_directions_and_stops_on_release() {
+        let text = (0..40)
+            .map(|i| format!("line {i:02}"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let (_dir, mut app, path) = fixture(&text);
+        app.open_text_editor(path, 1);
+        finish(&mut app).await;
+        let mut terminal =
+            ratatui::Terminal::new(ratatui::backend::TestBackend::new(90, 12)).unwrap();
+        terminal
+            .draw(|f| draw_editor(f, f.area(), &mut app, Palette::default()))
+            .unwrap();
+        let area = app.editing.view.as_ref().unwrap().viewport;
+        let event = |kind, x, y| MouseEvent {
+            kind,
+            column: x,
+            row: y,
+            modifiers: KeyModifiers::NONE,
+        };
+        let down = MouseEventKind::Down(MouseButton::Left);
+        let drag = MouseEventKind::Drag(MouseButton::Left);
+        let up = MouseEventKind::Up(MouseButton::Left);
+        app.handle_editor_mouse(event(down, area.x, area.y));
+        app.handle_editor_mouse(event(drag, area.x + 7, area.bottom() - 1));
+        assert!(app.selection_autoscroll_active());
+        for _ in 0..8 {
+            app.tick_selection_autoscroll();
+            terminal
+                .draw(|f| draw_editor(f, f.area(), &mut app, Palette::default()))
+                .unwrap();
+        }
+        let v = app.editing.view.as_ref().unwrap();
+        assert_eq!(v.top, 8);
+        assert_eq!(v.anchor, Some((0, 0)));
+        assert_eq!(v.row, 8 + area.height as usize - 1);
+        assert!(v.selected_text().unwrap().contains("line 08"));
+        app.handle_editor_mouse(event(up, area.x + 7, area.bottom() - 1));
+        assert!(!app.selection_autoscroll_active());
+        app.tick_selection_autoscroll();
+        assert_eq!(app.editing.view.as_ref().unwrap().top, 8);
+        app.handle_editor_mouse(event(down, area.x + 7, area.y + 2));
+        app.handle_editor_mouse(event(drag, area.x, area.y));
+        for _ in 0..12 {
+            app.tick_selection_autoscroll();
+            terminal
+                .draw(|f| draw_editor(f, f.area(), &mut app, Palette::default()))
+                .unwrap();
+        }
+        let v = app.editing.view.as_ref().unwrap();
+        assert_eq!(v.top, 0);
+        assert_eq!(v.row, 0);
+        assert!(!app.selection_autoscroll_active());
+        assert!(v.selected_text().unwrap().starts_with("line 00"));
+        app.handle_editor_mouse(event(up, area.x, area.y));
+        assert!(!app.editing.view.as_ref().unwrap().dragging);
     }
 
     #[tokio::test]

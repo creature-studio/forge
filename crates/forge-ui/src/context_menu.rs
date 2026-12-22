@@ -52,6 +52,8 @@ pub enum ContextAction {
     SessionGroup,
     UngroupSession,
     RenameSessionGroup,
+    EditGroupContext,
+    BindGroupContext,
     ToggleSessionGroup,
     NewShellInGroup,
     NewAgentInGroup,
@@ -85,6 +87,9 @@ pub enum ContextAction {
     CopyPath,
     Push,
     Pull,
+    SyncRemote,
+    FetchRemote,
+    RemoteStatus,
     StageHunk,
     UnstageHunk,
     NewFile,
@@ -147,6 +152,8 @@ impl ContextAction {
             Self::SessionGroup => "Move to group…",
             Self::UngroupSession => "Remove from group",
             Self::RenameSessionGroup => "Rename group…",
+            Self::EditGroupContext => "Edit shared context…",
+            Self::BindGroupContext => "Use shared context…",
             Self::ToggleSessionGroup => "Toggle group",
             Self::NewShellInGroup => "New shell in group",
             Self::NewAgentInGroup => "New agent in group…",
@@ -163,8 +170,8 @@ impl ContextAction {
             ContextAction::OpenFile => "Open file in Files",
             ContextAction::OpenTerminalHere => "Open Terminal Here",
             ContextAction::OpenTerminalLocation => "Open source location",
-            ContextAction::DiscardChanges => "Discard changes…",
-            ContextAction::DiscardAllChanges => "Discard All Changes…",
+            ContextAction::DiscardChanges => "Revert changes…",
+            ContextAction::DiscardAllChanges => "Revert All Changes…",
             ContextAction::StageAllChanges => "Stage All Changes",
             ContextAction::UnstageAllChanges => "Unstage All Changes",
             ContextAction::StashUnstagedChanges => "Stash Unstaged Changes…",
@@ -178,7 +185,10 @@ impl ContextAction {
             ContextAction::Commit => "Commit staged...",
             ContextAction::CopyPath => "Copy path",
             ContextAction::Push => "Push repository",
-            ContextAction::Pull => "Pull repository",
+            ContextAction::Pull => "Pull (fast-forward only)",
+            ContextAction::SyncRemote => "Sync Changes",
+            ContextAction::FetchRemote => "Fetch",
+            ContextAction::RemoteStatus => "Remote status…",
             ContextAction::StageHunk => "Stage hunk",
             ContextAction::UnstageHunk => "Unstage hunk",
             ContextAction::NewFile => "New file…",
@@ -201,6 +211,7 @@ impl ContextAction {
 /// Where the menu was opened from (app uses this to resolve the target).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ContextTarget {
+    RemoteSync { root: PathBuf },
     AgentSession {
         id: u64,
         group: bool,
@@ -438,12 +449,10 @@ pub fn staging_items(
         action: ContextAction::OpenFile,
         enabled: true,
     });
-    if column == StagingColumn::Unstaged {
-        items.push(ContextMenuItem {
-            action: ContextAction::DiscardChanges,
-            enabled: true,
-        });
-    }
+    items.push(ContextMenuItem {
+        action: ContextAction::DiscardChanges,
+        enabled: true,
+    });
     // Commit, Pull and Push are repository-level actions, never
     // properties of the file or folder that was right-clicked.
     // Keep them in the Git sidebar and the Sync panel instead.

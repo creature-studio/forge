@@ -35,6 +35,10 @@ pub enum GitWriteError {
     NoHunk,
     #[error("empty patch")]
     EmptyPatch,
+    #[error("unable to read exact upstream divergence")]
+    InvalidUpstreamCounts,
+    #[error("upstream changed during sync ({behind} behind); retry synchronization")]
+    UpstreamChanged { behind: u64 },
 }
 
 /// Only a bounded complete text snapshot is eligible for the full-file viewer.
@@ -476,12 +480,34 @@ impl CliWriteBackend {
         summarize_remote(output, "push")
     }
 
+    /// Read live upstream divergence after a pull, not the UI's cached counts.
+    /// No network request or repository mutation.
+    pub async fn upstream_counts(&self, repo: impl AsRef<Path>) -> Result<(u64, u64), GitWriteError> {
+        let output = run_git_raw(
+            repo.as_ref(),
+            "rev-list",
+            vec!["rev-list".into(), "--left-right".into(), "--count".into(), "@{upstream}...HEAD".into()],
+        ).await?;
+        if !output.status.success() {
+            return summarize_remote(output, "rev-list").map(|_| unreachable!());
+        }
+        let counts = std::str::from_utf8(&output.stdout)
+            .map_err(|_| GitWriteError::InvalidUpstreamCounts)?;
+        let mut fields = counts.split_whitespace();
+        let behind = fields.next().and_then(|n| n.parse::<u64>().ok());
+        let ahead = fields.next().and_then(|n| n.parse::<u64>().ok());
+        match (behind, ahead, fields.next()) {
+            (Some(behind), Some(ahead), None) => Ok((behind, ahead)),
+            _ => Err(GitWriteError::InvalidUpstreamCounts),
+        }
+    }
+
     /// `git pull` (non-interactive). Credential / divergent-history errors surface in status.
     pub async fn pull(&self, repo: impl AsRef<Path>) -> Result<String, GitWriteError> {
         let output = run_git_raw(
             repo.as_ref(),
             "pull",
-            vec!["pull".into(), "--ff-only".into()],
+            vec!["pull".into(), "--ff-only".into(), "--no-rebase".into()],
         )
         .await?;
         summarize_remote(output, "pull")

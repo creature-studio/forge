@@ -6,6 +6,8 @@ use std::path::{Path, PathBuf};
 pub(crate) struct RestorableTab {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) runtime_id: Option<String>,
+    #[serde(default)]
+    pub(crate) context_binding: crate::group_context::Binding,
     pub(crate) profile_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) sidebar_rank: Option<u64>,

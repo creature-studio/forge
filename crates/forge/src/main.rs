@@ -1,6 +1,9 @@
 use clap::{Parser, Subcommand};
 
 mod agent;
+mod group;
+#[cfg(unix)]
+mod group_wake;
 mod runtime;
 mod session;
 mod skill;
@@ -41,6 +44,11 @@ enum Command {
         #[command(subcommand)]
         command: agent::AgentCommand,
     },
+    /// Work with the other Agents in your Group: status, post, ask, reply, catchup.
+    Group {
+        #[command(subcommand)]
+        command: group::GroupCommand,
+    },
     /// Observe native Agent sessions without modifying the Agent.
     Session {
         #[command(subcommand)]
@@ -51,6 +59,12 @@ enum Command {
         #[command(subcommand)]
         command: skill::SkillCommand,
     },
+    /// Read the current session's bound shared context.
+    Context {
+        /// Print the context file's path instead of its contents.
+        #[arg(long)]
+        path: bool,
+    },
     /// Manage persistent terminal sessions (experimental).
     Runtime {
         #[command(subcommand)]
@@ -59,6 +73,9 @@ enum Command {
     #[cfg(unix)]
     #[command(name = "__runtime-host", hide = true)]
     RuntimeHost { directory: std::path::PathBuf },
+    #[cfg(unix)]
+    #[command(name = "__runtime-protocol", hide = true)]
+    RuntimeProtocol,
     /// Update Forge in place from the latest GitHub release.
     Update {
         /// Report whether a newer release exists without installing it.
@@ -76,9 +93,24 @@ fn main() -> anyhow::Result<()> {
     if let Some(command) = cli.command {
         return match command {
             Command::Agent { command } => agent::run(command),
+            Command::Group { command } => group::run(command),
             Command::Session { command } => session::run(command),
             Command::Skill { command } => skill::run(command),
+            Command::Context { path } => {
+                let file = forge_app::group_context::current_file()?;
+                if path {
+                    println!("{}", file.display());
+                } else {
+                    print!("{}", forge_app::group_context::read(&file)?);
+                }
+                Ok(())
+            }
             Command::Update { check, force } => update::run(check, force),
+            #[cfg(unix)]
+            Command::RuntimeProtocol => {
+                println!("{}", forge_runtime::unix::VERSION);
+                Ok(())
+            }
             Command::Runtime { command } => runtime::run(command),
             #[cfg(unix)]
             Command::RuntimeHost { directory } => {
@@ -92,6 +124,10 @@ fn main() -> anyhow::Result<()> {
                 })
             }
         };
+    }
+    #[cfg(unix)]
+    if !cli.demo_colors {
+        runtime::ensure_compatible()?;
     }
     let options = forge_app::RunOptions {
         #[cfg(unix)]

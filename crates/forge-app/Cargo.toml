@@ -25,6 +25,8 @@ image = { version = "=0.25.6", default-features = false, features = ["png"] }
 base64 = "0.22.1"
 notify = { workspace = true }
 unicode-width = { workspace = true }
+unicode-width-editor = { package = "unicode-width", version = "=0.2.3" }
+unicode-segmentation = "=1.13.3"
 shell-words = { workspace = true }
 regex = { workspace = true }
 tracing = { workspace = true }

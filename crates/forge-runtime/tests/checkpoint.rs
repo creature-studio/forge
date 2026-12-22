@@ -155,6 +155,60 @@ fn ascii_overwrites_both_halves_of_wide_cells_and_repeats() {
 }
 
 #[test]
+fn agy_repaint_disables_wrap_and_moves_backward_tab_stops() {
+    let mut p = Parser::new(5.try_into().unwrap(), 32.try_into().unwrap(), 0);
+    // AGY uses default tab stops to position a hyperlink during repaint.
+    p.process(b"\x1b[2;30H\x1b[?7lABCDEFG");
+    assert_eq!(p.screen().cell(1, 29).unwrap().contents(), "A");
+    assert_eq!(p.screen().cell(1, 31).unwrap().contents(), "G");
+    assert_eq!(p.screen().cell(2, 0).unwrap().contents(), "");
+    let checkpoint = p.export_snapshot().unwrap();
+    let mut restored = Parser::import_snapshot(&checkpoint, ()).unwrap();
+    for parser in [&mut p, &mut restored] {
+        parser.process(b"H\x1b[3Z\x1b]8;;file:///example\x07link\x1b]8;;\x07");
+        assert_eq!(parser.screen().cell(1, 8).unwrap().contents(), "l");
+        assert_eq!(parser.screen().cell(1, 31).unwrap().contents(), "H");
+        assert_eq!(parser.screen().cell(2, 0).unwrap().contents(), "");
+        parser.process(b"\x1b[2;32H\x1b[?7hXY");
+        assert_eq!(parser.screen().cell(1, 31).unwrap().contents(), "X");
+        assert_eq!(parser.screen().cell(2, 0).unwrap().contents(), "Y");
+    }
+    assert_eq!(p.export_snapshot().unwrap(), restored.export_snapshot().unwrap());
+}
+
+#[test]
+fn forward_backward_default_tab_stops_clamp_at_edges() {
+    let mut p = Parser::new(3.try_into().unwrap(), 40.try_into().unwrap(), 0);
+    p.process(b"\x1b[1;38H\x1b[3Z");
+    assert_eq!(p.screen().cursor_position(), (0, 16));
+    p.process(b"\x1b[Z");
+    assert_eq!(p.screen().cursor_position(), (0, 8));
+    p.process(b"\x1b[999Z");
+    assert_eq!(p.screen().cursor_position(), (0, 0));
+    p.process(b"\x1b[3I");
+    assert_eq!(p.screen().cursor_position(), (0, 24));
+    p.process(b"\x1b[999I");
+    assert_eq!(p.screen().cursor_position(), (0, 39));
+    p.process(b"X\x1b[Z");
+    assert_eq!(p.screen().cursor_position(), (0, 32));
+}
+
+#[test]
+fn no_wrap_preserves_combining_text_and_wide_cells_at_right_margin() {
+    let mut p = Parser::new(3.try_into().unwrap(), 4.try_into().unwrap(), 0);
+    p.process("\x1b[?7labcZ\u{301}中".as_bytes());
+    assert_eq!(p.screen().cell(0, 3).unwrap().contents(), "Z\u{301}");
+    assert_eq!(p.screen().cell(1, 0).unwrap().contents(), "");
+    p.process("\x1b[1;3H中".as_bytes());
+    assert!(p.screen().cell(0, 2).unwrap().is_wide());
+    assert!(p.screen().cell(0, 3).unwrap().is_wide_continuation());
+    p.process(b"X");
+    assert!(!p.screen().cell(0, 2).unwrap().is_wide());
+    assert_eq!(p.screen().cell(0, 3).unwrap().contents(), "X");
+    assert_eq!(p.screen().cell(1, 0).unwrap().contents(), "");
+}
+
+#[test]
 fn vertical_cursor_motion_cancels_pending_wrap_after_full_row() {
     for (motion, target) in [(b'A', 0), (b'B', 2)] {
         let mut p = Parser::new(5.try_into().unwrap(), 8.try_into().unwrap(), 0);

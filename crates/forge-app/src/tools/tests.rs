@@ -200,6 +200,9 @@ fn file_name_search_rows_do_not_claim_a_content_line_match() {
             path: root.join("src/worker.rs"),
             line: 1,
             text: String::new(),
+            match_ranges: Vec::new(),
+            first_column: 1,
+            text_start: 0,
             score: 10,
             content: false,
         },
@@ -212,6 +215,9 @@ fn file_name_search_rows_do_not_claim_a_content_line_match() {
             path: root.join("src/worker.rs"),
             line: 42,
             text: "the match".into(),
+            match_ranges: Vec::new(),
+            first_column: 1,
+            text_start: 0,
             score: 0,
             content: true,
         },
@@ -223,6 +229,9 @@ fn file_name_search_rows_do_not_claim_a_content_line_match() {
             path: root.join("src/worker.rs"),
             line: 2,
             text: String::new(),
+            match_ranges: Vec::new(),
+            first_column: 1,
+            text_start: 0,
             score: 0,
             content: true,
         },
@@ -400,6 +409,99 @@ fn fixture() -> (tempfile::TempDir, App) {
     app.scm
         .set_status(Some(app.services.git.status(root).unwrap()));
     (dir, app)
+}
+
+#[tokio::test]
+async fn failed_remote_write_notifies_without_interrupting_workbench() {
+    let (_dir, mut app) = fixture();
+    finish(&mut app).await;
+    let previous_focus = app.session.focus;
+    let previous_owner = app.modal_owner();
+    let handle = app.services.jobs.spawn(JobPriority::High, Some("git:write".into()), async {
+        Err(GitWriteError::Command {
+            op: "pull", code: 128,
+            stderr: "You have unstaged changes.".into(),
+        })
+    });
+    app.scm.pending_write = Some(PendingWrite {
+        id: handle.id, op: WriteOp::Sync, target: "repository".into(), handle,
+    });
+    tokio::time::timeout(Duration::from_secs(3), async {
+        while app.scm.pending_write.is_some() {
+            app.poll_pending_write();
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    }).await.unwrap();
+    assert!(!app.session.toasts.is_empty());
+    assert_eq!(app.modal_owner(), previous_owner);
+    assert_eq!(app.session.focus, previous_focus);
+    assert!(app.tools.panel.is_none());
+    assert!(app.tools.remote_result.contains("unstaged changes"));
+}
+
+#[tokio::test]
+async fn remote_sync_pushes_after_successful_pull_and_stops_on_divergence() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    git(root, &["init", "--bare", "--initial-branch=main", "remote.git"]);
+    git(root, &["clone", "remote.git", "first"]);
+    let first = root.join("first");
+    std::fs::write(first.join("base.txt"), "base").unwrap();
+    git(&first, &["add", "."]);
+    git(&first, &["commit", "-m", "base"]);
+    git(&first, &["push", "-u", "origin", "main"]);
+    git(root, &["clone", "remote.git", "second"]);
+    let second = root.join("second");
+    let svc = forge_git::GitService::new();
+
+    std::fs::write(first.join("first.txt"), "first").unwrap();
+    git(&first, &["add", "."]);
+    git(&first, &["commit", "-m", "first"]);
+    svc.sync(&first).await.unwrap();
+    let remote = root.join("remote.git");
+    assert_eq!(git(&first, &["rev-parse", "HEAD"]), git(&remote, &["rev-parse", "main"]));
+
+    // Reproduce stale tracking refs and a broken push URL. Fetch can succeed
+    // although push cannot. Sync must not attempt a push in either case.
+    let old_upstream = git(&second, &["rev-parse", "HEAD"]);
+    git(&first, &["update-ref", "refs/remotes/origin/main", old_upstream.trim()]);
+    let bad_push_url = root.join("missing-push-target.git");
+    let bad_push_url = bad_push_url.to_str().unwrap();
+    git(&first, &["config", "remote.origin.pushurl", bad_push_url]);
+    assert_eq!(svc.write.upstream_counts(&first).await.unwrap(), (0, 1));
+    let result = svc.sync(&first).await.unwrap();
+    assert!(result.contains("nothing to push"), "{result}");
+    assert_eq!(svc.write.upstream_counts(&first).await.unwrap(), (0, 0));
+    // Explicit no-rebase must override user's pull.rebase preference.
+    git(&first, &["config", "pull.rebase", "true"]);
+    std::fs::write(first.join("base.txt"), "unsaved worktree edit").unwrap();
+    assert!(svc.sync(&first).await.unwrap().contains("nothing to push"));
+    assert_eq!(std::fs::read_to_string(first.join("base.txt")).unwrap(), "unsaved worktree edit");
+    git(&first, &["restore", "base.txt"]);
+    git(&first, &["config", "--unset", "remote.origin.pushurl"]);
+
+    git(&second, &["config", "remote.origin.pushurl", bad_push_url]);
+    assert!(svc.sync(&second).await.unwrap().contains("nothing to push"));
+    assert!(second.join("first.txt").is_file());
+    // An actual local commit must still trigger a push (and surface failures).
+    std::fs::write(second.join("second.txt"), "second").unwrap();
+    git(&second, &["add", "."]);
+    git(&second, &["commit", "-m", "second"]);
+    let err = svc.sync(&second).await.unwrap_err();
+    assert!(matches!(err, forge_git::GitWriteError::Command { op: "push", .. }));
+    git(&second, &["config", "--unset", "remote.origin.pushurl"]);
+
+    svc.sync(&second).await.unwrap();
+    let before = git(&remote, &["rev-parse", "main"]);
+
+    std::fs::write(first.join("diverged.txt"), "diverged").unwrap();
+    git(&first, &["add", "."]);
+    git(&first, &["commit", "-m", "diverged"]);
+    let local = git(&first, &["rev-parse", "HEAD"]);
+    let err = svc.sync(&first).await.unwrap_err();
+    assert!(matches!(err, forge_git::GitWriteError::Command { op: "pull", .. }));
+    assert_eq!(git(&remote, &["rev-parse", "main"]), before);
+    assert_eq!(git(&first, &["rev-parse", "HEAD"]), local);
 }
 
 async fn finish(app: &mut App) {
@@ -989,6 +1091,54 @@ async fn filename_queries_reuse_index_and_refresh_on_filesystem_changes() {
 }
 
 #[tokio::test]
+async fn search_query_paste_replaces_unicode_selection_in_one_generation() {
+    let (_dir, mut app) = fixture();
+    finish(&mut app).await;
+    app.open_tools(PanelKind::Files);
+    assert!(app.paste_search_query("src/甲乙 parser"));
+    app.handle_tools_key(KeyEvent::new(KeyCode::Home, KeyModifiers::NONE));
+    for _ in 0..4 { app.handle_tools_key(KeyEvent::new(KeyCode::Right, KeyModifiers::NONE)); }
+    for _ in 0..2 { app.handle_tools_key(KeyEvent::new(KeyCode::Right, KeyModifiers::SHIFT)); }
+    assert_eq!(app.tools.panel.as_ref().unwrap().query_selection_chars(), Some(4..6));
+    let generation = app.tools.search_generation;
+    assert!(app.paste_search_query("防火墙"));
+    let panel = app.tools.panel.as_ref().unwrap();
+    assert_eq!(panel.input.value(), "src/防火墙 parser");
+    assert_eq!(panel.input.cursor(), 7);
+    assert_eq!(app.tools.search_generation, generation + 1);
+    app.handle_tools_key(KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL));
+    assert_eq!(app.tools.panel.as_ref().unwrap().input.value(), "src/防火墙 parser");
+    app.handle_tools_key(KeyEvent::new(KeyCode::Char('a'), KeyModifiers::CONTROL));
+    app.handle_tools_key(KeyEvent::new(KeyCode::Char('x'), KeyModifiers::CONTROL));
+    assert_eq!(app.tools.panel.as_ref().unwrap().input.value(), "");
+    app.handle_tools_key(KeyEvent::new(KeyCode::Char('v'), KeyModifiers::CONTROL));
+    assert_eq!(app.tools.panel.as_ref().unwrap().input.value(), "src/防火墙 parser");
+    app.handle_tools_key(KeyEvent::new(KeyCode::Char('a'), KeyModifiers::CONTROL));
+    app.handle_tools_key(KeyEvent::new(KeyCode::Char('文'), KeyModifiers::NONE));
+    assert_eq!(app.tools.panel.as_ref().unwrap().input.value(), "文");
+}
+
+#[tokio::test]
+async fn workspace_query_modes_persist_but_remain_scoped_to_the_workspace() {
+    let (_dir, mut app) = fixture();
+    finish(&mut app).await;
+    app.open_tools(PanelKind::Content);
+    assert!(app.tools.pending_read.is_none(), "do not spawn a blank workspace scan");
+    app.handle_tools_key(KeyEvent::new(KeyCode::Char('c'), KeyModifiers::ALT));
+    app.handle_tools_key(KeyEvent::new(KeyCode::Char('w'), KeyModifiers::ALT));
+    app.paste_search_query("foo");
+    app.close_tools();
+    app.open_tools(PanelKind::Content);
+    assert!(app.tools.panel.as_ref().unwrap().matcher.is_none(), "editing a query does not compile on the UI thread");
+    finish(&mut app).await;
+    let panel = app.tools.panel.as_ref().unwrap();
+    assert!(panel.match_case && panel.whole_word && !panel.regex);
+    assert_eq!(panel.input.value(), "foo");
+    assert!(!panel.matcher.as_ref().unwrap().ranges("foo").is_empty());
+    assert!(panel.matcher.as_ref().unwrap().ranges("FOO foobar").is_empty());
+}
+
+#[tokio::test]
 async fn filename_debounce_coalesces_rapid_input_without_stale_results() {
     let (_dir, mut app) = fixture();
     finish(&mut app).await;
@@ -997,15 +1147,11 @@ async fn filename_debounce_coalesces_rapid_input_without_stale_results() {
     let index = app.tools.file_index.as_ref().unwrap().clone();
     assert_eq!(app.tools.panel.as_ref().unwrap().rows.len(), 3);
 
-    // First keystroke schedules a query but must not start matching yet.
+    // Query generations must be replaced without ever showing stale hits.
+    // Do not impose a minimum wall-clock latency on the cached file index.
     app.handle_tools_key(KeyEvent::new(KeyCode::Char('a'), KeyModifiers::NONE));
     let initial_job = app.tools.pending_read.as_ref().unwrap().id;
-    tokio::time::sleep(Duration::from_millis(65)).await;
-    app.poll_tools();
-    assert!(
-        app.tools.pending_read.is_some(),
-        "filename query ran before debounce"
-    );
+    assert!(app.tools.pending_read.is_some());
     assert_eq!(app.tools.panel.as_ref().unwrap().rows.len(), 0);
 
     // A second query within the debounce window cancels the first one.
@@ -1013,8 +1159,6 @@ async fn filename_debounce_coalesces_rapid_input_without_stale_results() {
     app.reload_tools();
     let final_job = app.tools.pending_read.as_ref().unwrap().id;
     assert_ne!(initial_job, final_job);
-    tokio::time::sleep(Duration::from_millis(75)).await;
-    app.poll_tools();
     assert_eq!(app.tools.pending_read.as_ref().unwrap().id, final_job);
     assert_eq!(app.tools.panel.as_ref().unwrap().rows.len(), 0);
     assert!(app
@@ -1203,7 +1347,7 @@ async fn content_debounce_retains_rows_then_latest_query_wins_and_regex_errors_s
         .as_ref()
         .unwrap()
         .message
-        .starts_with("Failed:"));
+        .starts_with("Invalid expression:"));
     app.handle_tools_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
     app.poll_tools();
     assert!(app.tools.panel.is_none());
@@ -1230,6 +1374,9 @@ async fn incremental_content_hits_show_searching_before_completion_and_modes_cle
             path: app.files.root().join("new.rs"),
             line: 17,
             text: "current query".into(),
+            match_ranges: Vec::new(),
+            first_column: 1,
+            text_start: 0,
             score: 0,
             content: true,
         },
@@ -1259,6 +1406,9 @@ async fn sorted_content_results_default_to_first_unless_user_selected_a_hit() {
                     path: root.join("a.rs"),
                     line: 1,
                     text: "first sorted hit".into(),
+                    match_ranges: Vec::new(),
+                    first_column: 1,
+                    text_start: 0,
                     score: 0,
                     content: true,
                 },
@@ -1269,6 +1419,9 @@ async fn sorted_content_results_default_to_first_unless_user_selected_a_hit() {
                     path: root.join("outside.txt"),
                     line: 1,
                     text: "later sorted hit".into(),
+                    match_ranges: Vec::new(),
+                    first_column: 1,
+                    text_start: 0,
                     score: 0,
                     content: true,
                 },
@@ -1317,7 +1470,7 @@ async fn sorted_content_results_default_to_first_unless_user_selected_a_hit() {
         panel.selected, 0,
         "automatic selection must choose sorted first hit"
     );
-    assert!(matches!(&panel.rows[0].value, RowValue::File(p, _) if p.ends_with("a.rs")));
+    assert!(panel.rows[0].value.file_target().is_some_and(|(p, _)| p.ends_with("a.rs")));
 
     // When the user moves during streaming, preserve the chosen file and
     // line through the final reorder, even if its numerical index changes.
@@ -1333,7 +1486,7 @@ async fn sorted_content_results_default_to_first_unless_user_selected_a_hit() {
     let panel = app.tools.panel.as_ref().unwrap();
     assert_eq!(panel.selected, 0);
     assert!(
-        matches!(&panel.rows[panel.selected].value, RowValue::File(p, _) if p.ends_with("a.rs"))
+        panel.rows[panel.selected].value.file_target().is_some_and(|(p, _)| p.ends_with("a.rs"))
     );
 
     // A new query no longer preserves an explicit selection from the old one.
@@ -1357,6 +1510,9 @@ async fn stale_search_generations_cannot_publish_rows_or_status() {
             path: app.files.root().join("stale.rs"),
             line: 12,
             text: "stale".into(),
+            match_ranges: Vec::new(),
+            first_column: 1,
+            text_start: 0,
             score: 0,
             content: true,
         },
@@ -2203,8 +2359,8 @@ async fn open_changed_file_switches_from_git_diff_to_files_view() {
         app.files.visible[app.files.selected].entry.path,
         dir.path().join(target)
     );
-    // Tab, rather than Esc, deliberately changes between the two panes.
-    app.handle_key(KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE));
+    // F1 focuses the tree; Tab is reserved for indentation in source editors.
+    app.handle_key(KeyEvent::new(KeyCode::F(1), KeyModifiers::NONE));
     assert_eq!(app.session.focus, PaneFocus::List);
 
     // Reopening the same loaded file must consume the reveal and focus
@@ -2584,7 +2740,7 @@ async fn scm_file_discard_menu_tracks_path_across_refresh() {
 }
 
 #[tokio::test]
-async fn scm_file_discard_menu_disables_untracked_file() {
+async fn scm_file_revert_menu_removes_untracked_after_confirmation() {
     let (dir, mut app) = fixture();
     let root = dir.path();
     finish(&mut app).await;
@@ -2600,7 +2756,7 @@ async fn scm_file_discard_menu_disables_untracked_file() {
         .position(|e| e.path == "new.txt")
         .unwrap();
     app.open_staging_context_menu(StagingColumn::Unstaged, index, 25, 4);
-    assert!(!app
+    assert!(app
         .session
         .context_menu
         .as_ref()
@@ -2612,10 +2768,15 @@ async fn scm_file_discard_menu_disables_untracked_file() {
         std::fs::read_to_string(root.join("new.txt")).unwrap(),
         "keep\n"
     );
+    app.apply_context_action(ContextAction::DiscardChanges);
+    assert!(root.join("new.txt").exists());
+    app.handle_tools_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+    finish(&mut app).await;
+    assert!(!root.join("new.txt").exists());
 }
 
 #[tokio::test]
-async fn discard_directory_only_affects_tracked_unstaged_files_under_clicked_scope() {
+async fn revert_directory_affects_exact_unstaged_files_under_clicked_scope() {
     let (dir, mut app) = fixture();
     finish(&mut app).await;
     let root = dir.path();
@@ -2638,8 +2799,9 @@ async fn discard_directory_only_affects_tracked_unstaged_files_under_clicked_sco
     app.discard_selection();
     let panel = app.tools.panel.as_ref().expect("requires confirmation");
     match &panel.kind {
-        PanelKind::Confirm(Operation::Git(GitAction::Discard(paths))) => {
-            assert_eq!(paths, &["folder/nested/b.rs"]);
+        PanelKind::Confirm(Operation::Git(GitAction::RevertWorktree { tracked, untracked })) => {
+            assert_eq!(tracked, &["folder/nested/b.rs"]);
+            assert_eq!(untracked, &["folder/nested/keep-untracked.tmp"]);
         }
         _ => panic!("expected scoped discard confirmation"),
     }
@@ -2668,8 +2830,9 @@ async fn discard_directory_only_affects_tracked_unstaged_files_under_clicked_sco
         .any(|i| i.action == ContextAction::DiscardChanges));
     app.apply_context_action(ContextAction::DiscardChanges);
     match &app.tools.panel.as_ref().unwrap().kind {
-        PanelKind::Confirm(Operation::Git(GitAction::Discard(paths))) => {
-            assert_eq!(paths, &["folder/nested/b.rs"]);
+        PanelKind::Confirm(Operation::Git(GitAction::RevertWorktree { tracked, untracked })) => {
+            assert_eq!(tracked, &["folder/nested/b.rs"]);
+            assert_eq!(untracked, &["folder/nested/keep-untracked.tmp"]);
         }
         _ => panic!("right-click must be scoped to folder, not marks"),
     }
@@ -2680,10 +2843,7 @@ async fn discard_directory_only_affects_tracked_unstaged_files_under_clicked_sco
         "changed\n"
     );
     assert_eq!(git(root, &["show", ":folder/nested/b.rs"]), "changed\n");
-    assert_eq!(
-        std::fs::read_to_string(root.join("folder/nested/keep-untracked.tmp")).unwrap(),
-        "KEEP\n"
-    );
+    assert!(!root.join("folder/nested/keep-untracked.tmp").exists());
     assert_eq!(
         std::fs::read_to_string(root.join("outside.txt")).unwrap(),
         "changed\n"

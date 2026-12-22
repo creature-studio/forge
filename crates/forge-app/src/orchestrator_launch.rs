@@ -105,7 +105,7 @@ fn role_instructions(forge: &Path) -> Result<String> {
         .replace("FORGE_BIN", &cli))
 }
 
-fn codex_arguments(instructions: &str) -> Result<Vec<String>> {
+pub(super) fn codex_arguments(instructions: &str) -> Result<Vec<String>> {
     // The string is ASCII in normal installs. Serialize control characters,
     // quotes and backslashes as a TOML basic string rather than shell syntax.
     let quoted = serde_json::to_string(instructions)?;
@@ -132,7 +132,7 @@ fn validate_codex_config(result: &Value) -> Result<()> {
     }
 }
 
-fn codex_check_config(profile: &ShellProfile, cwd: &Path) -> Result<()> {
+pub(super) fn codex_check_config(profile: &ShellProfile, cwd: &Path) -> Result<()> {
     let cwd_text = cwd.to_str().context("non-UTF8 Codex workspace")?.to_owned();
     let mut child = Command::new(&profile.command)
         .args(["app-server", "--listen", "stdio://"])

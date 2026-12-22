@@ -15,6 +15,7 @@ pub struct TextDocument {
     target: PathBuf,
     original: Vec<u8>,
     new_file: bool,
+    untitled: bool,
     crlf: bool,
 }
 
@@ -62,6 +63,7 @@ pub fn load(root: &Path, path: &Path) -> Result<TextDocument> {
         target,
         original,
         new_file: false,
+        untitled: false,
         crlf,
     })
 }
@@ -70,6 +72,25 @@ impl TextDocument {
     pub fn is_new(&self) -> bool {
         self.new_file
     }
+
+    pub fn is_untitled(&self) -> bool {
+        self.untitled
+    }
+}
+
+/// An unnamed draft has no writable target until the user chooses a path.
+pub fn untitled_document(root: &Path) -> Result<TextDocument> {
+    let root = root.canonicalize()?;
+    Ok(TextDocument {
+        path: root.join("Untitled-1"),
+        target: root.clone(),
+        root,
+        text: String::new(),
+        original: Vec::new(),
+        new_file: true,
+        untitled: true,
+        crlf: false,
+    })
 }
 
 /// Prepare a draft without creating anything until the first explicit save.
@@ -90,11 +111,13 @@ pub fn new_document(root: &Path, path: &Path) -> Result<TextDocument> {
         text: String::new(),
         original: Vec::new(),
         new_file: true,
+        untitled: false,
         crlf: false,
     })
 }
 
 pub fn save(mut document: TextDocument, text: String) -> Result<TextDocument> {
+    anyhow::ensure!(!document.untitled, "Choose a path before saving an untitled draft");
     let bytes = if document.crlf {
         text.replace('\n', "\r\n").into_bytes()
     } else {

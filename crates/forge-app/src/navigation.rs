@@ -273,6 +273,7 @@ impl App {
                     return;
                 }
                 self.switch_workspace(repo);
+                if !path.starts_with(self.files.root()) { return; }
             } else {
                 self.session.status = "File is outside the current workspace".into();
                 return;
@@ -333,6 +334,8 @@ impl App {
         if self.write_busy() || path == self.files.root() {
             return;
         }
+        if !self.request_editor_exit() { return; }
+        if self.editing.in_preview { self.park_inline_editor(); }
         self.change_desktop(desktop::Desktop::Files);
         self.save_workspace_state();
         // Capture identity (absolute path) rather than a fragile row index.

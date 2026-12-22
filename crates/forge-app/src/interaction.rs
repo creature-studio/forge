@@ -123,12 +123,19 @@ Filtering keeps the selected path, expansion and focus; if that path is
 hidden it falls back to the nearest visible parent folder, not its old index.
 Default exclusions: target and node_modules. .git is always protected.
 Ctrl-E or right-click Edit text: open the built-in UTF-8 text editor (up to 2 MiB).
-Ctrl-S save; Ctrl-Z/Y undo/redo. Shift+arrows or mouse drag select; Ctrl-A selects all.
-Ctrl-C copies selection or the current line (never quits); Ctrl-X cuts selection or the current line.
-Ctrl-V pastes; Delete/Backspace removes selection; typing/paste replaces it.
-Ctrl-Insert copies; Shift-Insert pastes; Shift-Delete cuts.
-Esc closes; unsaved changes: Ctrl-S save & close, D discard, Enter/Esc keep editing.
+Editor defaults: Ctrl+P quick open · Ctrl+N new · Ctrl+W close document.
+Ctrl+Tab / Ctrl+Shift+Tab switch documents when reported separately; use Ctrl+PgDn / Ctrl+PgUp otherwise.
+Ctrl+G go to line · Ctrl+D selects the current word (not multiple cursors).
+Ctrl+F find · F3 next · Shift+F3 / Alt+P previous · Ctrl+R replace (Ctrl+H with enhanced input).
+Ctrl+S save · Ctrl+Z undo · Ctrl+Y redo (Ctrl+Shift+Z with enhanced keyboard input).
+Shift+arrows or mouse drag select; Ctrl+A selects all.
+Ctrl+C copies selection or line; Ctrl+X cuts selection or line; Ctrl+V pastes.
+Ctrl+Insert copies; Shift+Insert pastes; Shift+Delete cuts.
+Esc cancels the local prompt or selection. Explicit close of a dirty document:
+Ctrl+S save & close, D discard, Enter/Esc keep editing. Switching files keeps drafts.
 Saving preserves line endings and permissions; external changes retain your draft.
+F4 lists active shortcuts and rebindings. Some Ctrl+Tab/Ctrl+Shift combinations require distinct key reports;
+ordinary Ctrl+R, Ctrl+Y and Ctrl+PgDn/PgUp are alternatives.
 E: open the selected file using $EDITOR (fallback $VISUAL, then vi).
 The TUI releases the terminal and restores selection/scroll after editing.
 \nSelection and file operations
@@ -894,6 +901,17 @@ impl App {
             self.session.commit_cancel_pending = false;
             self.session.commit_open = true;
             self.session.status = "commit message...".into();
+        }
+    }
+
+    // Browsing and switching documents do not mutate disk. A background
+    // editor save must not block those actions.
+    pub(super) fn navigation_busy(&mut self) -> bool {
+        if self.scm.pending_write.is_some() || self.tools.pending_task.is_some() {
+            self.session.status = "Operation in progress; wait for it to finish".into();
+            true
+        } else {
+            false
         }
     }
 

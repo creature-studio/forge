@@ -33,7 +33,11 @@ A new file isn't created until you save it. In the standalone editor, **Ctrl+S**
 
 ## Follow a change through Forge
 
-**1. Find the code.** In the **Files** desktop, use **Ctrl+P** to find a file by name. To search for text across the project, use the search icon or the **Ctrl+K** command palette. Read the source, switch Markdown between preview and code with **F3**, or press **Ctrl+E** to edit.
+**1. Find the code.** In the **Files** desktop, use **Ctrl+P** to open a file or **Ctrl+K → Search file contents** to search the project. Read the source, switch Markdown between preview and code with **F3**, or press **Ctrl+E** to edit.
+
+**In development builds:** Ctrl+P also matches relative paths and fragments such as `src parser`; an empty query puts open files first. **Ctrl+F** searches the current document. **Ctrl+Shift+F** searches the workspace, including unsaved edits to existing files; use **Alt+/** in the editor if a terminal can't send Ctrl+Shift+F. Use **Alt+C / Alt+W / Alt+R** for case, whole word and regex, or **Enter** on a result to jump to its line and column. Workspace search respects ignored paths, returns at most 2,000 matching lines and skips files larger than 2 MiB.
+
+In the editor’s Replace prompt (**Ctrl+H**, or **Ctrl+R** on a classic terminal), replacement text is literal, even in regex mode: `$1` inserts `$1`. **Alt+A** replaces all matches as one undoable edit; if there are more than 10,000, nothing is changed.
 
 **2. Review the diff.** **F2** opens the Git view in the same project. Select a changed file, review its diff in context, then use **Alt+A** to stage the selection or **Alt+U** to unstage it. Need just part of a file? Use the diff's hunk or line actions. Open the commit composer with **c** when the staged set is right. Branches, stashes, worktrees, history and blame are available without leaving Forge.
 
@@ -79,7 +83,7 @@ cargo build --release --locked -p forge
 cargo test --workspace
 ```
 
-The executable is `target/release/forge` (Windows: `target\release\forge.exe`). The examples above target [v0.7.2](https://github.com/creature-studio/forge/releases/tag/v0.7.2). Development builds can also support editing source directly in the Files pane and reading a session group's shared context with `forge context`. Those changes are not in v0.7.2; check `forge --version` and `forge --help` before following instructions for a development build.
+The executable is `target/release/forge` (Windows: `target\release\forge.exe`). The examples above target [v0.7.2](https://github.com/creature-studio/forge/releases/tag/v0.7.2). Development builds can also support editing source directly in the Files pane and reading a session group's shared context with `forge context`, and letting Agents in a Group exchange notes and requests with `forge group` ([guide](docs/group-collaboration.md)). Those changes are not in v0.7.2; check `forge --version` and `forge --help` before following instructions for a development build.
 
 - [Workspace capabilities](docs/workspace-capabilities.md) · [Session and runtime behavior](docs/runtime-orchestration.md)
 - [Release and update guide](docs/releasing.md) · [Themes](docs/themes.md) · [Syntax highlighting](docs/syntax-highlighting.md)

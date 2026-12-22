@@ -916,6 +916,7 @@ dependencies = [
  "notify",
  "serde",
  "serde_json",
+ "sha2",
  "shell-words",
  "tempfile",
  "walkdir",
@@ -951,7 +952,9 @@ dependencies = [
  "tempfile",
  "tokio",
  "tracing",
+ "unicode-segmentation",
  "unicode-width 0.1.14",
+ "unicode-width 0.2.3",
  "vt100",
  "winreg",
 ]

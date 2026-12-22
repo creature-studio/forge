@@ -1,0 +1,393 @@
+use super::*;
+
+fn space() -> (tempfile::TempDir, Space) {
+    let dir = tempfile::tempdir().unwrap();
+    let space = Space::in_directory(dir.path().to_path_buf());
+    (dir, space)
+}
+
+fn who(id: &str) -> Target {
+    Target {
+        id: id.into(),
+        name: id.into(),
+    }
+}
+
+fn draft(from: &str, kind: Kind, text: &str) -> Draft {
+    Draft {
+        from: from.into(),
+        name: from.into(),
+        kind,
+        to: vec![],
+        re: None,
+        tag: None,
+        refs: vec![],
+        key: None,
+        text: text.into(),
+    }
+}
+
+fn ask(from: &str, to: &str, text: &str) -> Draft {
+    Draft {
+        to: vec![who(to)],
+        ..draft(from, Kind::Ask, text)
+    }
+}
+
+fn reply(from: &str, re: u64, text: &str) -> Draft {
+    Draft {
+        re: Some(re),
+        ..draft(from, Kind::Reply, text)
+    }
+}
+
+#[test]
+fn entries_get_dense_ordered_numbers_and_survive_reopen() {
+    let (dir, s) = space();
+    for i in 1..=3u64 {
+        let a = s
+            .append(draft("a", Kind::Post, &format!("note {i}")))
+            .unwrap();
+        assert_eq!(a.entry.seq, i);
+        assert!(!a.entry.wake);
+    }
+    let again = Space::in_directory(dir.path().to_path_buf());
+    assert_eq!(
+        again
+            .tail(2)
+            .unwrap()
+            .iter()
+            .map(|e| e.seq)
+            .collect::<Vec<_>>(),
+        [2, 3]
+    );
+    assert_eq!(
+        again
+            .append(draft("b", Kind::Post, "next"))
+            .unwrap()
+            .entry
+            .seq,
+        4
+    );
+}
+
+#[test]
+fn concurrent_writers_never_lose_or_duplicate_a_number() {
+    let (dir, _) = space();
+    let path = dir.path().to_path_buf();
+    std::thread::scope(|scope| {
+        for w in 0..8 {
+            let path = path.clone();
+            scope.spawn(move || {
+                let s = Space::in_directory(path);
+                for i in 0..25 {
+                    s.append(draft(&format!("w{w}"), Kind::Post, &format!("{w}-{i}")))
+                        .unwrap();
+                }
+            });
+        }
+    });
+    let all = Space::in_directory(path).all().unwrap();
+    assert_eq!(all.len(), 200);
+    assert!(all.iter().enumerate().all(|(i, e)| e.seq == i as u64 + 1));
+}
+
+#[test]
+fn identical_retry_is_one_message_and_a_reused_key_must_match() {
+    let (_d, s) = space();
+    let first = s.append(draft("a", Kind::Post, "found a race")).unwrap();
+    let retry = s.append(draft("a", Kind::Post, "found a race")).unwrap();
+    assert!(retry.duplicate);
+    assert_eq!(retry.entry.seq, first.entry.seq);
+    // A different author may legitimately say the same thing.
+    assert!(
+        !s.append(draft("b", Kind::Post, "found a race"))
+            .unwrap()
+            .duplicate
+    );
+    let keyed = Draft {
+        key: Some("k1".into()),
+        ..draft("a", Kind::Post, "one")
+    };
+    let one = s.append(keyed.clone()).unwrap();
+    assert!(s.append(keyed.clone()).unwrap().duplicate);
+    let conflict = Draft {
+        text: "two".into(),
+        ..keyed
+    };
+    let err = s.append(conflict).unwrap_err().to_string();
+    assert!(
+        err.contains("already used") && err.contains(&format!("#{}", one.entry.seq)),
+        "{err}"
+    );
+    assert_eq!(s.all().unwrap().len(), 3);
+}
+
+#[test]
+fn torn_tail_is_repaired_without_hiding_later_entries() {
+    let (_d, s) = space();
+    s.append(draft("a", Kind::Post, "complete")).unwrap();
+    let mut f = OpenOptions::new().append(true).open(s.log()).unwrap();
+    f.write_all(br#"{"seq":2,"at":1,"from":"a","name":"a","kind":"po"#)
+        .unwrap();
+    assert_eq!(s.all().unwrap().len(), 1, "torn line is ignored");
+    let next = s.append(draft("b", Kind::Post, "after crash")).unwrap();
+    assert_eq!(next.entry.seq, 2);
+    assert_eq!(
+        fs::read_to_string(s.log()).unwrap().lines().count(),
+        2,
+        "only the malformed trailing fragment was discarded"
+    );
+    assert_eq!(
+        s.all()
+            .unwrap()
+            .iter()
+            .map(|e| e.text.as_str())
+            .collect::<Vec<_>>(),
+        ["complete", "after crash"]
+    );
+}
+
+#[test]
+fn only_a_request_and_its_first_answer_wake() {
+    let (_d, s) = space();
+    let post = s.append(draft("a", Kind::Post, "fyi")).unwrap();
+    assert!(!post.entry.wake);
+    let q = s.append(ask("a", "b", "check merge logic")).unwrap().entry;
+    assert!(q.wake && q.to[0].id == "b");
+    let answer = s.append(reply("b", q.seq, "fixed")).unwrap().entry;
+    assert!(answer.wake, "the asker is woken once");
+    assert_eq!(answer.to[0].id, "a");
+    // Thanks, corrections and replies to replies stay quiet: no ping-pong.
+    assert!(
+        !s.append(reply("a", answer.seq, "thanks"))
+            .unwrap()
+            .entry
+            .wake
+    );
+    assert!(
+        !s.append(reply("b", q.seq, "one more detail"))
+            .unwrap()
+            .entry
+            .wake
+    );
+    assert!(
+        !s.append(reply("c", q.seq, "me too")).unwrap().entry.wake,
+        "unaddressed member"
+    );
+    assert!(
+        !s.append(reply("a", post.entry.seq, "ok"))
+            .unwrap()
+            .entry
+            .wake
+    );
+}
+
+#[test]
+fn open_requests_are_derived_and_bounded() {
+    let (_d, s) = space();
+    let q = s.append(ask("a", "b", "q0")).unwrap().entry;
+    let open = s.all().unwrap();
+    let pending = open_asks(&open);
+    assert_eq!(pending.len(), 1);
+    assert_eq!(pending[0].waiting[0].id, "b");
+    s.append(reply("b", q.seq, "done")).unwrap();
+    assert!(open_asks(&s.all().unwrap()).is_empty());
+    for i in 1..=MAX_OPEN_PER_PAIR {
+        s.append(ask("a", "b", &format!("pending {i}"))).unwrap();
+    }
+    let err = s
+        .append(ask("a", "b", "one too many"))
+        .unwrap_err()
+        .to_string();
+    assert!(
+        err.contains("unanswered") && err.contains("forge group post"),
+        "{err}"
+    );
+    s.append(ask("a", "c", "another member is fine")).unwrap();
+    assert!(s.append(ask("a", "a", "self")).is_err());
+}
+
+#[test]
+fn reply_to_unknown_entry_names_the_recovery() {
+    let (_d, s) = space();
+    let err = s.append(reply("a", 9, "x")).unwrap_err().to_string();
+    assert!(err.contains("forge group log"), "{err}");
+}
+
+#[test]
+fn stable_catchup_does_not_let_a_slow_reader_rewind_another() {
+    let (_dir, s) = space();
+    s.append(draft("a", Kind::Post, "one")).unwrap();
+    let slow = s.end().unwrap();
+    s.append(draft("a", Kind::Post, "two")).unwrap();
+    let fast = s.end().unwrap();
+    // Deterministic schedule: the reader which saw an older snapshot is the last to persist.
+    s.store_cursor("reader", fast).unwrap();
+    s.store_cursor("reader", slow).unwrap();
+    assert_eq!(
+        s.load_cursor("reader").unwrap(),
+        Some(fast),
+        "a stale consumer rewound the cursor"
+    );
+    assert!(s
+        .since_cursor(s.load_cursor("reader").unwrap().unwrap())
+        .unwrap()
+        .0
+        .is_empty());
+    assert_eq!(s.load_cursor("other").unwrap(), None);
+    // Overlap two real file writers as well as the fixed ordering above.
+    let barrier = std::sync::Barrier::new(3);
+    std::thread::scope(|scope| {
+        for c in [slow, fast] {
+            let (s, barrier) = (&s, &barrier);
+            scope.spawn(move || {
+                barrier.wait();
+                s.store_cursor("overlap", c).unwrap();
+            });
+        }
+        barrier.wait();
+    });
+    assert_eq!(s.load_cursor("overlap").unwrap(), Some(fast));
+}
+
+#[test]
+fn stable_append_recovers_complete_json_whose_newline_was_lost() {
+    let (_dir, s) = space();
+    s.append(draft("a", Kind::Post, "one")).unwrap();
+    let two = s.append(draft("a", Kind::Post, "two")).unwrap().entry;
+    let f = std::fs::OpenOptions::new()
+        .write(true)
+        .open(s.log())
+        .unwrap();
+    f.set_len(f.metadata().unwrap().len() - 1).unwrap();
+    // A line is invisible until recovered by the next writer.
+    assert_eq!(s.all().unwrap().len(), 1);
+    // Idempotency must also see the recovered entry, not append it again.
+    let retry = s.append(draft("a", Kind::Post, "two")).unwrap();
+    assert!(
+        retry.duplicate,
+        "missing newline caused a second copy of a valid entry"
+    );
+    assert_eq!(retry.entry.seq, two.seq);
+    let three = s.append(draft("a", Kind::Post, "three")).unwrap();
+    assert_eq!(three.entry.seq, 3);
+    assert_eq!(
+        s.all()
+            .unwrap()
+            .iter()
+            .map(|e| (e.seq, e.text.as_str()))
+            .collect::<Vec<_>>(),
+        [(1, "one"), (2, "two"), (3, "three")]
+    );
+}
+
+#[test]
+fn stable_cursor_refuses_invalid_checkpoint_after_archive() {
+    let (_dir, s) = space();
+    s.append(draft("a", Kind::Post, "one")).unwrap();
+    s.append(draft("a", Kind::Post, "two")).unwrap();
+    let obsolete = s.end().unwrap();
+    s.store_cursor("reader", obsolete).unwrap();
+    std::fs::rename(s.log(), s.directory().join("archive.jsonl")).unwrap();
+    s.append(draft("b", Kind::Post, "different new file"))
+        .unwrap();
+    // Never synthesise (new file length, old sequence) or move another member to it.
+    assert!(s.since_cursor(obsolete).is_err());
+    assert!(s.store_cursor("other", obsolete).is_err());
+    assert_eq!(s.load_cursor("other").unwrap(), None);
+    let end = s.end().unwrap();
+    assert!(s
+        .store_cursor(
+            "other",
+            Cursor {
+                seq: 99,
+                offset: end.offset
+            }
+        )
+        .is_err());
+    let (v, c) = s.since_cursor(Cursor::default()).unwrap();
+    assert_eq!((v.len(), c.seq), (1, 1));
+}
+
+#[test]
+fn cursor_reads_only_the_unseen_delta_and_survives_damage() {
+    let (_d, s) = space();
+    for i in 0..5 {
+        s.append(draft("a", Kind::Post, &format!("n{i}"))).unwrap();
+    }
+    let (got, cur) = s.since_cursor(Cursor::default()).unwrap();
+    assert_eq!(got.len(), 5);
+    s.store_cursor("sess-1", cur).unwrap();
+    assert!(s.since_cursor(cur).unwrap().0.is_empty());
+    s.append(draft("b", Kind::Post, "n5")).unwrap();
+    let saved = s.load_cursor("sess-1").unwrap().unwrap();
+    let (got, next) = s.since_cursor(saved).unwrap();
+    assert_eq!(got.iter().map(|e| e.seq).collect::<Vec<_>>(), [6]);
+    // A cursor whose offset no longer lands on a line start falls back to seq.
+    let bad = Cursor {
+        offset: next.offset - 3,
+        seq: 5,
+    };
+    assert_eq!(
+        s.since_cursor(bad)
+            .unwrap()
+            .0
+            .iter()
+            .map(|e| e.seq)
+            .collect::<Vec<_>>(),
+        [6]
+    );
+    assert!(s.store_cursor("../x", cur).is_err());
+}
+
+#[test]
+fn search_uses_terms_author_tag_and_file_references() {
+    let (_d, s) = space();
+    s.append(Draft {
+        refs: vec!["src/state.rs".into(), "commit:abc1234".into()],
+        tag: Some("decision".into()),
+        ..draft("codex", Kind::Post, "Merge order fixed in async refresh")
+    })
+    .unwrap();
+    s.append(draft("claude", Kind::Post, "unrelated")).unwrap();
+    let q = |f: fn(&mut Query)| {
+        let mut q = Query::default();
+        f(&mut q);
+        search(&s, &q, 10).unwrap().len()
+    };
+    assert_eq!(q(|q| q.terms = vec!["ASYNC".into(), "merge".into()]), 1);
+    assert_eq!(q(|q| q.reference = Some("src".into())), 1);
+    assert_eq!(q(|q| q.reference = Some("commit:abc1234".into())), 1);
+    assert_eq!(q(|q| q.reference = Some("src/other.rs".into())), 0);
+    assert_eq!(q(|q| q.from = Some("cla".into())), 1);
+    assert_eq!(q(|q| q.tag = Some("decision".into())), 1);
+    assert_eq!(q(|q| q.since_seq = 1), 1);
+}
+
+#[test]
+fn limits_and_wake_state() {
+    let (_d, s) = space();
+    assert!(s
+        .append(draft("a", Kind::Post, &"x".repeat(MAX_TEXT + 1)))
+        .unwrap_err()
+        .to_string()
+        .contains("--ref"));
+    assert!(s.append(draft("a", Kind::Post, "  ")).is_err());
+    let q = s.append(ask("a", "b", "help")).unwrap().entry;
+    assert_eq!(s.wake_pending("b", 0).unwrap().len(), 1);
+    assert!(s.wake_pending("a", 0).unwrap().is_empty());
+    assert!(s.wake_pending("b", q.seq).unwrap().is_empty());
+    s.store_wake(
+        "b",
+        &WakeState {
+            claimed: q.seq,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(s.load_wake("b").unwrap().claimed, q.seq);
+    assert_eq!(parse_seq("#12").unwrap(), 12);
+    assert_eq!(parse_seq("m7").unwrap(), 7);
+    assert!(parse_seq("zero").is_err());
+}

@@ -59,7 +59,7 @@ def measure(extension, content):
         try:
             drain(.8)
             os.write(master, b'\x05')  # Ctrl+E.
-            wait_for(b'Copy selection / line')
+            wait_for(b'F4 Shortcuts')
             drain(.1)
             typed = []
             for position, movement in [('start', b''), ('end', b'\x1b[1;5F')]:

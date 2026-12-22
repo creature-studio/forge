@@ -875,3 +875,109 @@ async fn partial_eof_replacement_cannot_join_unselected_line() {
     assert_eq!(git(root, &["show", ":a.txt"]), "start\nend");
     assert_eq!(fs::read_to_string(root.join("a.txt")).unwrap(), edited);
 }
+
+#[tokio::test]
+async fn revert_worktree_removes_only_confirmed_new_files_and_keeps_index() {
+    let dir = fixture();
+    let root = dir.path();
+    let cli = CliWriteBackend;
+    fs::write(root.join("a.txt"), "staged\n").unwrap();
+    git(root, &["add", "a.txt"]);
+    fs::write(root.join("a.txt"), "unstaged\n").unwrap();
+    fs::write(root.join("[new].txt"), "remove me").unwrap();
+    fs::write(root.join("n.txt"), "keep me").unwrap();
+    cli.action(
+        root,
+        GitAction::RevertWorktree {
+            tracked: vec!["a.txt".into()],
+            untracked: vec!["[new].txt".into()],
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(fs::read_to_string(root.join("a.txt")).unwrap(), "staged\n");
+    assert_eq!(git(root, &["show", ":a.txt"]), "staged\n");
+    assert!(!root.join("[new].txt").exists());
+    assert!(root.join("n.txt").exists());
+}
+
+#[tokio::test]
+async fn revert_worktree_rejects_new_file_that_became_staged() {
+    let dir = fixture();
+    let root = dir.path();
+    fs::write(root.join("new.txt"), "keep").unwrap();
+    git(root, &["add", "new.txt"]);
+    let result = CliWriteBackend
+        .action(
+            root,
+            GitAction::RevertWorktree {
+                tracked: vec![],
+                untracked: vec!["new.txt".into()],
+            },
+        )
+        .await;
+    assert!(result.is_err());
+    assert_eq!(fs::read_to_string(root.join("new.txt")).unwrap(), "keep");
+    assert_eq!(git(root, &["show", ":new.txt"]), "keep");
+}
+
+#[tokio::test]
+async fn revert_staged_restores_modified_deleted_added_and_renamed_paths() {
+    let dir = fixture();
+    let root = dir.path();
+    let cli = CliWriteBackend;
+    fs::write(root.join("delete.txt"), "original").unwrap();
+    fs::write(root.join("old.txt"), "rename source").unwrap();
+    git(root, &["add", "."]);
+    git(root, &["commit", "-qm", "extra"]);
+    fs::write(root.join("a.txt"), "changed").unwrap();
+    fs::write(root.join("new.txt"), "new").unwrap();
+    git(root, &["rm", "delete.txt"]);
+    git(root, &["mv", "old.txt", "renamed.txt"]);
+    git(root, &["add", "a.txt", "new.txt"]);
+    cli.action(
+        root,
+        GitAction::RevertStaged(vec![
+            "a.txt".into(),
+            "new.txt".into(),
+            "delete.txt".into(),
+            "renamed.txt".into(),
+        ]),
+    )
+    .await
+    .unwrap();
+    assert_eq!(git(root, &["status", "--porcelain"]), "");
+    assert!(!root.join("new.txt").exists());
+    assert!(!root.join("renamed.txt").exists());
+    assert_eq!(
+        fs::read_to_string(root.join("old.txt")).unwrap(),
+        "rename source"
+    );
+    assert_eq!(
+        fs::read_to_string(root.join("delete.txt")).unwrap(),
+        "original"
+    );
+}
+
+#[tokio::test]
+async fn revert_staged_rejects_mixed_edits_and_recreated_deleted_file() {
+    let dir = fixture();
+    let root = dir.path();
+    let cli = CliWriteBackend;
+    fs::write(root.join("a.txt"), "stage").unwrap();
+    git(root, &["add", "a.txt"]);
+    fs::write(root.join("a.txt"), "keep").unwrap();
+    assert!(cli
+        .action(root, GitAction::RevertStaged(vec!["a.txt".into()]))
+        .await
+        .is_err());
+    assert_eq!(git(root, &["show", ":a.txt"]), "stage");
+    assert_eq!(fs::read_to_string(root.join("a.txt")).unwrap(), "keep");
+    git(root, &["rm", "-f", "a.txt"]);
+    fs::write(root.join("a.txt"), "recreated").unwrap();
+    assert!(cli
+        .action(root, GitAction::RevertStaged(vec!["a.txt".into()]))
+        .await
+        .is_err());
+    assert_eq!(fs::read_to_string(root.join("a.txt")).unwrap(), "recreated");
+}

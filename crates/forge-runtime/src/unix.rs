@@ -11,7 +11,7 @@ use std::{
     sync::atomic::{AtomicUsize, Ordering},
 };
 
-const VERSION: u16 = 2;
+pub const VERSION: u16 = 2;
 const MAX_HEADER: usize = 128 * 1024;
 const MAX_CLIENTS: usize = 64;
 
@@ -98,9 +98,18 @@ struct Frame<T> {
 }
 
 fn write_frame<T: Serialize>(stream: &mut UnixStream, message: T, body: &[u8]) -> Result<()> {
+    write_versioned_frame(stream, VERSION, message, body)
+}
+
+fn write_versioned_frame<T: Serialize>(
+    stream: &mut UnixStream,
+    version: u16,
+    message: T,
+    body: &[u8],
+) -> Result<()> {
     ensure!(body.len() <= MAX_FRAME, "body too large");
     let header = serde_json::to_vec(&Frame {
-        version: VERSION,
+        version,
         body_len: body.len(),
         message,
     })?;
@@ -126,6 +135,14 @@ fn read_frame<T: serde::de::DeserializeOwned>(
     stream: &mut UnixStream,
     max_body: usize,
 ) -> Result<(T, Vec<u8>)> {
+    read_versioned_frame(stream, VERSION, max_body)
+}
+
+fn read_versioned_frame<T: serde::de::DeserializeOwned>(
+    stream: &mut UnixStream,
+    version: u16,
+    max_body: usize,
+) -> Result<(T, Vec<u8>)> {
     let mut prefix = [0; 4];
     stream.read_exact(&mut prefix)?;
     let len = u32::from_be_bytes(prefix) as usize;
@@ -133,7 +150,7 @@ fn read_frame<T: serde::de::DeserializeOwned>(
     let mut header = vec![0; len];
     stream.read_exact(&mut header)?;
     let frame: Frame<T> = serde_json::from_slice(&header)?;
-    ensure!(frame.version == VERSION, "incompatible terminal protocol");
+    ensure!(frame.version == version, "incompatible terminal protocol");
     ensure!(frame.body_len <= max_body, "body too large");
     let mut body = vec![0; frame.body_len];
     stream.read_exact(&mut body)?;
@@ -311,6 +328,63 @@ pub fn serve(listener: UnixListener, host: Arc<Host>) -> Result<()> {
         });
     }
     Ok(())
+}
+
+/// Only the stable management subset is permitted across protocol versions.
+pub struct ManagementClient {
+    client: Client,
+    version: u16,
+}
+
+impl ManagementClient {
+    pub(crate) fn new(client: Client, version: u16) -> Self {
+        Self { client, version }
+    }
+
+    pub fn version(&self) -> u16 {
+        self.version
+    }
+
+    fn call(&mut self, request: Request) -> Result<Response> {
+        write_versioned_frame(&mut self.client.0, self.version, request, &[])?;
+        let (response, body): (Response, Vec<u8>) =
+            read_versioned_frame(&mut self.client.0, self.version, MAX_FRAME)?;
+        ensure!(body.is_empty(), "unexpected management response body");
+        if let Response::Error(message) = response {
+            anyhow::bail!("{message}");
+        }
+        Ok(response)
+    }
+
+    pub fn status(&mut self) -> Result<HostInfo> {
+        match self.call(Request::Ping)? {
+            Response::Host(info) => Ok(info),
+            _ => anyhow::bail!("invalid runtime handshake"),
+        }
+    }
+
+    pub fn list(&mut self) -> Result<Vec<SessionInfo>> {
+        match self.call(Request::List)? {
+            Response::Sessions(sessions) => Ok(sessions),
+            _ => anyhow::bail!("invalid runtime session list"),
+        }
+    }
+
+    pub fn terminate(&mut self, id: String) -> Result<()> {
+        ensure!(
+            matches!(self.call(Request::Terminate { id })?, Response::Ok),
+            "invalid terminate response"
+        );
+        Ok(())
+    }
+
+    pub fn shutdown(&mut self) -> Result<()> {
+        ensure!(
+            matches!(self.call(Request::Shutdown)?, Response::Ok),
+            "invalid shutdown response"
+        );
+        Ok(())
+    }
 }
 
 pub struct Client(UnixStream);

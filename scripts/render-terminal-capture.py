@@ -7,6 +7,7 @@ Requires Pillow. The optional title strip belongs to the screenshot, not Forge.
 """
 from __future__ import annotations
 import argparse
+from functools import lru_cache
 import re
 import unicodedata
 from pathlib import Path
@@ -108,6 +109,21 @@ def render(source: Path, output: Path, title: str = 'Forge'):
     mono = ImageFont.truetype(FONT, 16)
     bold_font = ImageFont.truetype(FONT_BOLD, 16)
     wide_font = ImageFont.truetype(CJK, 16)
+    # DejaVu Sans Mono omits some one-cell TUI symbols (for example ⎇).
+    # Fall back within the original terminal cell, rather than drawing tofu.
+    symbols = ImageFont.truetype('/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf', 16)
+    @lru_cache(maxsize=1024)
+    def cell_font(ch, cw, is_bold):
+        primary = wide_font if cw == 2 else (bold_font if is_bold else mono)
+        if ch.isascii():
+            return primary
+        def has_glyph(font):
+            key, missing = font.getmask(ch), font.getmask(chr(0x10ffff))
+            return key.size != missing.size or bytes(key) != bytes(missing)
+        for candidate in (primary, symbols, wide_font):
+            if has_glyph(candidate):
+                return candidate
+        return primary
     for y, line in enumerate(cells):
         for x, (ch, fg, bg, is_bold, cw) in enumerate(line):
             if cw == 0: continue
@@ -115,7 +131,7 @@ def render(source: Path, output: Path, title: str = 'Forge'):
             top = PAD_Y + y*CELL_H
             if bg != BG: draw.rectangle((left, top, left+cw*CELL_W-1, top+CELL_H-1), fill=bg)
             if ch.strip():
-                font = wide_font if cw == 2 else (bold_font if is_bold else mono)
+                font = cell_font(ch, cw, is_bold)
                 draw.text((left, top+1), ch, fill=fg, font=font)
     output.parent.mkdir(parents=True, exist_ok=True)
     if output.suffix == '.webp': img.save(output, 'WEBP', quality=88, method=6)

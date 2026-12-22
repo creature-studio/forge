@@ -74,11 +74,192 @@ pub enum GitAction {
     AddWorktree(PathBuf),
     RemoveWorktree(PathBuf),
     Discard(Vec<String>),
+    RevertWorktree {
+        tracked: Vec<String>,
+        untracked: Vec<String>,
+    },
+    RevertStaged(Vec<String>),
     AbortMerge,
     AbortCherryPick,
     AbortRevert,
     ContinueCherryPick,
     ContinueRevert,
+}
+
+#[derive(Debug)]
+struct RevertStatus {
+    index: u8,
+    worktree: u8,
+    path: String,
+    original: Option<String>,
+}
+
+fn revert_error(message: impl Into<String>) -> GitWriteError {
+    GitWriteError::Command {
+        op: "revert changes",
+        code: -1,
+        stderr: message.into(),
+    }
+}
+
+async fn revert_status(repo: &Path) -> Result<Vec<RevertStatus>, GitWriteError> {
+    let output = run_git(
+        repo,
+        "status",
+        strings(&[
+            "status",
+            "--porcelain=v1",
+            "-z",
+            "--untracked-files=all",
+            "--renames",
+        ]),
+    )
+    .await?;
+    let text = std::str::from_utf8(&output.stdout)
+        .map_err(|_| revert_error("Non-UTF-8 Git paths cannot be safely reverted"))?;
+    let mut fields = text.split_terminator('\0');
+    let mut result = Vec::new();
+    while let Some(field) = fields.next() {
+        let b = field.as_bytes();
+        if b.len() < 4 || b[2] != b' ' {
+            return Err(revert_error("Unexpected Git status; refresh and retry"));
+        }
+        let original = if matches!(b[0], b'R' | b'C') || matches!(b[1], b'R' | b'C') {
+            Some(
+                fields
+                    .next()
+                    .ok_or_else(|| revert_error("Missing rename source"))?
+                    .to_owned(),
+            )
+        } else {
+            None
+        };
+        result.push(RevertStatus {
+            index: b[0],
+            worktree: b[1],
+            path: field[3..].to_owned(),
+            original,
+        });
+    }
+    Ok(result)
+}
+
+fn overlaps(a: &str, b: &str) -> bool {
+    Path::new(a).starts_with(Path::new(b)) || Path::new(b).starts_with(Path::new(a))
+}
+
+fn conflicted(s: &RevertStatus) -> bool {
+    s.index == b'U'
+        || s.worktree == b'U'
+        || matches!((s.index, s.worktree), (b'A', b'A') | (b'D', b'D'))
+}
+
+async fn revert_worktree(
+    repo: &Path,
+    tracked: Vec<String>,
+    untracked: Vec<String>,
+) -> Result<String, GitWriteError> {
+    if tracked.is_empty() && untracked.is_empty() {
+        return Err(GitWriteError::NoPaths);
+    }
+    let status = revert_status(repo).await?;
+    for path in &untracked {
+        if !status
+            .iter()
+            .any(|s| s.path == *path && s.index == b'?' && s.worktree == b'?')
+        {
+            return Err(revert_error(format!(
+                "New file status changed: {path}. Refresh and retry."
+            )));
+        }
+    }
+    for path in &tracked {
+        if !status
+            .iter()
+            .any(|s| s.path == *path && !conflicted(s) && matches!(s.worktree, b'M' | b'D' | b'T'))
+        {
+            return Err(revert_error(format!(
+                "Tracked file status changed: {path}. Refresh and retry."
+            )));
+        }
+    }
+    if !tracked.is_empty() {
+        let mut args = strings(&["--literal-pathspecs", "restore", "--worktree", "--"]);
+        args.extend(tracked.iter().cloned());
+        run_git(repo, "restore", args).await?;
+    }
+    if !untracked.is_empty() {
+        // Exact paths only; no -d, -x, double force or repository-wide clean.
+        let mut args = strings(&["--literal-pathspecs", "clean", "-f", "--"]);
+        args.extend(untracked.iter().cloned());
+        run_git(repo, "clean", args).await?;
+        if untracked
+            .iter()
+            .any(|p| repo.join(p).symlink_metadata().is_ok())
+        {
+            return Err(revert_error(
+                "Some new files could not be removed; refresh Git status",
+            ));
+        }
+    }
+    Ok(format!(
+        "Reverted {} tracked and {} new file(s); staged changes kept",
+        tracked.len(),
+        untracked.len()
+    ))
+}
+
+async fn revert_staged(repo: &Path, paths: Vec<String>) -> Result<String, GitWriteError> {
+    if paths.is_empty() {
+        return Err(GitWriteError::NoPaths);
+    }
+    let status = revert_status(repo).await?;
+    let mut restore = Vec::new();
+    for path in &paths {
+        let row = status
+            .iter()
+            .find(|s| {
+                (s.path == *path || s.original.as_deref() == Some(path.as_str()))
+                    && matches!(s.index, b'A' | b'M' | b'D' | b'R' | b'T')
+            })
+            .ok_or_else(|| {
+                revert_error(format!("Staged status changed: {path}. Refresh and retry."))
+            })?;
+        if conflicted(row) || row.worktree != b' ' {
+            return Err(revert_error(format!(
+                "Additional unstaged edits in {path}; revert those separately first."
+            )));
+        }
+        restore.push(row.path.clone());
+        if let Some(original) = &row.original {
+            restore.push(original.clone());
+        }
+    }
+    restore.sort();
+    restore.dedup();
+    for row in &status {
+        if row.worktree != b' '
+            && restore.iter().any(|p| {
+                overlaps(p, &row.path) || row.original.as_ref().is_some_and(|old| overlaps(p, old))
+            })
+        {
+            return Err(revert_error(format!(
+                "Unstaged changes overlap {}; nothing reverted.",
+                row.path
+            )));
+        }
+    }
+    let mut args = strings(&[
+        "--literal-pathspecs",
+        "restore",
+        "--source=HEAD",
+        "--staged",
+        "--worktree",
+        "--",
+    ]);
+    args.extend(restore);
+    run_git(repo, "restore", args).await?;
+    Ok(format!("Reverted {} staged file(s) to HEAD", paths.len()))
 }
 
 fn strings(args: &[&str]) -> Vec<String> {
@@ -583,6 +764,18 @@ impl CliWriteBackend {
     }
 
     pub async fn action(&self, repo: &Path, action: GitAction) -> Result<String, GitWriteError> {
+        let action = match action {
+            GitAction::Discard(tracked) => {
+                return revert_worktree(repo, tracked, Vec::new()).await;
+            }
+            GitAction::RevertWorktree { tracked, untracked } => {
+                return revert_worktree(repo, tracked, untracked).await;
+            }
+            GitAction::RevertStaged(paths) => {
+                return revert_staged(repo, paths).await;
+            }
+            other => other,
+        };
         let summary = match &action {
             GitAction::CreateBranch(name) => format!("Created branch {name}"),
             GitAction::SwitchBranch(name) => format!("Switched to branch {name}"),
@@ -613,6 +806,7 @@ impl CliWriteBackend {
             GitAction::Fetch => "Fetched all remotes".into(),
             GitAction::AddWorktree(path) => format!("Created worktree {}", path.display()),
             GitAction::RemoveWorktree(path) => format!("Removed worktree {}", path.display()),
+            GitAction::RevertWorktree { .. } | GitAction::RevertStaged(_) => unreachable!(),
             GitAction::Discard(paths) => format!(
                 "Discarded worktree changes in {} files; staged changes kept",
                 paths.len()
@@ -803,6 +997,7 @@ impl CliWriteBackend {
                     path.to_string_lossy().into(),
                 ]
             }
+            GitAction::RevertWorktree { .. } | GitAction::RevertStaged(_) => unreachable!(),
             GitAction::Discard(paths) => {
                 path_args(&paths.iter().map(Path::new).collect::<Vec<_>>())?;
                 args = strings(&["--literal-pathspecs", "restore", "--worktree", "--"]);

@@ -3,8 +3,6 @@ use super::*;
 use ratatui::{
     layout::Rect,
     style::Style,
-    text::{Line, Span},
-    widgets::{Block, Borders, Clear, Paragraph},
     Frame,
 };
 use unicode_width::UnicodeWidthStr;
@@ -97,138 +95,20 @@ pub(super) fn highlight_file_find_matches(
 }
 
 pub(super) fn draw_file_find_bar(
-    frame: &mut Frame<'_>,
-    area: Rect,
-    model: &App,
-    p: Palette,
+    frame: &mut Frame<'_>, area: Rect, model: &mut App, p: Palette,
 ) -> Rect {
-    let find = &model.preview_state.find;
-    if !find.open || area.width < 14 || area.height < 3 {
-        return Rect::default();
-    }
-    let width = area.width.min(68);
-    let height = area.height.min(4);
-    let rect = Rect::new(
-        area.right().saturating_sub(width),
-        area.y + u16::from(area.height > height),
-        width,
-        height,
-    );
-    frame.render_widget(Clear, rect);
-    let border = if find.input_active {
-        p.accent
-    } else {
-        p.border
-    };
-    frame.render_widget(
-        Block::default()
-            .title(" Find in file ")
-            .borders(Borders::ALL)
-            .border_style(Style::default().fg(border))
-            .style(Style::default().fg(p.fg).bg(p.bg)),
-        rect,
-    );
-    let inner = Rect::new(
-        rect.x + 1,
-        rect.y + 1,
-        rect.width.saturating_sub(2),
-        rect.height.saturating_sub(2),
-    );
-    let status = if let Some(error) = &find.error {
-        error.clone()
-    } else if find.pending.is_some() {
-        "Searching…".to_owned()
-    } else if find.query.is_empty() {
-        String::new()
-    } else {
-        format!(
-            "{}/{}{}",
-            find.active.map_or(0, |i| i + 1),
-            find.matches.len(),
-            if find.capped { "+" } else { "" }
-        )
-    };
-    let status_w = UnicodeWidthStr::width(status.as_str());
-    let input_w = inner.width as usize;
-    let available = input_w.saturating_sub(status_w + 2);
-    let cursor = find.cursor.min(find.query.len());
-    let prefix = &find.query[..cursor];
-    let suffix = &find.query[cursor..];
-    let visible = if find.query.is_empty() {
-        Line::from(Span::styled(" Search text", Style::default().fg(p.fg_dim)))
-    } else {
-        let mut start = 0;
-        while UnicodeWidthStr::width(&find.query[start..]) > available.saturating_sub(2)
-            && start < cursor
-        {
-            start += find.query[start..].chars().next().unwrap().len_utf8();
-        }
-        Line::from(vec![
-            Span::styled(format!(" {}", &prefix[start..]), Style::default().fg(p.fg)),
-            Span::styled(
-                if find.input_active { "▏" } else { "" },
-                Style::default().fg(p.accent),
-            ),
-            Span::styled(suffix.to_owned(), Style::default().fg(p.fg)),
-        ])
-    };
-    frame.render_widget(
-        Paragraph::new(visible),
-        Rect::new(
-            inner.x,
-            inner.y,
-            inner.width.saturating_sub(status_w as u16 + 1),
-            1,
-        ),
-    );
-    if status_w > 0 && status_w < input_w {
-        frame.render_widget(
-            Paragraph::new(status).style(Style::default().fg(if find.error.is_some() {
-                p.warning
-            } else {
-                p.fg_dim
-            })),
-            Rect::new(
-                inner.right().saturating_sub(status_w as u16),
-                inner.y,
-                status_w as u16,
-                1,
-            ),
-        );
-    }
-    if inner.height > 1 {
-        let toggle = |active: bool| {
-            Style::default()
-                .fg(if active { p.on_accent } else { p.fg_dim })
-                .bg(if active { p.accent } else { p.bg })
-        };
-        let controls = Line::from(vec![
-            Span::raw(" "),
-            Span::styled(" Aa ", toggle(find.match_case)),
-            Span::raw(" "),
-            Span::styled(" W ", toggle(find.whole_word)),
-            Span::raw(" "),
-            Span::styled(" .* ", toggle(find.regex)),
-        ]);
-        frame.render_widget(
-            Paragraph::new(controls),
-            Rect::new(inner.x, inner.y + 1, inner.width, 1),
-        );
-        let actions = "↑Prev  ↓Next  ×";
-        let actions_w = UnicodeWidthStr::width(actions) as u16;
-        if inner.width >= 34 {
-            frame.render_widget(
-                Paragraph::new(actions).style(Style::default().fg(p.accent)),
-                Rect::new(
-                    inner.right().saturating_sub(actions_w),
-                    inner.y + 1,
-                    actions_w,
-                    1,
-                ),
-            );
-        }
-    }
-    rect
+    use crate::find_bar::{Field, Panel};
+    let f = &mut model.preview_state.find;
+    f.bar = if f.open {
+        crate::find_bar::draw(frame, area, Panel {
+            query: Field { text: &f.query, caret: f.cursor, selection: f.selection() },
+            replacement: None, replace_focused: false, focused: f.input_active,
+            match_case: f.match_case, whole_word: f.whole_word, regex: f.regex,
+            error: f.error.as_deref(), pending: f.pending.is_some(),
+            current: f.active, count: f.matches.len(), capped: f.capped,
+        }, p)
+    } else { Default::default() };
+    f.bar.rect
 }
 
 #[cfg(test)]
@@ -236,6 +116,28 @@ mod tests {
     use super::*;
     use forge_ui::{PreviewView, TextLang};
     use ratatui::{backend::TestBackend, Terminal};
+
+    #[tokio::test]
+    async fn selected_preview_query_uses_visible_selection_colors() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut app = create_workspace_at(ColorMode::Ansi16, dir.path().to_owned());
+        app.preview_state.find.open = true;
+        app.preview_state.find.input_active = true;
+        app.preview_state.find.query = "a中文z".into();
+        app.preview_state.find.cursor = 7;
+        app.preview_state.find.anchor = Some(1);
+        let p = crate::view::workspace_palette();
+        let mut terminal = Terminal::new(TestBackend::new(70, 5)).unwrap();
+        terminal.draw(|frame| {
+            let area = frame.area();
+            draw_file_find_bar(frame, area, &mut app, p);
+        }).unwrap();
+        let buffer = terminal.backend().buffer();
+        for c in ["中", "文"] {
+            assert!(buffer.content().iter().any(|cell| cell.symbol() == c && cell.bg == p.selection));
+        }
+        assert!(buffer.content().iter().any(|cell| cell.symbol() == "z" && cell.bg != p.selection));
+    }
 
     #[tokio::test]
     async fn find_highlights_match_after_cjk_wrap_without_coloring_gutter() {

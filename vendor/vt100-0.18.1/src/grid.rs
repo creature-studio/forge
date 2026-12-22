@@ -900,8 +900,23 @@ impl Grid {
     }
 
     pub fn col_tab(&mut self) {
-        self.pos.col -= self.pos.col % 8;
-        self.pos.col = self.pos.col.saturating_add(8);
+        self.col_tabs(1);
+    }
+
+    /// The parser uses the conventional eight-column tab stops.
+    pub fn col_tabs(&mut self, count: u16) {
+        self.col_clamp();
+        let stop = (self.pos.col / 8).saturating_add(count);
+        self.col_set(stop.saturating_mul(8));
+    }
+
+    pub fn col_back_tabs(&mut self, count: u16) {
+        self.col_clamp();
+        let stop = self.pos.col.saturating_sub(1) / 8;
+        self.col_set(stop.saturating_sub(count.saturating_sub(1)) * 8);
+    }
+
+    pub fn cancel_pending_wrap(&mut self) {
         self.col_clamp();
     }
 

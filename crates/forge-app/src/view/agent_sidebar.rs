@@ -65,14 +65,6 @@ pub(super) fn draw_agent_sidebar(frame: &mut Frame<'_>, area: Rect, model: &mut 
         .bg(super::mix_surface(p.bg, p.accent, 36))
         .add_modifier(Modifier::BOLD);
     let button_hover = normal.fg(p.fg).bg(super::mix_surface(p.bg, p.accent, 48));
-    let close_button_style = Style::default()
-        .fg(p.error)
-        .bg(super::mix_surface(p.bg, p.error, 18))
-        .add_modifier(Modifier::BOLD);
-    let close_button_hover = Style::default()
-        .fg(p.error)
-        .bg(super::mix_surface(p.bg, p.error, 36))
-        .add_modifier(Modifier::BOLD);
     let count = model.agent_session_ids().len();
     let row = |y: u16| Rect::new(body.x, body.y + y, body.width, 1);
     let mut y = 0u16;
@@ -728,6 +720,17 @@ pub(super) fn draw_agent_sidebar(frame: &mut Frame<'_>, area: Rect, model: &mut 
                 unreachable!();
             };
             let r = Rect::new(full.right().saturating_sub(3), full.y, 3, 1);
+            // Keep the close affordance in the row's visual family. Only
+            // the actual button hover uses the destructive action color.
+            let row_bg = style.bg.unwrap_or(p.bg);
+            let close_button_style = style
+                .fg(p.fg)
+                .bg(row_bg)
+                .remove_modifier(Modifier::UNDERLINED | Modifier::BOLD);
+            let close_button_hover = close_button_style
+                .fg(p.error)
+                .bg(super::mix_surface(row_bg, p.error, 18))
+                .add_modifier(Modifier::BOLD);
             model.agent_hits.draw_text(
                 frame,
                 r,

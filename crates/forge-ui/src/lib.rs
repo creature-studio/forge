@@ -8,6 +8,8 @@ pub mod interactive;
 pub use interactive::{HoverTargets, Link};
 mod tooltip;
 pub use tooltip::{Tooltip, TooltipPlacement};
+mod toast;
+pub use toast::{ToastAction, ToastLevel, ToastStack};
 mod context_menu;
 mod file_list;
 mod graph;
@@ -41,7 +43,7 @@ pub use icons::{
 pub use list_viewport::ListViewport;
 pub use markdown::{wrap_line as wrap_text_line, MarkdownPreview};
 pub use preview_pane::{
-    diff_render_hunk_start, draw_preview, highlight_code_lines, preview_line_count, scroll_to_hunk,
+    diff_render_hunk_start, draw_preview, highlight_code_lines, preview_line_count, scroll_to_hunk, source_gutter_spans,
     PreviewView, SplitRowsCache, TextLang, TextRowsCache,
 };
 pub use scrollbar::{HorizontalScrollbar, ScrollbarDrag, VerticalScrollbar};
@@ -110,6 +112,8 @@ pub struct PaneLayout {
     pub markdown_code_tab: Rect,
     /// Clickable Open file action in the Git Diff header.
     pub open_file_tab: Rect,
+    /// Editable text preview action.
+    pub edit_file_tab: Rect,
     /// Visible contextual Agent action in the Diff heading.
     pub explain_diff_tab: Rect,
     /// Hover action on a rendered hunk heading (not on source code).

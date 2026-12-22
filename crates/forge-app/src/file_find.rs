@@ -2,10 +2,13 @@
 //! The scanner reads bounded buffers and keeps match coordinates, not file text.
 use super::*;
 use std::io::{BufRead, BufReader};
+use std::ops::Range;
+use unicode_segmentation::UnicodeSegmentation;
 
 const MAX_MATCHES: usize = 20_000;
 const MAX_SCAN_BYTES: u64 = 128 * 1024 * 1024;
 const MAX_LINE_BYTES: usize = 1024 * 1024;
+const MAX_QUERY_BYTES: usize = 180;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) struct FileMatch {
@@ -17,10 +20,12 @@ pub(super) struct FileMatch {
 #[derive(Default)]
 pub(super) struct FileFindState {
     pub open: bool,
+    pub(super) bar: find_bar::Geometry,
     pub input_active: bool,
     pub path: PathBuf,
     pub query: String,
     pub cursor: usize, // UTF-8 byte index at a character boundary
+    pub(super) anchor: Option<usize>,
     pub match_case: bool,
     pub whole_word: bool,
     pub regex: bool,
@@ -30,6 +35,66 @@ pub(super) struct FileFindState {
     pub capped: bool,
     pub error: Option<String>,
     pub jump_target: Option<usize>,
+}
+
+impl FileFindState {
+    pub(super) fn selection(&self) -> Option<Range<usize>> {
+        let anchor = self.anchor?;
+        (anchor != self.cursor).then(|| anchor.min(self.cursor)..anchor.max(self.cursor))
+    }
+
+    fn select_all(&mut self) {
+        self.cursor = self.query.len();
+        self.anchor = (!self.query.is_empty()).then_some(0);
+    }
+
+    fn previous(&self) -> usize {
+        self.query.grapheme_indices(true)
+            .take_while(|(at, _)| *at < self.cursor)
+            .last().map_or(0, |(at, _)| at)
+    }
+
+    fn next(&self) -> usize {
+        self.query.grapheme_indices(true)
+            .find_map(|(at, _)| (at > self.cursor).then_some(at))
+            .unwrap_or(self.query.len())
+    }
+
+    pub(super) fn move_to(&mut self, position: usize, selecting: bool) {
+        if selecting {
+            self.anchor.get_or_insert(self.cursor);
+        } else {
+            self.anchor = None;
+        }
+        self.cursor = position;
+    }
+
+    fn replace_range(&mut self, range: Range<usize>, text: &str) -> bool {
+        let changed = self.query[range.clone()] != *text;
+        self.cursor = range.start + text.len();
+        self.query.replace_range(range, text);
+        self.anchor = None;
+        changed
+    }
+
+    fn insert_text(&mut self, text: &str) -> bool {
+        let range = self.selection().unwrap_or(self.cursor..self.cursor);
+        let available = MAX_QUERY_BYTES.saturating_sub(self.query.len() - range.len());
+        let mut value = String::new();
+        for ch in text.chars().filter(|ch| !ch.is_control()) {
+            if value.len() + ch.len_utf8() > available { break; }
+            value.push(ch);
+        }
+        if value.is_empty() { return false; }
+        self.replace_range(range, &value)
+    }
+
+    fn delete(&mut self, backward: bool) -> bool {
+        let range = self.selection().unwrap_or_else(|| {
+            if backward { self.previous()..self.cursor } else { self.cursor..self.next() }
+        });
+        self.replace_range(range, "")
+    }
 }
 
 pub(super) struct FindScan {
@@ -43,19 +108,10 @@ fn compile_pattern(
     whole_word: bool,
     regex: bool,
 ) -> Result<regex::Regex, String> {
-    let body = if regex {
-        query.to_owned()
-    } else {
-        regex::escape(query)
-    };
-    let pattern = if whole_word {
-        format!(r"\b(?:{body})\b")
-    } else {
-        body
-    };
-    regex::RegexBuilder::new(&pattern)
-        .case_insensitive(!match_case)
-        .build()
+    // Share query semantics with workspace content and live-editor find,
+    // but use the raw iterator below: this scanner has its own larger,
+    // file-local result budget and must not inherit an excerpt's line cap.
+    forge_fs::workspace::ContentMatcher::compile_regex(query, match_case, whole_word, regex)
         .map_err(|e| format!("Invalid expression: {e}"))
 }
 
@@ -146,7 +202,7 @@ impl App {
         }
         self.preview_state.find.open = true;
         self.focus_find_input();
-        self.preview_state.find.cursor = self.preview_state.find.query.len();
+        self.preview_state.find.select_all();
         if !self.preview_state.find.query.is_empty() && self.preview_state.find.matches.is_empty() {
             self.start_file_find();
         }
@@ -315,6 +371,27 @@ impl App {
         }
     }
 
+    pub(super) fn apply_preview_find_action(&mut self, action: crate::find_bar::Action) {
+        use crate::find_bar::Action;
+        match action {
+            Action::Close => self.close_file_find(),
+            Action::Next => self.navigate_file_find(true),
+            Action::Previous => self.navigate_file_find(false),
+            Action::Case | Action::Word | Action::Regex => {
+                let f = &mut self.preview_state.find;
+                let flag = match action {
+                    Action::Case => &mut f.match_case,
+                    Action::Word => &mut f.whole_word,
+                    _ => &mut f.regex,
+                };
+                *flag = !*flag;
+                self.start_file_find();
+            }
+            // Read-only previews never advertise a replacement field or mutate the source.
+            Action::Replace | Action::ReplaceAll => {}
+        }
+    }
+
     pub(super) fn handle_file_find_key(&mut self, key: KeyEvent) {
         if key
             .modifiers
@@ -325,91 +402,67 @@ impl App {
             self.open_tools(tools::PanelKind::Content);
             return;
         }
-        if matches!(key.code, KeyCode::Esc) {
-            self.close_file_find();
+        if let Some(action) = crate::find_bar::Action::from_key(key, false, false) {
+            self.apply_preview_find_action(action);
             return;
         }
         if matches!(key.code, KeyCode::Tab) {
             self.blur_find_input();
             return;
         }
-        if matches!(key.code, KeyCode::F(3)) {
-            self.navigate_file_find(!key.modifiers.contains(KeyModifiers::SHIFT));
-            return;
-        }
-        if matches!(key.code, KeyCode::Enter) {
-            self.navigate_file_find(!key.modifiers.contains(KeyModifiers::SHIFT));
-            return;
-        }
-        if key.modifiers.contains(KeyModifiers::ALT) {
-            match key.code {
-                KeyCode::Char('c' | 'C') => {
-                    self.preview_state.find.match_case = !self.preview_state.find.match_case
+        if key.modifiers.contains(KeyModifiers::ALT) { return; }
+        let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+        let shift = key.modifiers.contains(KeyModifiers::SHIFT);
+        if ctrl && matches!(key.code, KeyCode::Char('c' | 'C' | 'x' | 'X')) {
+            if let Some(range) = self.preview_state.find.selection() {
+                let selected = self.preview_state.find.query[range.clone()].to_owned();
+                self.editing.copy_field_text(selected);
+                if matches!(key.code, KeyCode::Char('x' | 'X'))
+                    && self.preview_state.find.replace_range(range, "") {
+                    self.start_file_find();
                 }
-                KeyCode::Char('w' | 'W') => {
-                    self.preview_state.find.whole_word = !self.preview_state.find.whole_word
-                }
-                KeyCode::Char('r' | 'R') => {
-                    self.preview_state.find.regex = !self.preview_state.find.regex
-                }
-                _ => return,
             }
-            self.start_file_find();
+            return;
+        }
+        if ctrl && matches!(key.code, KeyCode::Char('v' | 'V')) {
+            let text = self.editing.paste_field_text();
+            self.handle_file_find_paste(&text);
             return;
         }
         let find = &mut self.preview_state.find;
         let changed = match key.code {
-            KeyCode::Char('a') if key.modifiers.contains(KeyModifiers::CONTROL) => {
-                find.query.clear();
-                find.cursor = 0;
-                true
+            KeyCode::Char('a' | 'A' | 'f' | 'F') if ctrl => {
+                find.select_all();
+                false
             }
             KeyCode::Char(c)
-                if key.modifiers.is_empty() || key.modifiers == KeyModifiers::SHIFT =>
+                if !c.is_control() && (key.modifiers.is_empty() || key.modifiers == KeyModifiers::SHIFT) =>
             {
-                if find.query.len() > 180 {
-                    return;
-                }
-                find.query.insert(find.cursor, c);
-                find.cursor += c.len_utf8();
-                true
+                let mut bytes = [0; 4];
+                find.insert_text(c.encode_utf8(&mut bytes))
             }
-            KeyCode::Backspace if find.cursor > 0 => {
-                let prev = find.query[..find.cursor]
-                    .char_indices()
-                    .last()
-                    .map(|(i, _)| i)
-                    .unwrap_or(0);
-                find.query.drain(prev..find.cursor);
-                find.cursor = prev;
-                true
-            }
-            KeyCode::Delete if find.cursor < find.query.len() => {
-                let next =
-                    find.cursor + find.query[find.cursor..].chars().next().unwrap().len_utf8();
-                find.query.drain(find.cursor..next);
-                true
-            }
+            KeyCode::Backspace => find.delete(true),
+            KeyCode::Delete => find.delete(false),
             KeyCode::Left => {
-                find.cursor = find.query[..find.cursor]
-                    .char_indices()
-                    .last()
-                    .map(|(i, _)| i)
-                    .unwrap_or(0);
+                let at = if shift { find.previous() } else {
+                    find.selection().map_or_else(|| find.previous(), |range| range.start)
+                };
+                find.move_to(at, shift);
                 false
             }
             KeyCode::Right => {
-                if find.cursor < find.query.len() {
-                    find.cursor += find.query[find.cursor..].chars().next().unwrap().len_utf8();
-                }
+                let at = if shift { find.next() } else {
+                    find.selection().map_or_else(|| find.next(), |range| range.end)
+                };
+                find.move_to(at, shift);
                 false
             }
             KeyCode::Home => {
-                find.cursor = 0;
+                find.move_to(0, shift);
                 false
             }
             KeyCode::End => {
-                find.cursor = find.query.len();
+                find.move_to(find.query.len(), shift);
                 false
             }
             _ => false,
@@ -423,17 +476,7 @@ impl App {
         if !self.preview_state.find.open || !self.preview_state.find.input_active {
             return;
         }
-        let find = &mut self.preview_state.find;
-        let mut changed = false;
-        for c in text.chars().filter(|c| !c.is_control()) {
-            if find.query.len() > 180 {
-                break;
-            }
-            find.query.insert(find.cursor, c);
-            find.cursor += c.len_utf8();
-            changed = true;
-        }
-        if changed {
+        if self.preview_state.find.insert_text(text) {
             self.start_file_find();
         }
     }
@@ -477,6 +520,82 @@ mod tests {
         let regex = compile_pattern(r"code=\d{2}", true, false, true).unwrap();
         assert_eq!(scan_file(&path, &regex).unwrap().matches.len(), 1);
         assert!(compile_pattern("[", true, false, true).is_err());
+    }
+
+    #[test]
+    fn whole_word_preview_matches_punctuation_unicode_and_zero_width() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("large-readonly.txt");
+        std::fs::write(
+            &path,
+            format!("C++ C++x xC++ C++。\n汉字 汉字甲 甲汉字\n\n{}\n", "C++ ".repeat(600)),
+        ).unwrap();
+        let literal = compile_pattern("C++", true, true, false).unwrap();
+        let found = scan_file(&path, &literal).unwrap();
+        // Workspace content excerpts cap ranges per line, but preview
+        // allows up to 20,000 coordinates across the source file.
+        assert_eq!(found.matches.len(), 602);
+        assert_eq!((found.matches[0].line, found.matches[0].start, found.matches[0].end), (1, 0, 3));
+        assert_eq!((found.matches[1].line, found.matches[1].start, found.matches[1].end), (1, 14, 17));
+        assert_eq!(found.matches.iter().filter(|m| m.line == 4).count(), 600);
+        let unicode = scan_file(&path, &compile_pattern("汉字", true, true, false).unwrap()).unwrap();
+        assert_eq!(unicode.matches.len(), 1);
+        assert_eq!((unicode.matches[0].line, unicode.matches[0].start, unicode.matches[0].end), (2, 0, "汉字".len()));
+        let zero = scan_file(&path, &compile_pattern("^$", true, true, true).unwrap()).unwrap();
+        assert_eq!(zero.matches, vec![FileMatch { line: 3, start: 0, end: 0 }]);
+    }
+
+    #[tokio::test]
+    async fn selecting_preview_query_preserves_hits_and_paste_replaces_unicode_selection() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("find.log");
+        std::fs::write(&file, "中文e\u{301}末尾").unwrap();
+        let mut app = create_workspace_at(ColorMode::Ansi16, dir.path().to_owned());
+        ready_file(&mut app, &file).await;
+        app.open_file_find();
+        app.preview_state.find.query = "中文e\u{301}".into();
+        app.preview_state.find.cursor = app.preview_state.find.query.len();
+        let hits = vec![FileMatch { line: 1, start: 0, end: 9 }];
+        app.preview_state.find.matches = hits.clone();
+        app.preview_state.find.active = Some(0);
+        app.handle_file_find_key(KeyEvent::new(KeyCode::Char('a'), KeyModifiers::CONTROL));
+        assert_eq!(app.preview_state.find.query, "中文e\u{301}");
+        assert_eq!(app.preview_state.find.selection(), Some(0..9));
+        assert_eq!(app.preview_state.find.matches, hits);
+        assert_eq!(app.preview_state.find.active, Some(0));
+        assert!(app.preview_state.find.pending.is_none());
+
+        app.handle_file_find_key(KeyEvent::new(KeyCode::Right, KeyModifiers::NONE));
+        assert_eq!(app.preview_state.find.selection(), None);
+        app.handle_file_find_key(KeyEvent::new(KeyCode::Left, KeyModifiers::SHIFT));
+        assert_eq!(app.preview_state.find.selection(), Some(6..9));
+        app.handle_file_find_paste("新\r\n");
+        assert_eq!(app.preview_state.find.query, "中文新");
+        assert_eq!(app.preview_state.find.cursor, 9);
+        assert!(app.preview_state.find.pending.is_some());
+        assert!(app.preview_state.find.selection().is_none());
+
+        // Closing/reopening retains the previous completed search and selects
+        // the existing query for replacement instead of clearing it.
+        app.close_file_find();
+        app.preview_state.find.matches = hits.clone();
+        app.preview_state.find.active = Some(0);
+        app.open_file_find();
+        assert_eq!(app.preview_state.find.selection(), Some(0..9));
+        assert_eq!(app.preview_state.find.matches, hits);
+        assert!(app.preview_state.find.pending.is_none());
+        app.handle_file_find_key(KeyEvent::new(KeyCode::Char('v'), KeyModifiers::CONTROL));
+        // An empty clipboard is harmless; explicit paste below tests budget.
+        app.preview_state.find.select_all();
+        app.handle_file_find_paste(&"界".repeat(100));
+        assert_eq!(app.preview_state.find.query.len(), MAX_QUERY_BYTES);
+        app.handle_file_find_key(KeyEvent::new(KeyCode::Char('x'), KeyModifiers::NONE));
+        assert_eq!(app.preview_state.find.query.len(), MAX_QUERY_BYTES);
+        app.handle_file_find_key(KeyEvent::new(KeyCode::Char('a'), KeyModifiers::CONTROL));
+        app.handle_file_find_key(KeyEvent::new(KeyCode::Char('x'), KeyModifiers::CONTROL));
+        assert!(app.preview_state.find.query.is_empty());
+        app.handle_file_find_key(KeyEvent::new(KeyCode::Char('v'), KeyModifiers::CONTROL));
+        assert_eq!(app.preview_state.find.query, "界".repeat(60));
     }
 
     async fn ready_file(app: &mut App, path: &Path) {
@@ -608,7 +727,8 @@ mod tests {
     async fn find_shortcuts_leave_workspace_search_and_preview_scroll_accessible() {
         let dir = tempfile::tempdir().unwrap();
         let file = dir.path().join("sample.log");
-        std::fs::write(&file, "hello\nHELLO\n").unwrap();
+        // Large files retain the paged read-only viewer and its search.
+        std::fs::write(&file, "hello\nHELLO\n".repeat(200_000)).unwrap();
         let mut app = create_workspace_at(ColorMode::Ansi16, dir.path().to_owned());
         ready_file(&mut app, &file).await;
         app.session.focus = PaneFocus::Preview;

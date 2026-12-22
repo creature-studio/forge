@@ -14,6 +14,7 @@ mod actions;
 mod agent_profiles;
 mod controls;
 mod path_picker;
+mod search_input;
 #[cfg(test)]
 mod tests;
 
@@ -95,6 +96,8 @@ impl Marks {
 struct SearchSession {
     content: String,
     regex: bool,
+    match_case: bool,
+    whole_word: bool,
 }
 
 #[derive(Default)]
@@ -104,6 +107,10 @@ pub(super) struct ToolsState {
     pending_context: Option<JobHandle<Result<forge_fs::workspace::ContentContext>>>,
     context_cancel: Option<Arc<AtomicBool>>,
     pub panel: Option<Panel>,
+    // A search opened from a document owns input above the live editor;
+    // dismissing it must not move the editor's caret or change its focus.
+    search_overlays: Arc<HashMap<PathBuf, String>>,
+    pub(super) editor_quick_open: bool,
     history_parents: Vec<Panel>,
     search_sessions: HashMap<PathBuf, SearchSession>,
     pub pending_read: Option<JobHandle<Result<ReadReply>>>,
@@ -339,6 +346,7 @@ pub(super) enum PromptAction {
         root: PathBuf,
         id: u64,
     },
+    BindGroupContext { root: PathBuf, id: u64 },
     CreateSessionGroup,
 }
 
@@ -387,6 +395,7 @@ pub(super) enum RowValue {
     AgentProfile(String),
     Command(Command),
     File(PathBuf, usize),
+    Content(Arc<forge_fs::workspace::SearchHit>),
     Git(GitItem),
     Workspace(PathBuf),
     Session(u64),
@@ -395,6 +404,15 @@ pub(super) enum RowValue {
     BrowsePath(PathBuf),
     SelectPath(PathBuf),
     Line(usize),
+}
+impl RowValue {
+    pub(super) fn file_target(&self) -> Option<(&Path, usize)> {
+        match self {
+            Self::File(path, line) => Some((path.as_path(), *line)),
+            Self::Content(hit) => Some((hit.path.as_path(), hit.line)),
+            _ => None,
+        }
+    }
 }
 #[derive(Clone)]
 pub(super) struct ToolRow {
@@ -430,7 +448,7 @@ fn search_row(root: &Path, hit: forge_fs::workspace::SearchHit) -> ToolRow {
                 }
             )
         },
-        value: RowValue::File(hit.path, hit.line),
+        value: if hit.content { RowValue::Content(Arc::new(hit)) } else { RowValue::File(hit.path, hit.line) },
     }
 }
 
@@ -549,6 +567,13 @@ pub(super) struct Panel {
     pub detail: String,
     pub message: String,
     pub regex: bool,
+    pub match_case: bool,
+    pub whole_word: bool,
+    pub matcher: Option<Arc<forge_fs::workspace::ContentMatcher>>,
+    // Replaced on every input generation; an obsolete worker cannot publish
+    // its matcher into the new query. Compilation is off the input/UI thread.
+    pending_matcher: Option<Arc<std::sync::OnceLock<Arc<forge_fs::workspace::ContentMatcher>>>>,
+    query_anchor: Option<usize>, // codepoints, like tui-input's cursor
     pub area: ratatui::layout::Rect,
     pub list_area: ratatui::layout::Rect,
     /// Form button hit regions are updated only by the shared renderer.
@@ -736,16 +761,13 @@ impl Panel {
         let selected = self
             .rows
             .get(self.selected)
-            .and_then(|row| match &row.value {
-                RowValue::File(path, line) => Some((path.clone(), *line)),
-                _ => None,
-            });
+            .and_then(|row| row.value.file_target().map(|(path, line)| (path.to_owned(), line)));
         self.rows = rows;
         self.last_click = None; // reordering invalidates a prior row-position click
         self.selected = selected
             .and_then(|(path, line)| {
                 self.rows.iter().position(
-                    |row| matches!(&row.value, RowValue::File(p, l) if p == &path && *l == line),
+                    |row| row.value.file_target() == Some((path.as_path(), line)),
                 )
             })
             .unwrap_or(self.selected)
@@ -803,6 +825,11 @@ impl Panel {
             detail: String::new(),
             message: String::new(),
             regex: false,
+            match_case: false,
+            whole_word: false,
+            matcher: None,
+            pending_matcher: None,
+            query_anchor: None,
             area: Default::default(),
             list_area: Default::default(),
             form_cancel: Default::default(),
@@ -1213,6 +1240,8 @@ impl App {
         if matches!(panel.kind, PanelKind::Content) {
             session.content = panel.input.value().to_owned();
             session.regex = panel.regex;
+            session.match_case = panel.match_case;
+            session.whole_word = panel.whole_word;
         }
     }
 
@@ -1222,6 +1251,8 @@ impl App {
         self.cancel_tool_read();
         self.cancel_file_index();
         self.tools.panel = None;
+        self.tools.search_overlays = Arc::default();
+        self.tools.editor_quick_open = false;
         self.tools.history_parents.clear();
     }
 
@@ -1267,7 +1298,7 @@ impl App {
     }
 
     pub(super) fn open_command_menu(&mut self, menu: CommandMenu) {
-        if self.modal_open() || self.write_busy() {
+        if self.navigation_modal_open() || self.navigation_busy() {
             return;
         }
         self.open_tools(PanelKind::Commands);
@@ -1279,6 +1310,7 @@ impl App {
     }
 
     pub(super) fn open_tools(&mut self, kind: PanelKind) {
+        self.tools.editor_quick_open = false;
         self.cancel_pointer_capture();
         self.cancel_tab_drag();
         self.remember_search_panel();
@@ -1288,7 +1320,7 @@ impl App {
         self.session.context_menu = None;
         let title = match &kind {
             PanelKind::Commands => "Commands",
-            PanelKind::Files => "Find file · fuzzy name",
+            PanelKind::Files => "Find file · name or path",
             PanelKind::Content => "Search contents",
             PanelKind::Filters => "File filters",
             PanelKind::Settings => "Settings",
@@ -1322,17 +1354,17 @@ impl App {
             if matches!(panel.kind, PanelKind::Content) {
                 panel.input = tui_input::Input::new(previous.content.clone());
                 panel.regex = previous.regex;
-                panel.title = format!(
-                    "Search contents · {}",
-                    if panel.regex { "regex" } else { "literal" }
-                );
+                panel.match_case = previous.match_case;
+                panel.whole_word = previous.whole_word;
             }
         }
         if matches!(panel.kind, PanelKind::Content) {
-            panel.detail = "Type code to search · Alt-R toggle regex · Enter jump · results limited to 2,000, text files ≤ 2 MiB".into();
-        }
+            panel.update_search_title();
+            panel.detail = "Alt+C Match Case · Alt+W Whole Word · Alt+R Regex · Enter jump · max 2,000 matching lines / 2 MiB per file".into();
+            self.tools.search_overlays = Arc::new(self.editing.workspace_search_overlays(self.files.root()));
+        } else { self.tools.search_overlays = Arc::default(); }
         if matches!(panel.kind, PanelKind::Files) {
-            panel.detail = "Type a few filename characters · Enter reveal file · Ctrl-E Edit text · E External editor · best 2,000 matching files".into();
+            panel.detail = "Type a filename or path · separate fragments with spaces · Enter open · empty: open files first · best 2,000 files".into();
         }
         self.tools.panel = Some(panel);
         self.reload_tools();
@@ -1375,6 +1407,7 @@ impl App {
         let kind = panel.kind.clone();
         let query = panel.input.value().to_owned();
         let regex = panel.regex;
+        let (match_case, whole_word) = (panel.match_case, panel.whole_word);
         if matches!(kind, PanelKind::Sessions) {
             let query = query.to_lowercase();
             let mut sessions: Vec<_> = self
@@ -1871,8 +1904,32 @@ impl App {
                 .unwrap_or_else(|| self.files.root().to_path_buf())
         };
         let git = self.services.git;
-        let options = self.search_options(matches!(kind, PanelKind::Content), regex);
+        let mut options = self.search_options(matches!(kind, PanelKind::Content), regex);
+        options.match_case = match_case;
+        options.whole_word = whole_word;
         self.cancel_tool_read();
+        let mut matcher_slot = None;
+        if matches!(kind, PanelKind::Content) {
+            self.clear_search_context();
+            let panel = self.tools.panel.as_mut().unwrap();
+            panel.matcher = None;
+            panel.pending_matcher = None;
+            if query.is_empty() {
+                panel.message = "Type text to search this workspace".into();
+                panel.detail = "Alt+C Match Case · Alt+W Whole Word · Alt+R Regex · max 2,000 matching lines / 2 MiB per file".into();
+                return;
+            }
+            let slot = Arc::new(std::sync::OnceLock::new());
+            panel.pending_matcher = Some(slot.clone());
+            matcher_slot = Some(slot);
+        }
+        let overlays = self.tools.search_overlays.clone();
+        let preferred = if matches!(kind, PanelKind::Files) && query.trim().is_empty() {
+            self.active_editor_path().map(Path::to_owned).into_iter()
+                .chain(self.workspace_tabs.tabs().iter().rev().filter_map(|t| match &t.content {
+                    crate::workspace_tabs::TabContent::File(path) => Some(path.clone()), _ => None
+                })).collect::<Vec<_>>()
+        } else { Vec::new() };
         let generation = self.tools.search_generation;
         let index = if matches!(kind, PanelKind::Files) {
             if let Some(index) = self
@@ -1935,7 +1992,7 @@ impl App {
                 // changes, so only the most recent non-empty query reaches a worker.
                 // Empty queries render immediately (including the initial file list).
                 if !query.is_empty() {
-                    tokio::time::sleep(Duration::from_millis(150)).await;
+                    tokio::time::sleep(Duration::from_millis(if index.is_some() { 20 } else { 100 })).await;
                 }
                 let search_root=root.clone();
                 let index_detail = index.as_ref().map(|index| {
@@ -1945,9 +2002,12 @@ impl App {
                     detail
                 }).unwrap_or_default();
                 let hits = tokio::task::spawn_blocking(move || {
-                    if let Some(index) = index { return Ok(index.query(&query, &cancel)); }
+                    if let Some(index) = index { return Ok(index.query_with_preferred(&query, &preferred, &cancel)); }
+                    let matcher = Arc::new(forge_fs::workspace::ContentMatcher::with_options(&query, &options).map_err(|e|
+                        anyhow::anyhow!("Invalid expression: {}", e.to_string().lines().last().unwrap_or("invalid pattern")))?);
+                    if let Some(slot) = matcher_slot { let _ = slot.set(matcher.clone()); }
                     let mut_count = std::sync::atomic::AtomicUsize::new(0);
-                    forge_fs::workspace::search_stream(&search_root, &query, &options, &cancel, |hit| {
+                    forge_fs::workspace::search_stream_with_matcher(&search_root, &options, &overlays, &cancel, &matcher, |hit| {
                         let _ = hit_tx.try_send((generation, hit.clone()));
                         if mut_count.fetch_add(1, Ordering::Relaxed).is_multiple_of(64) { wake.notify_one(); }
                     })
@@ -1956,7 +2016,9 @@ impl App {
                 let detail = if matches!(kind, PanelKind::Files) {
                     format!("{count} matching files · Enter open · max 2,000 results{index_detail}")
                 } else {
-                    format!("{count} matches · Enter jump · Alt-R regex · max 2,000 results / 2 MiB per file{index_detail}")
+                    let file_count = hits.iter().map(|h| &h.path).collect::<HashSet<_>>().len();
+                    let cap = if count == 2000 { " · limit reached; narrow your query" } else { "" };
+                    format!("{count} matching lines in {file_count} files{cap} · max 2,000 lines / 2 MiB per file{index_detail}")
                 };
                 Ok(ReadReply { generation: Some(generation), history_has_older: false,
                     rows: hits.into_iter().map(|h| search_row(&root, h)).collect(), detail })
@@ -2006,11 +2068,13 @@ impl App {
     }
 
     pub(super) fn request_exit(&mut self) {
+        if !self.request_editor_exit() { return; }
         if self.write_busy() {
             return;
         }
         self.cancel_pointer_capture();
         if self.config.confirm_exit {
+            if self.editing.in_preview { self.session.focus = PaneFocus::List; }
             let (keep, stop) = self
                 .terminals
                 .active
@@ -2057,8 +2121,8 @@ impl App {
             Operation::CloseSession(_) | Operation::CloseRetainedSession { .. }
         ) {
             "Close session"
-        } else if matches!(&operation, Operation::Git(GitAction::Discard(_))) {
-            "Discard changes"
+        } else if matches!(&operation, Operation::Git(GitAction::Discard(_) | GitAction::RevertWorktree { .. } | GitAction::RevertStaged(_))) {
+            "Revert changes"
         } else if matches!(&operation, Operation::Files(FileOperation::Trash(_))) {
             "Move to trash"
         } else if matches!(&operation, Operation::Files(FileOperation::Delete(_))) {
@@ -2077,6 +2141,7 @@ impl App {
 
     pub(super) fn poll_tools(&mut self) {
         self.poll_path_picker();
+        if let Some(panel) = self.tools.panel.as_mut() { panel.adopt_search_matcher(); }
         self.request_search_context();
         if let Some((_, result)) =
             pending_request::take_ready(&mut self.tools.pending_context, JobHandle::try_join)
@@ -2122,6 +2187,8 @@ impl App {
                 .collect();
             if !rows.is_empty() {
                 if let Some(panel) = &mut self.tools.panel {
+                    // The worker may publish after this poll tick began.
+                    panel.adopt_search_matcher();
                     if !self.tools.streamed {
                         panel.replace_rows(rows);
                         if matches!(panel.kind, PanelKind::Content)
@@ -2151,6 +2218,7 @@ impl App {
                             .generation
                             .is_none_or(|g| g == self.tools.search_generation) =>
                     {
+                        panel.adopt_search_matcher();
                         panel.history_has_older = reply.history_has_older;
                         let first_load = panel.rows.is_empty();
                         panel.replace_rows(reply.rows);
@@ -2188,7 +2256,7 @@ impl App {
                             );
                         }
                         panel.message = if matches!(panel.kind, PanelKind::Git(GitQuery::Sync)) {
-                            "Tracking details below · P Push / Publish".into()
+                            "F Fetch · p Pull · P Push / Publish".into()
                         } else if matches!(panel.kind, PanelKind::Git(GitQuery::PublishRemotes(_)))
                             && panel.rows.is_empty()
                         {
@@ -2208,7 +2276,12 @@ impl App {
                         }
                     }
                     Ok(Err(e)) => {
-                        panel.message = format!("Failed: {e}");
+                        let error = e.to_string();
+                        if matches!(panel.kind, PanelKind::Content) && error.starts_with("Invalid expression:") {
+                            panel.message = error;
+                            panel.detail = "Edit the expression, or Alt+R to search literally".into();
+                            panel.pending_matcher = None;
+                        } else { panel.message = format!("Failed: {e}"); }
                     }
                     _ => {}
                 }
@@ -2261,26 +2334,27 @@ impl App {
                     if show_completion {
                         if let Some(kind) = after {
                             self.open_tools(kind);
+                            if let Some(p) = &mut self.tools.panel {
+                                p.message = message.clone();
+                            }
                         } else {
-                            self.tools.panel = Some(Panel::new(PanelKind::Text, "Completed"));
-                        }
-                        if let Some(p) = &mut self.tools.panel {
-                            p.message = message.clone();
+                            self.close_tools();
                         }
                     }
+                    self.notify(forge_ui::ToastLevel::Success, "Operation completed", message.clone());
                     self.session.write_status = Some(message);
                 }
                 Ok(Err(e)) => {
                     let message = format!("Failed: {e}");
-                    if matches!(self.tools.after, Some(PanelKind::Git(GitQuery::Sync))) {
+                    if matches!(self.tools.after.take(), Some(PanelKind::Git(GitQuery::Sync))) {
                         self.tools.last_fetch = message.clone();
+                    }
+                    if show_completion {
+                        self.close_tools();
                     }
                     self.session.status = message.clone();
                     self.session.write_status = Some(message.clone());
-                    self.tools.panel = Some(Panel::new(PanelKind::Text, "Operation failed"));
-                    if let Some(p) = &mut self.tools.panel {
-                        p.detail=format!("{message}\n\nUse Conflicts for conflicts; recovery commands are in Ctrl+K Commands.\nEsc closes this view.");
-                    }
+                    self.notify(forge_ui::ToastLevel::Error, "Operation failed", message);
                     self.request_status();
                 }
                 _ => {}
@@ -2416,10 +2490,7 @@ impl App {
             if !matches!(panel.kind, PanelKind::Content) {
                 return None;
             }
-            match &panel.rows.get(panel.selected)?.value {
-                RowValue::File(path, _) => Some(path.clone()),
-                _ => None,
-            }
+            panel.rows.get(panel.selected)?.value.file_target().map(|(p, _)| p.to_owned())
         });
         if path == self.tools.context_path {
             return;
@@ -2431,12 +2502,16 @@ impl App {
         self.tools.context_path = Some(path.clone());
         let cancel = Arc::new(AtomicBool::new(false));
         self.tools.context_cancel = Some(cancel.clone());
+        let overlays = self.tools.search_overlays.clone();
         self.tools.pending_context = Some(self.services.jobs.spawn(
             JobPriority::High,
             Some("tools:context".into()),
             async move {
                 tokio::task::spawn_blocking(move || {
-                    forge_fs::workspace::ContentContext::load(&path, &cancel)
+                    match overlays.get(&path) {
+                        Some(text) => forge_fs::workspace::ContentContext::from_text(text, &cancel),
+                        None => forge_fs::workspace::ContentContext::load(&path, &cancel),
+                    }
                 })
                 .await?
             },

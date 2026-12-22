@@ -14,22 +14,11 @@ pub(super) enum HeaderHit {
     Branches,
     Sync,
     OpenFile,
+    EditFile,
     ExplainDiff,
     ExplainHunk,
     MarkdownPreview,
     MarkdownCode,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum FindHit {
-    Input,
-    Close,
-    Next,
-    Previous,
-    MatchCase,
-    WholeWord,
-    Regex,
-    Background,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -95,6 +84,7 @@ impl<'a> HitGeometry<'a> {
             (self.layout.git_branch_status, HeaderHit::Branches),
             (self.layout.git_sync_status, HeaderHit::Sync),
             (self.layout.open_file_tab, HeaderHit::OpenFile),
+            (self.layout.edit_file_tab, HeaderHit::EditFile),
             (self.layout.explain_diff_tab, HeaderHit::ExplainDiff),
             (self.layout.explain_hunk_tab, HeaderHit::ExplainHunk),
             (self.layout.markdown_preview_tab, HeaderHit::MarkdownPreview),
@@ -122,25 +112,6 @@ impl<'a> HitGeometry<'a> {
         ]
         .into_iter()
         .filter_map(move |(rect, target)| rect.contains(point).then_some(target))
-    }
-
-    pub(super) fn find(&self, point: Position) -> Option<FindHit> {
-        let rect = self.layout.file_find_rect;
-        if !rect.contains(point) {
-            return None;
-        }
-        let x = point.x - rect.x;
-        let y = point.y - rect.y;
-        Some(match y {
-            1 => FindHit::Input,
-            2 if rect.width >= 34 && x >= rect.width - 3 => FindHit::Close,
-            2 if rect.width >= 34 && x >= rect.width - 9 => FindHit::Next,
-            2 if rect.width >= 34 && x >= rect.width - 16 => FindHit::Previous,
-            2 if (2..6).contains(&x) => FindHit::MatchCase,
-            2 if (7..11).contains(&x) => FindHit::WholeWord,
-            2 if (12..17).contains(&x) => FindHit::Regex,
-            _ => FindHit::Background,
-        })
     }
 
     pub(super) fn overview(&self, point: Position) -> Option<(usize, usize)> {
@@ -315,27 +286,4 @@ mod tests {
         );
     }
 
-    #[test]
-    fn find_targets_respect_width_and_background() {
-        for width in [24, 34, 60] {
-            let layout = PaneLayout {
-                file_find_rect: Rect::new(10, 4, width, 4),
-                ..Default::default()
-            };
-            let hit = HitGeometry::new(&layout);
-            assert_eq!(hit.find(Position::new(12, 5)), Some(FindHit::Input));
-            assert_eq!(hit.find(Position::new(12, 6)), Some(FindHit::MatchCase));
-            assert_eq!(hit.find(Position::new(17, 6)), Some(FindHit::WholeWord));
-            assert_eq!(hit.find(Position::new(22, 6)), Some(FindHit::Regex));
-            assert_eq!(
-                hit.find(Position::new(10 + width - 1, 6)),
-                Some(if width >= 34 {
-                    FindHit::Close
-                } else {
-                    FindHit::Background
-                })
-            );
-            assert_eq!(hit.find(Position::new(9, 5)), None);
-        }
-    }
 }

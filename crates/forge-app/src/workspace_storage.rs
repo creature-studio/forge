@@ -81,7 +81,7 @@ impl Store {
         }
     }
 
-    fn claim(&mut self, root: &Path) -> Result<()> {
+    pub(super) fn claim(&mut self, root: &Path) -> Result<()> {
         let (identity, path) = self.identity(root)?;
         if let Some(lease) = self.leases.get(&identity) {
             anyhow::ensure!(
@@ -196,7 +196,7 @@ impl Store {
         Ok(())
     }
 
-    fn load_tabs(&self, root: &Path) -> Result<terminal_sessions::RestorableGroup> {
+    pub(super) fn load_tabs(&self, root: &Path) -> Result<terminal_sessions::RestorableGroup> {
         let (identity, path) = self.identity(root)?;
         let Some(state): Option<TerminalSnapshot> =
             read_json(&path.with_file_name("terminals.json"), MAX_TERMINAL_BYTES)?
@@ -207,7 +207,9 @@ impl Store {
             state.version == VERSION && state.root == identity,
             "terminal state identity/version mismatch"
         );
-        Ok(state.group)
+        let mut group = state.group;
+        crate::group_context::import_bindings(&mut group);
+        Ok(group)
     }
 
     fn save_tabs(&self, root: &Path, group: terminal_sessions::RestorableGroup) -> Result<()> {
@@ -563,6 +565,61 @@ mod tests {
         assert!(file.is_file());
     }
 
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn group_context_binding_survives_move_and_can_be_shared() {
+        use std::os::unix::fs::PermissionsExt;
+        use crate::group_context::Binding;
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("repo");
+        std::fs::create_dir(&root).unwrap();
+        let root = root.canonicalize().unwrap();
+        let executable = temp.path().join("agy");
+        std::fs::write(&executable, "#!/bin/sh\nexec /bin/sh -i\n").unwrap();
+        std::fs::set_permissions(&executable, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let mut app = create_workspace_at(ColorMode::Ansi16, root.clone());
+        app.workspace_storage = Some(Store::new(temp.path().join("state")));
+        app.config.terminal = forge_config::TerminalConfig::default();
+        app.config.terminal_persistence = forge_config::TerminalPersistence::Off;
+        app.config.max_live_sessions = 16;
+        app.switch_desktop(desktop::Desktop::Agent);
+        assert!(app.create_agent_group("One"));
+        assert!(app.create_agent_group("Two"));
+        let one = app.terminals.group_id(&root, "One").unwrap();
+        let two = app.terminals.group_id(&root, "Two").unwrap();
+        let one_file = crate::group_context::ensure_file(&root, one).unwrap();
+        let two_file = crate::group_context::ensure_file(&root, two).unwrap();
+        std::fs::write(&one_file, "first").unwrap();
+        std::fs::write(&two_file, "second").unwrap();
+        app.shell_profiles = Some(vec![embedded_terminal::shell::ShellProfile {
+            id: "fixture:agy".into(), name: "AGY fixture".into(), is_agent: true,
+            command: executable, args: vec![], env: Default::default(), cwd: None,
+        }]);
+        app.choose_group_agent_profile(root.clone(), one, 0);
+        let id = app.terminals.active.as_ref().unwrap().id;
+        assert_eq!(app.terminals.active.as_ref().unwrap().context_binding, Binding::Bound(one));
+        let rule = std::fs::read_to_string(root.join(format!(".forge/contexts/{one}/agy/AGENTS.md"))).unwrap();
+        assert!(rule.contains(one_file.to_str().unwrap()));
+        assert!(app.set_session_group(id, "Two"));
+        assert_eq!(app.terminals.get(id).unwrap().context_binding, Binding::Bound(one));
+        assert!(app.set_session_group(id, ""));
+        assert_eq!(app.terminals.get(id).unwrap().context_binding, Binding::Bound(one));
+        assert!(app.bind_group_context(&root, two, "One"));
+        app.choose_group_agent_profile(root.clone(), two, 0);
+        let other = app.terminals.active.as_ref().unwrap().id;
+        assert_eq!(app.terminals.active.as_ref().unwrap().context_binding, Binding::Bound(one));
+        assert!(app.bind_group_context(&root, two, ""));
+        assert_eq!(app.terminals.get(other).unwrap().context_binding, Binding::Bound(one));
+        let saved = app.workspace_storage.as_ref().unwrap().load_tabs(&root).unwrap();
+        assert_eq!(saved.tabs.iter().filter(|t| t.context_binding == Binding::Bound(one)).count(), 2);
+        assert!(!root.join(".forge/sessions").exists());
+        app.close_terminal_tab_now(id);
+        app.close_terminal_tab_now(other);
+        assert_eq!(std::fs::read_to_string(&one_file).unwrap(), "first");
+        assert_eq!(std::fs::read_to_string(&two_file).unwrap(), "second");
+        assert!(app.session.persistence_error.is_none(), "{:?}", app.session.persistence_error);
+    }
+
     #[test]
     fn agent_snapshot_round_trips_more_than_eight_sessions_and_selected_rank() {
         let temp = tempfile::tempdir().unwrap();
@@ -572,6 +629,7 @@ mod tests {
         store.claim(&root).unwrap();
         let tabs = (0..12)
             .map(|i| embedded_terminal::RestorableTab {
+                context_binding: crate::group_context::Binding::Unbound,
                 runtime_id: None,
                 profile_id: None,
                 sidebar_rank: Some(i * 2),
@@ -691,6 +749,7 @@ mod tests {
         std::fs::create_dir(&root).unwrap();
         let mut app = create_workspace_at(ColorMode::Ansi16, root.clone());
         let missing_profile = embedded_terminal::RestorableTab {
+            context_binding: crate::group_context::Binding::Unbound,
             runtime_id: None,
             profile_id: Some("forge-missing-profile".into()),
             sidebar_rank: None,
@@ -703,6 +762,7 @@ mod tests {
             history: None,
         };
         let missing_dir = embedded_terminal::RestorableTab {
+            context_binding: crate::group_context::Binding::Unbound,
             runtime_id: None,
             profile_id: None,
             sidebar_rank: None,

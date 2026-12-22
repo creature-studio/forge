@@ -22,6 +22,8 @@ and run the split-at-every-byte equivalence tests in forge-runtime.
 
 Crossterm 0.29.0 (MIT, original crate archive) has one additional input event for outer OSC 5522 packets and an 8 KiB per-packet quarantine bound. Ordinary keyboard, mouse and bracketed paste events retain their existing paths. Forge's outer-input recovery handles a fragmented initial Escape/Alt+] using the existing short framing deadline. This is a read-side protocol extension, not a second terminal reader.
 
+A separate provenance bit marks a literal Unix BS byte (`0x08`); the parsed key code and modifiers remain Ctrl+H. The editor treats this ambiguous legacy event as Backspace, while an explicitly reported Ctrl+H (CSI-u/Windows) can open Replace. Embedded PTYs keep their input semantics. On Unix/mio, the remaining readiness tokens are retained when a single poll yields both a resize and terminal input, so a first key does not wait for the next key. Re-run the decoder/terminal/editor shortcut tests when updating the vendored dependency.
+
 
 Ratatui Crossterm backend 0.1.2 (MIT, original crate source, checksum
 567584a3b0e6a8203c23de40b4861497266725eb5363dbfd18a1edd603cca9f0):

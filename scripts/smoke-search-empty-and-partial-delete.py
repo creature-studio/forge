@@ -1,7 +1,7 @@
 from pathlib import Path
-import os, subprocess as sp, tempfile, time
+import argparse, os, subprocess as sp, tempfile, time
 
-B=Path(__file__).resolve().parents[1] / "target/debug/forge"
+B=Path(os.environ.get("FORGE_SMOKE_BINARY", Path(__file__).resolve().parents[1] / "target/debug/forge")).resolve()
 def scenario(kind):
  with tempfile.TemporaryDirectory(prefix=f"forge-audit-{kind}-") as temp:
   root=Path(temp,"repo");root.mkdir()
@@ -26,9 +26,9 @@ def scenario(kind):
    tm("-f","/dev/null","new-session","-d","-s","ui","-x","130","-y","32","-c",str(root),str(B))
    time.sleep(.8)
    if kind=="search":
-    send("C-f")
+    send("-l","\x1b[102;6u")
     send("-l","^$")
-    send("C-r",sleep=1.2)
+    send("M-r",sleep=1.2)
     data=screen()
     print("SEARCH PANEL EXCERPT")
     for row in data.splitlines():
@@ -56,5 +56,9 @@ def scenario(kind):
    sp.run(["tmux","-L",socket,"kill-server"],capture_output=True)
    if kind=="delete":
     protected.chmod(0o700)
-scenario("search")
-scenario("delete")
+if __name__ == "__main__":
+ parser=argparse.ArgumentParser()
+ parser.add_argument("--only",choices=("search","delete"))
+ only=parser.parse_args().only
+ for name in ((only,) if only else ("search","delete")):
+  scenario(name)

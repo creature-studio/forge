@@ -105,7 +105,7 @@ static BINDINGS: &[Binding] = &[
     binding!("commit", "Commit staged changes", false, "c", "c"),
     binding!("stage", "Stage selection / hunk", false, "Alt+a", "s"),
     binding!("unstage", "Unstage selection / hunk", false, "Alt+u", "u"),
-    binding!("discard", "Discard changes", false, "x", "x"),
+    binding!("discard", "Revert changes", false, "x", "x"),
     binding!("diff", "View selected diff", false, "d", "d"),
     binding!("pull", "Pull repository", false, "Alt+r", "p"),
     binding!("push", "Push repository", false, "Alt+p", "P"),
@@ -135,6 +135,20 @@ static BINDINGS: &[Binding] = &[
     binding!("worktrees", "Worktrees", false, "Alt+w", "W"),
     binding!("lines", "Diff line actions", false, "Alt+i", "I"),
     binding!("previous_hunk", "Previous diff hunk", false, "Alt+n", "N"),
+    // Editor chords are independent of the workspace and PTY contexts.
+    binding!("editor_quick_open", "Quick open file", true, "Ctrl+p", "Ctrl+p"),
+    binding!("editor_new", "New document", true, "Ctrl+n", "Ctrl+n"),
+    binding!("editor_close", "Close document", true, "Ctrl+w", "Ctrl+w"),
+    binding!("editor_find", "Find", true, "Ctrl+f", "Ctrl+f"),
+    binding!("editor_workspace_search", "Search workspace contents", true, "Ctrl+Shift+f", "Ctrl+Shift+f"),
+    binding!("editor_replace", "Replace", true, "Ctrl+r", "Ctrl+r"),
+    binding!("editor_goto_line", "Go to line", true, "Ctrl+g", "Ctrl+g"),
+    binding!("editor_select_word", "Select current word", true, "Ctrl+d", "Ctrl+d"),
+    binding!("editor_find_next", "Next match", true, "F3", "F3"),
+    binding!("editor_find_prev", "Previous match", true, "Shift+F3", "Shift+F3"),
+    binding!("editor_next_tab", "Next open document", true, "Ctrl+Tab", "Ctrl+Tab"),
+    binding!("editor_prev_tab", "Previous open document", true, "Ctrl+Shift+Tab", "Ctrl+Shift+Tab"),
+    binding!("editor_shortcuts", "Shortcut settings", true, "F4", "F4"),
     binding!("save", "Save", true, "Ctrl+s", "Ctrl+s"),
     binding!("copy", "Copy selection / line", true, "Ctrl+c", "Ctrl+c"),
     binding!("cut", "Cut selection / line", true, "Ctrl+x", "Ctrl+x"),
@@ -142,6 +156,22 @@ static BINDINGS: &[Binding] = &[
     binding!("select_all", "Select all", true, "Ctrl+a", "Ctrl+a"),
     binding!("undo", "Undo", true, "Ctrl+z", "Ctrl+z"),
     binding!("redo", "Redo", true, "Ctrl+y", "Ctrl+y"),
+];
+
+// These physical alternatives follow their action's primary binding. An
+// explicit reassignment suppresses the defaults instead of stealing a user's
+// existing custom chord. Ctrl+H is safe only after the event source has
+// distinguished a legacy BS byte from the enhanced Ctrl+H report.
+const EDITOR_ALIASES: &[(&str, &str, &str)] = &[
+    ("editor_workspace_search", "Alt+/", "Alt+/"),
+    ("editor_replace", "Ctrl+h", "Ctrl+H*"),
+    ("editor_close", "Ctrl+F4", "Ctrl+F4"),
+    // The common xterm Shift+F3 encoding is also a cursor-position reply.
+    // Keep CPR unchanged and offer an unambiguous editor-only alternative.
+    ("editor_find_prev", "Alt+p", "Alt+P"),
+    ("redo", "Ctrl+Shift+z", "Ctrl+Shift+Z*"),
+    ("editor_next_tab", "Ctrl+PageDown", "Ctrl+PgDn"),
+    ("editor_prev_tab", "Ctrl+PageUp", "Ctrl+PgUp"),
 ];
 
 const GROUPS: [&str; 5] = ["All", "Files", "Git", "Editor", "Navigation"];
@@ -190,6 +220,11 @@ fn fixed(b: &Binding) -> bool {
             | "preview_mode"
             | "ctrl_c_guard"
             | "settings"
+            | "editor_find_next"
+            | "editor_find_prev"
+            | "editor_next_tab"
+            | "editor_prev_tab"
+            | "editor_shortcuts"
     )
 }
 
@@ -302,6 +337,10 @@ fn parse(chord: &str) -> Option<KeyEvent> {
 }
 fn same(a: KeyEvent, b: KeyEvent) -> bool {
     let normalized = |mut k: KeyEvent| {
+        if k.code == KeyCode::BackTab {
+            k.code = KeyCode::Tab;
+            k.modifiers.insert(KeyModifiers::SHIFT);
+        }
         if let KeyCode::Char(c) = k.code {
             if c.is_ascii_uppercase()
                 && k.modifiers
@@ -320,6 +359,7 @@ fn same(a: KeyEvent, b: KeyEvent) -> bool {
 }
 fn chord(k: KeyEvent) -> Option<String> {
     let key = match k.code {
+        KeyCode::Char(c) if k.modifiers.intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) => c.to_ascii_lowercase().to_string(),
         KeyCode::Char(c) => c.to_string(),
         KeyCode::F(n) => format!("F{n}"),
         KeyCode::Left => "Left".into(),
@@ -338,7 +378,8 @@ fn chord(k: KeyEvent) -> Option<String> {
         out.push_str("Alt+");
     }
     if k.modifiers.contains(KeyModifiers::SHIFT)
-        && !matches!(k.code,KeyCode::Char(c) if c.is_ascii_uppercase() || c.is_ascii_punctuation())
+        && (k.modifiers.intersects(KeyModifiers::CONTROL | KeyModifiers::ALT)
+            || !matches!(k.code,KeyCode::Char(c) if c.is_ascii_uppercase() || c.is_ascii_punctuation()))
     {
         out.push_str("Shift+");
     }
@@ -364,16 +405,29 @@ fn shadowed_alias(b: &Binding, map: &BTreeMap<String, String>) -> bool {
     matches!(
         b.id,
         "commands_alt" | "commands_vscode" | "line_commit" | "inline_peek" | "refresh"
+            | "editor_quick_open" | "editor_new" | "editor_close" | "editor_find"
+            | "editor_replace" | "editor_goto_line" | "editor_select_word" | "editor_workspace_search"
     ) && !map.contains_key(b.id)
         && BINDINGS.iter().any(|other| {
             other.id != b.id
-                && !other.editor
+                && other.editor == b.editor
                 && map.contains_key(other.id)
                 && same(
                     parse(effective(other, map)).expect("validated chord"),
                     parse(b.default).unwrap(),
                 )
         })
+}
+
+fn editor_alias_active(id: &str, physical: &str, map: &BTreeMap<String, String>) -> bool {
+    let owner = BINDINGS.iter().find(|b| b.id == id).expect("editor alias owner");
+    if shadowed_alias(owner, map) || effective(owner, map) != owner.default {
+        return false;
+    }
+    let key = parse(physical).expect("editor alias chord");
+    !BINDINGS.iter().any(|b| b.editor && b.id != id
+        && !shadowed_alias(b, map)
+        && same(key, parse(effective(b, map)).unwrap()))
 }
 
 fn validate(map: &BTreeMap<String, String>) -> Result<(), String> {
@@ -406,6 +460,14 @@ impl Keybindings {
         self.recording
     }
 
+    // Host events such as F8/F9 otherwise bypass editor dispatch. Preserve
+    // the user's existing explicit editor reassignment without grabbing PTY
+    // chords in other contexts.
+    pub(super) fn explicit_editor_binding(&self, key: KeyEvent) -> bool {
+        BINDINGS.iter().any(|b| b.editor && self.overrides.contains_key(b.id)
+            && same(key, parse(effective(b, &self.overrides)).unwrap()))
+    }
+
     pub fn remap(&self, key: KeyEvent, editor: bool) -> Option<KeyEvent> {
         let configured = BINDINGS.iter().find(|b| {
             b.editor == editor
@@ -421,6 +483,18 @@ impl Keybindings {
         });
         if let Some(b) = active {
             return parse(b.canonical);
+        }
+        if editor {
+            if let Some((id, physical, _)) = EDITOR_ALIASES.iter().find(|(_, physical, _)| {
+                same(key, parse(physical).expect("editor alias chord"))
+            }) {
+                if editor_alias_active(id, physical, &self.overrides) {
+                    let b = BINDINGS.iter().find(|b| b.id == *id).expect("editor alias owner");
+                    return parse(b.canonical);
+                }
+                // Do not fall through to the previous action after rebinding.
+                return None;
+            }
         }
         // No implicit plain-uppercase aliases: CSI/SS3 terminal reports may
         // leak a trailing B/F/H/P/S/Z when the escape prefix is lost.
@@ -472,16 +546,34 @@ impl Keybindings {
         label.into()
     }
     pub fn editor_help(&self) -> String {
-        ["save", "copy", "cut", "paste", "undo", "redo"]
-            .iter()
-            .map(|id| {
-                let b = BINDINGS.iter().find(|b| b.id == *id).unwrap();
-                format!("{} {}", effective(b, &self.overrides), b.name)
-            })
-            .collect::<Vec<_>>()
-            .join(" · ")
-            + " · Esc Close · F4 Shortcuts"
+        format!("{} Open · {} Save · {} Find · {} Close · F4 Shortcuts",
+            self.short_editor_label("editor_quick_open"), self.short_editor_label("save"),
+            self.short_editor_label("editor_find"), self.short_editor_label("editor_close"))
     }
+    fn short_editor_label(&self, id: &str) -> &str {
+        let b = BINDINGS.iter().find(|b| b.id == id).expect("known editor action");
+        if shadowed_alias(b, &self.overrides) { "—" } else { effective(b, &self.overrides) }
+    }
+    fn binding_label(&self, b: &Binding) -> String {
+        if shadowed_alias(b, &self.overrides) {
+            return "—".into();
+        }
+        let primary = effective(b, &self.overrides);
+        let mut label = primary.to_owned();
+        if matches!(b.id, "editor_next_tab" | "editor_prev_tab" | "editor_find_prev") {
+            label.push('*');
+        }
+        if b.editor {
+            for (id, physical, display) in EDITOR_ALIASES {
+                if *id == b.id && editor_alias_active(id, physical, &self.overrides) {
+                    label.push_str(" / ");
+                    label.push_str(display);
+                }
+            }
+        }
+        label
+    }
+
     fn rows(&self) -> Vec<usize> {
         let q = self.query.to_lowercase();
         BINDINGS
@@ -494,7 +586,7 @@ impl Keybindings {
                         "{} {} {}",
                         category(b),
                         b.name,
-                        effective(b, &self.overrides)
+                        self.binding_label(b)
                     )
                     .to_lowercase()
                     .contains(&q)
@@ -638,7 +730,7 @@ pub(super) fn draw(frame: &mut Frame<'_>, area: Rect, keys: &Keybindings, p: Pal
         .style(Style::default().fg(p.fg).bg(p.bg));
     let inner = block.inner(area);
     frame.render_widget(block, area);
-    let height = inner.height.saturating_sub(5) as usize;
+    let height = inner.height.saturating_sub(6) as usize;
     let mut groups = Vec::new();
     for (i, group) in GROUPS.iter().enumerate() {
         groups.push(Span::styled(
@@ -662,6 +754,8 @@ pub(super) fn draw(frame: &mut Frame<'_>, area: Rect, keys: &Keybindings, p: Pal
         Line::from(groups),
         Line::from(format!("Search: {}   [Tab: filter group]", keys.query)),
         Line::from("  CONTEXT       ACTION                              SHORTCUT"),
+        Line::from(Span::styled("* when terminal reports distinct keys; legacy: Ctrl+R / Ctrl+Y / Alt+P / Ctrl+PgDn/PgUp.",
+            Style::default().fg(p.fg_dim))),
     ];
     let rows = keys.rows();
     let start = keys.selected.saturating_sub(height.saturating_sub(1));
@@ -673,7 +767,7 @@ pub(super) fn draw(frame: &mut Frame<'_>, area: Rect, keys: &Keybindings, p: Pal
         } else {
             Style::default().fg(p.fg)
         };
-        let key = effective(b, &keys.overrides);
+        let key = keys.binding_label(b);
         lines.push(Line::from(vec![
             Span::styled(
                 format!(
@@ -717,6 +811,70 @@ pub(super) fn draw(frame: &mut Frame<'_>, area: Rect, keys: &Keybindings, p: Pal
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn editor_standard_keys_and_legacy_compatible_aliases_are_contextual() {
+        let keys = Keybindings::default();
+        validate(&keys.overrides).unwrap();
+        for (physical, canonical) in [
+            ("Ctrl+p", "Ctrl+p"), ("Ctrl+n", "Ctrl+n"), ("Ctrl+w", "Ctrl+w"),
+            ("Ctrl+d", "Ctrl+d"), ("Ctrl+f", "Ctrl+f"), ("Ctrl+g", "Ctrl+g"),
+            ("Ctrl+r", "Ctrl+r"), ("Ctrl+h", "Ctrl+r"),
+            ("F3", "F3"), ("Shift+F3", "Shift+F3"), ("Ctrl+Shift+z", "Ctrl+y"),
+            ("Ctrl+Shift+Z", "Ctrl+y"), ("Ctrl+PageDown", "Ctrl+Tab"),
+            ("Ctrl+PageUp", "Ctrl+Shift+Tab"),
+        ] {
+            assert!(same(keys.remap(parse(physical).unwrap(), true).unwrap(),
+                parse(canonical).unwrap()), "{physical}");
+        }
+        assert!(same(keys.remap(KeyEvent::new(KeyCode::BackTab,
+            KeyModifiers::CONTROL | KeyModifiers::SHIFT), true).unwrap(),
+            parse("Ctrl+Shift+Tab").unwrap()));
+        let backspace = KeyEvent::new(KeyCode::Backspace, KeyModifiers::NONE);
+        assert!(same(keys.remap(backspace, true).unwrap(), backspace));
+        assert!(same(keys.remap(parse("Ctrl+h").unwrap(), false).unwrap(), parse("Ctrl+h").unwrap()));
+        assert!(same(keys.remap(parse("Ctrl+Shift+z").unwrap(), false).unwrap(), parse("Ctrl+Shift+z").unwrap()));
+        assert_eq!(chord(parse("Ctrl+Shift+Z").unwrap()).as_deref(), Some("Ctrl+Shift+z"));
+    }
+
+    #[test]
+    fn workspace_search_alias_is_editor_only_and_respects_custom_keys() {
+        let mut keys = Keybindings::default();
+        let alt = parse("Alt+/").unwrap();
+        let primary = parse("Ctrl+Shift+f").unwrap();
+        assert!(same(keys.remap(alt, true).unwrap(), primary));
+        assert!(same(keys.remap(alt, false).unwrap(), alt));
+        keys.overrides.insert("editor_workspace_search".into(), "Alt+u".into());
+        validate(&keys.overrides).unwrap();
+        assert!(same(keys.remap(parse("Alt+u").unwrap(), true).unwrap(), primary));
+        assert!(keys.remap(primary, true).is_none() && keys.remap(alt, true).is_none());
+    }
+
+    #[test]
+    fn editor_registration_preserves_explicit_overrides_and_suppresses_stale_aliases() {
+        let mut keys = Keybindings::default();
+        keys.overrides.insert("save".into(), "Ctrl+p".into());
+        validate(&keys.overrides).unwrap();
+        assert!(same(keys.remap(parse("Ctrl+p").unwrap(), true).unwrap(), parse("Ctrl+s").unwrap()));
+        let quick = BINDINGS.iter().find(|b| b.id == "editor_quick_open").unwrap();
+        assert_eq!(keys.binding_label(quick), "—");
+        assert!(same(keys.remap(parse("Ctrl+p").unwrap(), false).unwrap(), parse("Ctrl+p").unwrap()));
+        keys.overrides.insert("editor_replace".into(), "Alt+r".into());
+        validate(&keys.overrides).unwrap();
+        assert!(same(keys.remap(parse("Alt+r").unwrap(), true).unwrap(), parse("Ctrl+r").unwrap()));
+        assert!(keys.remap(parse("Ctrl+h").unwrap(), true).is_none());
+        assert!(keys.remap(parse("Ctrl+r").unwrap(), true).is_none());
+        keys.overrides.insert("editor_new".into(), "Alt+n".into());
+        validate(&keys.overrides).unwrap();
+        assert!(same(keys.remap(parse("Alt+n").unwrap(), true).unwrap(), parse("Ctrl+n").unwrap()));
+        assert!(keys.remap(parse("Ctrl+n").unwrap(), true).is_none());
+        keys.overrides.insert("undo".into(), "F8".into());
+        validate(&keys.overrides).unwrap();
+        assert!(keys.explicit_editor_binding(parse("F8").unwrap()));
+        assert!(!keys.explicit_editor_binding(parse("Ctrl+w").unwrap()));
+        keys.overrides.insert("copy".into(), "Ctrl+p".into());
+        assert!(validate(&keys.overrides).is_err());
+    }
     #[test]
     fn settings_and_help_use_safe_function_keys_without_bare_punctuation() {
         let mut keys = Keybindings::default();

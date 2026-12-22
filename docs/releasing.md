@@ -51,6 +51,8 @@ curl -fsSL https://forge.runs-on.dev/install.sh | sh
 - 下载、校验、解压后先复制成同目录的 `.forge-update-<pid>-<nonce>`，再用 `fs::rename` 原子替换正在运行的可执行文件。
 - 目标目录没有写权限时直接报错，不会留下半截文件。
 - `--force` 可在版本相同时重新安装，用于修复损坏的二进制。
+- 安装前检查当前 Runtime 的协议及已校验的新二进制声明的协议。兼容时保留会话；不兼容时只有在安装文件已准备好、用户确认关闭会话后才停止旧 Runtime，拒绝或非交互无授权时不替换二进制。空 Runtime 可自动停止。
+- 从旧版本升级或通过安装脚本覆盖时，新版首次启动也会检查兼容性。可以用 `forge runtime status` 查看两端协议，`forge runtime restart` 交互确认后重启；`forge runtime restart --yes` 明确授权关闭所有保留会话（包括 Runtime 内的归档），可能丢失终端未保存工作。不会按 PID 强杀或手动删除 Socket。未知协议或无法验证清理时停止并报告错误。
 
 `forge update` 仍只适用于 Linux/macOS；Windows 用户关闭 Forge 后重新运行 `install.ps1` 更新。Linux musl 用户需从源码构建。
 

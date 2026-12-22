@@ -18,6 +18,7 @@ pub(super) fn list() -> Result<Vec<SessionInfo>> {
         return Ok(Vec::new());
     }
     SessionClient::list(&endpoint.socket())
+        .context("Runtime communication failed; run forge runtime status or forge runtime restart")
 }
 
 pub(super) fn terminate_retained(id: &str) -> Result<()> {
@@ -352,12 +353,8 @@ fn attach_at(
     let read_sync_update = sync_update.clone();
     let read_sync_state = sync_state.clone();
     let read_clipboard = pending_clipboard.clone();
-    let trace = trace::Trace::open_for(
-        info.profile_id.as_deref(),
-        info.name.as_deref(),
-        cols,
-        rows,
-    );
+    let trace =
+        trace::Trace::open_for(info.profile_id.as_deref(), info.name.as_deref(), cols, rows);
     let read_trace = trace.clone();
     if sync_update.load(Ordering::Acquire) {
         spawn_sync_watchdog(
@@ -493,8 +490,7 @@ fn attach_at(
                         StreamKind::Idle | StreamKind::Gap => unreachable!(),
                     }
                     after = packet.next;
-                    let parsed_revision =
-                        read_parser_revision.fetch_add(1, Ordering::Release) + 1;
+                    let parsed_revision = read_parser_revision.fetch_add(1, Ordering::Release) + 1;
                     if let Some(trace) = &read_trace {
                         for (start, end) in raw_chunks {
                             trace.raw(&bytes[start..end], parsed_revision);
@@ -582,6 +578,7 @@ fn attach_at(
         launch_profile: info.profile_id,
         sidebar_rank: None,
         sidebar_group: None,
+        context_binding: crate::group_context::Binding::Unbound,
         session_alias: None,
         is_controller: matches!(
             info.coordination,

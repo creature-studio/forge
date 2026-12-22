@@ -51,6 +51,10 @@ impl ShellProfile {
             cmd.arg(cwd);
         }
         cmd.cwd(cwd);
+        cmd.env_remove("FORGE_GROUP_DIR");
+        cmd.env_remove("FORGE_WORKSPACE_GROUP_ID");
+        cmd.env_remove("FORGE_CONTEXT_BIN");
+        cmd.env_remove("FORGE_CONTEXT_FILE");
         for (key, value) in &self.env {
             cmd.env(key, value);
         }

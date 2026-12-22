@@ -1,7 +1,7 @@
 //! Linux termination of processes that still belong to an owned PTY session.
-//! The caller holds the direct child's wait lock, so the session leader's
-//! PID cannot be recycled during enumeration. Signals use pidfds, not numeric
-//! PIDs, to avoid accidentally signalling a replacement process.
+//! The wait lock protects an unreaped leader. After reap, only a live pinned
+//! member can vouch for a rescan of the original session. All signals use
+//! pidfds, never a numeric PID or process group.
 use std::{
     fs, io,
     os::fd::{AsRawFd, FromRawFd, OwnedFd},
@@ -81,8 +81,33 @@ fn members(leader: i32) -> io::Result<Vec<Member>> {
     Ok(result)
 }
 
-/// The wait lock serializes this state with Child::try_wait. Never
-/// rediscover jobs by numeric SID after reap, or signal by numeric PID.
+/// The numeric SID alone is not proof of ownership after reap. If a member
+/// pinned earlier is still alive in that SID *after* enumeration, it kept
+/// the session alive throughout the scan (a job cannot rejoin an old SID).
+/// Without such a witness, we can only certify absence, not signal new jobs.
+fn refresh_after_reap(leader: i32, pinned: &[Member]) -> io::Result<Vec<Member>> {
+    let current = members(leader)?;
+    if current.is_empty() {
+        return Ok(current);
+    }
+    for job in pinned {
+        // Check the stable handle last, so a recycled PID cannot act as
+        // witness even if /proc now reports the same numeric SID.
+        if session_id(job.pid) == Some(leader) && !poll_exit(&job.fd, 0)? {
+            return Ok(current);
+        }
+    }
+    for job in &current {
+        if !poll_exit(&job.fd, 0)? {
+            return Err(io::Error::other(
+                "session cleanup unverified: live job without ownership proof; record retained for retry",
+            ));
+        }
+    }
+    Ok(Vec::new()) // Only zombies remain.
+}
+
+/// The wait lock serializes this state with Child::try_wait.
 #[derive(Default)]
 pub(crate) enum Cleanup {
     #[default]
@@ -125,7 +150,14 @@ impl Cleanup {
         let (initial, root) = match self {
             Self::Closed => return Ok(true),
             Self::Unverified => return Ok(false),
-            Self::Pinned(jobs) => (&**jobs, None),
+            Self::Pinned(jobs) => {
+                *jobs = refresh_after_reap(leader, jobs)?;
+                if jobs.is_empty() {
+                    *self = Self::Closed;
+                    return Ok(true);
+                }
+                (&**jobs, None)
+            }
             Self::Leader => {
                 if !is_leader(leader) {
                     return Ok(false);
@@ -161,11 +193,11 @@ impl Cleanup {
         if !initial.is_empty() || root.is_some() {
             std::thread::sleep(Duration::from_millis(100));
         }
-        // Only a still-unreaped leader can authorize a second scan.
+        // SIGHUP handlers may have spawned new same-session jobs.
         let late = if root.is_some() {
             members(leader)?
         } else {
-            Vec::new()
+            refresh_after_reap(leader, initial)?
         };
         let mut signalled = Vec::new();
         for fd in initial
@@ -179,6 +211,9 @@ impl Cleanup {
             signalled.push(fd);
         }
         confirm_exit(signalled)?;
+        // A fork racing the final scan may have no PTY handles. EOF alone
+        // is not proof of exit. Never signal jobs found by this last scan.
+        refresh_after_reap(leader, &[])?;
         *self = Self::Closed;
         Ok(true)
     }
@@ -222,16 +257,23 @@ fn confirm_exit(handles: Vec<&OwnedFd>) -> io::Result<()> {
 /// Wait without periodic wakeups. A pidfd remains bound to the original
 /// child even when explicit termination reaps it in another thread.
 pub(crate) fn wait_for_exit(fd: &OwnedFd) -> io::Result<()> {
+    poll_exit(fd, -1).map(|_| ())
+}
+
+fn poll_exit(fd: &OwnedFd, timeout_ms: i32) -> io::Result<bool> {
     let mut pollfd = libc::pollfd {
         fd: fd.as_raw_fd(),
         events: libc::POLLIN,
         revents: 0,
     };
     loop {
-        let n = unsafe { libc::poll(&mut pollfd, 1, -1) };
+        let n = unsafe { libc::poll(&mut pollfd, 1, timeout_ms) };
+        if n == 0 {
+            return Ok(false);
+        }
         if n > 0 {
             if pollfd.revents & (libc::POLLIN | libc::POLLHUP) != 0 {
-                return Ok(());
+                return Ok(true);
             }
             return Err(io::Error::other("unexpected pidfd poll event"));
         }

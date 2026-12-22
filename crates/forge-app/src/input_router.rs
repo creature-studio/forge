@@ -156,7 +156,10 @@ impl App {
             (self.keys.open, KeyOwner::Shortcuts),
             (self.session.help_open, KeyOwner::Help),
             (self.blame.popup.is_some(), KeyOwner::Blame),
-            (self.editing.active(), KeyOwner::Editor),
+            (self.tools.editor_quick_open && self.tools.panel.is_some(), KeyOwner::Tools),
+            (self.editing.active() && (!self.editing.in_preview
+                || self.session.focus == PaneFocus::Preview
+                || self.editing.exit_confirmation()), KeyOwner::Editor),
             (self.tools.panel.is_some(), KeyOwner::Tools),
             (self.session.context_menu.is_some(), KeyOwner::Menu),
         ]
@@ -166,6 +169,14 @@ impl App {
 
     pub(super) fn modal_open(&self) -> bool {
         self.modal_owner().is_some()
+    }
+
+    pub(super) fn navigation_modal_open(&self) -> bool {
+        match self.modal_owner() {
+            Some(KeyOwner::Editor) if self.editing.in_preview && !self.editing.exit_confirmation() => false,
+            Some(_) => true,
+            None => false,
+        }
     }
 
     fn input_context(&self) -> InputContext {
@@ -270,6 +281,7 @@ impl App {
             KeyOwner::Shortcuts => self.keys.paste(text),
             KeyOwner::Editor => self.handle_editor_paste(text),
             KeyOwner::Tools => {
+                if self.paste_search_query(text) { return true; }
                 if self.tools.panel.as_ref().is_some_and(|p| p.is_input()) {
                     for ch in text.chars().filter(|c| !c.is_control()) {
                         self.handle_tools_key(KeyEvent::new(KeyCode::Char(ch), KeyModifiers::NONE));

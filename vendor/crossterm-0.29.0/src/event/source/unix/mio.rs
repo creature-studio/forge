@@ -24,6 +24,7 @@ const TTY_BUFFER_SIZE: usize = 1_024;
 pub(crate) struct UnixInternalEventSource {
     poll: Poll,
     events: Events,
+    ready: VecDeque<Token>,
     parser: Parser,
     tty_buffer: [u8; TTY_BUFFER_SIZE],
     tty_fd: FileDesc<'static>,
@@ -54,6 +55,7 @@ impl UnixInternalEventSource {
         Ok(UnixInternalEventSource {
             poll,
             events: Events::with_capacity(3),
+            ready: VecDeque::with_capacity(3),
             parser: Parser::default(),
             tty_buffer: [0u8; TTY_BUFFER_SIZE],
             tty_fd: input_fd,
@@ -73,23 +75,24 @@ impl EventSource for UnixInternalEventSource {
         let timeout = PollTimeout::new(timeout);
 
         loop {
-            if let Err(e) = self.poll.poll(&mut self.events, timeout.leftover()) {
-                // Mio will throw an interrupted error in case of cursor position retrieval. We need to retry until it succeeds.
-                // Previous versions of Mio (< 0.7) would automatically retry the poll call if it was interrupted (if EINTR was returned).
-                // https://docs.rs/mio/0.7.0/mio/struct.Poll.html#notes
-                if e.kind() == io::ErrorKind::Interrupted {
-                    continue;
-                } else {
+            if self.ready.is_empty() {
+                if let Err(e) = self.poll.poll(&mut self.events, timeout.leftover()) {
+                    if e.kind() == io::ErrorKind::Interrupted {
+                        continue;
+                    }
                     return Err(e);
                 }
-            };
-
-            if self.events.is_empty() {
-                // No readiness events = timeout
-                return Ok(None);
+                self.ready.extend(self.events.iter().map(|e| e.token()));
+                if self.ready.is_empty() {
+                    return Ok(None);
+                }
             }
 
-            for token in self.events.iter().map(|x| x.token()) {
+            // Each branch below can return one application event. Preserve
+            // the rest of this readiness batch for the next call: mio is
+            // edge-triggered, so a readable TTY may not be signalled again
+            // after a simultaneous SIGWINCH or event-stream wake.
+            while let Some(token) = self.ready.pop_front() {
                 match token {
                     TTY_TOKEN => {
                         loop {
