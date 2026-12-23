@@ -33,6 +33,7 @@ pub use agent_awareness::{grok_group_wake_prompt, prompt_state, wake_prompt, Pro
 mod agent_screen_rules;
 pub mod agent_skill;
 pub mod group_context;
+pub mod executable;
 pub mod group_space;
 mod group_context_launch;
 mod desktop;

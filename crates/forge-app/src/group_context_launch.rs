@@ -10,7 +10,7 @@ pub(super) fn discovery(path: &Path) -> Result<String> {
         path.is_absolute() && !file.chars().any(|c| c.is_control() || c == '`'),
         "Invalid shared context path"
     );
-    Ok(format!("You are working in a Forge workspace. Before starting each new task, and before investigating or changing running services, read the shared context file directly using your normal file-reading tool: `{file}`. This is your bound shared context, independent of sidebar grouping. Always reread this exact file, even if your sidebar group changes. If the file is absent or unreadable, continue with ordinary project instructions. Do not search other groups or run Forge CLI commands to locate this file. Verify live facts when relevant. {}", crate::group_context::GROUP_COLLABORATION_HINT))
+    Ok(format!("You are working in a Forge workspace. Before starting each new task, decide whether shared facts matter; ordinary short exchanges need no extra reads. Bound shared context file: `{file}` (binding is independent of sidebar placement). Prefer the Forge CLI when accessible; never guess another context. Verify live facts when relevant. {}", crate::executable::render_commands(crate::group_context::GROUP_COLLABORATION_HINT)))
 }
 
 fn has_flag(args: &[String], name: &str) -> bool {
@@ -224,8 +224,9 @@ mod tests {
             "keep detail in the optional context skill"
         );
         let message = discovery(&path).unwrap();
-        assert!(message.ends_with(hint));
-        assert_eq!(message.matches(hint).count(), 1);
+        let rendered = crate::executable::render_commands(hint);
+        assert!(message.ends_with(&rendered));
+        assert_eq!(message.matches(&rendered).count(), 1);
         assert!(!message.contains(original));
         assert_eq!(std::fs::read_to_string(&path).unwrap(), original);
         let log = crate::group_context::space_directory(root.path(), 1)

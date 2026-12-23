@@ -413,8 +413,8 @@ mod local {
     fn context() -> Result<Ctx> {
         let home = forge_config::user_directory().context("Forge home unavailable")?;
         let endpoint = Endpoint::new(&home)?;
-        let Some(mut client) = endpoint.connect_existing()? else {
-            bail!("the Forge persistent runtime is not running. Start Forge (or 'forge runtime start') and run this from an Agent session");
+        let Some(mut client) = endpoint.connect_existing().context("Forge runtime is not accessible from this process; use your existing authorized Forge session")? else {
+            bail!("Forge runtime is not visible from this process. Use your existing authorized Forge session; do not start a substitute runtime");
         };
         let wake_available = ping(&mut client).map(|i| i.agent_wake).unwrap_or(false);
         let forge_runtime::unix::Response::Sessions(sessions) =

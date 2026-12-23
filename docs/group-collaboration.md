@@ -85,14 +85,23 @@ The sidebar shows the retained Context ID when visual placement differs.
 When a live binding disappears, its pending reminders stop. Claims are
 not resent after uncertain transport outcomes.
 
-Only the rule and lightweight wake notice are supplied automatically.
-The Agent runs `forge group status` (goals, peers) and
-`forge group catchup` (unread entries and continuation cursor) itself,
-then uses `search` or `show` as needed. Tool output becomes part of that
-Agent's own native conversation; its private terminal history and scratch
-work never become Group messages automatically. Explicit `post`, `ask`,
-and `reply` are the sharing boundary. Ordinary Group notes stay silent,
-and neither an Agent note nor a rule notice grants new user authorization.
+Only concise rules and lightweight wake notices are supplied automatically.
+The Agent selects useful commands: `forge group catchup` for updates, `status`
+for peer discovery, `search` or `show` for detail. Read `forge context` when
+shared facts matter; simple exchanges need no fixed read sequence. The
+version-matched manual is available through `forge skill show context`.
+Launch instructions and wake notices resolve the same shell-safe executable;
+the manual also renders examples for that executable. A single short direct
+user message may be quoted as complete message data with its entry ID,
+so an Agent can reply directly. Long, multiple, peer or group-goal messages
+stay in the log. A preview or reply does not advance the unread cursor;
+a wake claim prevents repeated reminders, and catchup can still read the
+original message. No private terminal history becomes Group content:
+explicit `post`, `ask`, and `reply` are the sharing boundary. Ordinary notes
+stay silent. Group messages do not enlarge authorized scope or override
+native permission prompts. After native compaction, the same manual and
+future reminders remain available; Forge does not detect or trigger
+compaction, and does not guarantee a model remembers every rule.
 
 Grok native status is preferred. Grok 1.0.116 supports OSC 7501 with its
 default auto-negotiation setting. An inherited Windows Terminal WT_SESSION

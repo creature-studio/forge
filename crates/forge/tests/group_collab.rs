@@ -74,6 +74,15 @@ while IFS= read -r line; do
   n=$((n+1))
   date +%s%N >> "$DIR/$NAME.times"
   printf '%s\n' "$line" >> "$DIR/$NAME.received"
+  if [ "$MODE" = short_reply ]; then
+    case "$line" in
+      *"Complete direct User (Group UI) message data #"*)
+        ID=$(printf '%s' "$line" | sed -n 's/.*message data #\([0-9][0-9]*\):.*/\1/p')
+        "$F" group reply "$ID" "你好，我在" > "$DIR/$NAME.reply" 2>&1
+        ready ""
+        continue ;;
+    esac
+  fi
   case "$line" in
     *"group catchup"*)
       # inert placeholders only show what the wake pump typed; a real agent reads the Group
@@ -311,6 +320,41 @@ fn nanos() -> u128 {
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap()
         .as_nanos()
+}
+
+#[test]
+fn short_user_direct_reply_without_reading_context_or_catchup() {
+    use forge_app::group_space::Target;
+    let mut env=Env::start();
+    let atlas=env.agent("atlas","agent:codex","short_reply");
+    let other=env.agent("other","agent:codex","inert");
+    env.bind(&[(&atlas,"atlas","agent:codex"),(&other,"other","agent:codex")]);
+    let space=env.space();
+    let entry=space.append_user_message("@atlas 你好".into(),vec![Target{id:atlas.clone(),name:"atlas".into()}],false,Some("direct-short".into())).unwrap().entry;
+    env.wait(|| env.received("atlas")==1,"one direct short wake");
+    env.wait(|| space.all().unwrap().iter().any(|e|e.from==atlas && e.re==Some(entry.seq) && e.text=="你好，我在"),"direct reply written");
+    assert!(env.text("atlas.received").contains("@atlas 你好"));
+    assert!(space.load_cursor(&atlas).unwrap().is_none(),"preview/reply must not mark catchup read");
+    assert!(!env.file("atlas.catchup.1").exists());
+    std::thread::sleep(Duration::from_millis(1800));
+    assert_eq!(env.received("atlas"),1);
+    assert_eq!(env.received("other"),0);
+    let read=env.json(&atlas,&["group","catchup","--json"]);
+    assert!(read["entries"].as_array().unwrap().iter().any(|e|e["seq"]==entry.seq));
+    // A short message can depend on complex prior context. The same
+    // lightweight delivery never discards the original decision or refs.
+    env.ok(&atlas,&["group","post","--decision","--ref","deploy-checklist.md","DEPLOY_CONSTRAINT: verify staging and obtain approval"]);
+    let decision=space.all().unwrap().into_iter().find(|e|e.text.contains("DEPLOY_CONSTRAINT")).unwrap();
+    let task=space.append_user_message("@other 部署吧".into(),vec![Target{id:other.clone(),name:"other".into()}],false,Some("direct-complex".into())).unwrap().entry;
+    env.wait(|| env.received("other")==1,"short complex wake");
+    assert!(env.text("other.received").contains("部署吧"));
+    assert!(space.load_cursor(&other).unwrap().is_none());
+    let read=env.json(&other,&["group","catchup","--json"]);
+    assert!(read["entries"].as_array().unwrap().iter().any(|e|e["seq"]==task.seq));
+    assert!(read["entries"].as_array().unwrap().iter().any(|e|e["seq"]==decision.seq));
+    assert!(env.ok(&other,&["group","show",&decision.seq.to_string()]).contains("obtain approval"));
+    assert!(env.ok(&other,&["group","search","DEPLOY_CONSTRAINT"]).contains("deploy-checklist.md"));
+
 }
 
 #[test]
