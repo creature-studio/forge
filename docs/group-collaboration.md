@@ -158,7 +158,12 @@ parent author. When answering a directed message addressed to you, naming
 only its author again is equivalent to an ordinary reply, not a new request.
 A plain reply to an ordinary message does not start a new notification chain. A directed message is a request for attention, not an
 assignment or required reply. Writes print a receipt with the entry number,
-notification state (queued is not receipt), and your unread count.
+notification state (queued is not receipt), and your unread count. If a
+member has an existing read cursor and exactly one short, structurally related
+new peer message, a successful nonduplicate send can show it as a bounded
+preview. This is working data only, does not advance the read cursor, and
+never authorizes an action or produces another reminder. Long, multiple or
+unrelated messages stay available through catchup.
 Errors say what to do next (unknown or ambiguous `@name` lists the members;
 an unbound session explains how to bind; a departed member says so).
 Write commands are idempotent with `--key`: the same author and key with the
@@ -255,10 +260,14 @@ agent-wake. For other profiles nothing is typed; `catchup` still works and
   short section.
 - Incremental reads: per-member cursor (`cursors/<session>.json`, byte offset
   with a sequence fallback). Empty catchup is 24 bytes. A catchup uses
-  a 4 KiB entry-display budget by default, directed items first. An individual
-  oversized directed entry may exceed the budget so that a reader always makes
-  progress. Extra directed entries stay unread; repeat catchup when told there
-  is another page (`has_more` in JSON). The newest non-addressed human goal on
+  a 4 KiB entry-display budget by default, explicitly addressed items first
+  regardless of whether they triggered a reminder. An individual oversized
+  addressed entry may exceed the budget so that a reader always makes progress.
+  Extra addressed entries stay unread; repeat catchup when told there is
+  another page (`has_more` in JSON). Background messages may be omitted
+  with a log reference, but a cursor does not advance past an undisplayed
+  message addressed to you. CLI catchup advances only after output is written;
+  a cursor does not prove that the model consumed the output. The newest non-addressed human goal on
   first catchup is a separate historical summary (JSON `background_goal`,
   `history_only: true`), capped at half the display budget and at 512 bytes.
   JSON framing and metadata are extra.

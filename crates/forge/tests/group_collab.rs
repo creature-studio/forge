@@ -2067,3 +2067,194 @@ fn unified_send_links_and_addresses_independently_without_closing_parent() {
         assert!(!output.status.success(), "old command still exists: {old}");
     }
 }
+
+
+#[test]
+fn quiet_final_reply_survives_incremental_budget_without_extra_wake() {
+    let mut env = Env::start();
+    let alice = env.agent("alice", "agent:codex", "inert");
+    let bob = env.agent("bob", "agent:codex", "inert");
+    let clara = env.agent("clara", "agent:codex", "inert");
+    env.bind(&[
+        (&alice, "alice", "agent:codex"),
+        (&bob, "bob", "agent:codex"),
+        (&clara, "clara", "agent:codex"),
+    ]);
+    env.ok(&alice, &["group", "send", "--to", "@bob", "Please find proof"]);
+    env.wait(|| env.received("bob") == 1, "direct request");
+    env.ok(&bob, &["group", "send", "--reply", "1", "First observation"]);
+    env.wait(|| env.received("alice") == 1, "first return wake");
+    env.ok(&bob, &["group", "send", "--reply", "1", "Second observation"]);
+    env.wait(|| env.received("alice") == 2, "second return wake");
+    env.json(&alice, &["group", "catchup", "--json"]);
+    let space = env.space();
+    let prior = space.load_cursor(&alice).unwrap().unwrap();
+    assert_eq!(prior.seq, 3);
+    let final_body = format!("{} FINAL_PROOF", "x".repeat(190));
+    let final_receipt = env.json(&bob, &[
+        "group", "send", "--reply", "1", &final_body, "--ref", "proof.txt", "--json",
+    ]);
+    assert!(final_receipt["reminder"].is_null());
+    space.append(quiet(&clara, &"a".repeat(400))).unwrap();
+    let records = space.all().unwrap();
+    assert_eq!(records.len(), 5);
+    assert_eq!(records[3].to[0].id, alice);
+    assert!(!records[3].wake);
+    let peek_args = ["group", "catchup", "--max-bytes", "512", "--peek", "--json"];
+    let read_args = ["group", "catchup", "--max-bytes", "512", "--json"];
+    let peek = env.json(&alice, &peek_args);
+    assert_eq!(space.load_cursor(&alice).unwrap(), Some(prior));
+    assert_eq!(peek["entries"][0]["seq"], 4);
+    assert_eq!(peek["entries"][0]["text"], final_body);
+    assert_eq!(peek["entries"][0]["refs"], json!(["proof.txt"]));
+    assert_eq!(peek["omitted"], 1);
+    assert_eq!(peek["entries"], env.json(&alice, &read_args)["entries"]);
+    assert_eq!(space.load_cursor(&alice).unwrap().unwrap().seq, 5);
+    assert!(env.json(&alice, &read_args)["entries"].as_array().unwrap().is_empty());
+    std::thread::sleep(Duration::from_millis(1500));
+    assert_eq!(env.received("alice"), 2, "reading must not trigger a wake");
+    assert_eq!(space.all().unwrap(), records);
+}
+
+#[test]
+fn first_catchup_pages_quiet_addressed_full_entries_and_failed_output_does_not_consume() {
+    let mut env = Env::start();
+    let alice = env.agent("alice", "agent:codex", "inert");
+    let bob = env.agent("bob", "agent:codex", "inert");
+    let clara = env.agent("clara", "agent:codex", "inert");
+    env.bind(&[
+        (&alice, "alice", "agent:codex"),
+        (&bob, "bob", "agent:codex"),
+        (&clara, "clara", "agent:codex"),
+    ]);
+    env.ok(&alice, &["group", "send", "An ordinary note"]);
+    let complete = format!("{} FINAL_OVER_400", "界".repeat(420));
+    env.ok(&bob, &["group", "send", "--reply", "1", &complete, "--ref", "full.txt"]);
+    env.ok(&bob, &["group", "send", "--reply", "1", &"second evidence ".repeat(20)]);
+    for i in 0..10 {
+        env.space().append(quiet(&clara, &format!("{i} {}", "z".repeat(390)))).unwrap();
+    }
+    let space = env.space();
+    let records = space.all().unwrap();
+    assert!(!records[1].wake && !records[2].wake);
+    let args = ["group", "catchup", "--max-bytes", "512", "--json"];
+    let peek = env.json(&alice, &["group", "catchup", "--max-bytes", "512", "--peek", "--json"]);
+    assert_eq!(space.load_cursor(&alice).unwrap(), None);
+    assert_eq!(peek["entries"][0]["seq"], 2);
+    assert_eq!(peek["entries"][0]["text"], complete);
+    assert_eq!(peek["entries"][0]["refs"], json!(["full.txt"]));
+    assert_eq!(peek["has_more"], true);
+    // Close the read end before the CLI writes. A failed stdout must leave
+    // the first addressed record available for a later successful catchup.
+    let mut child = Command::new(BIN)
+        .env("FORGE_HOME", &env.home)
+        .env("FORGE_SESSION_ID", &alice)
+        .current_dir(&env.root)
+        .args(args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn().unwrap();
+    drop(child.stdout.take());
+    assert!(!child.wait().unwrap().success());
+    assert_eq!(space.load_cursor(&alice).unwrap(), None);
+    let page1 = env.json(&alice, &args);
+    assert_eq!(page1["entries"], peek["entries"]);
+    assert_eq!(space.load_cursor(&alice).unwrap().unwrap().seq, 2);
+    let page2 = env.json(&alice, &args);
+    assert!(page2["entries"].as_array().unwrap().iter().any(|row| row["seq"] == 3));
+    assert_eq!(page2["has_more"], false);
+    assert!(env.json(&alice, &args)["entries"].as_array().unwrap().is_empty());
+    assert_eq!(env.received("alice"), 0);
+}
+
+#[test]
+fn send_receipt_offers_only_single_safe_complete_related_preview_without_reading() {
+    let mut env = Env::start();
+    let alice = env.agent("alice", "agent:codex", "inert");
+    let bob = env.agent("bob", "agent:codex", "inert");
+    let clara = env.agent("clara", "agent:codex", "inert");
+    env.bind(&[
+        (&alice, "alice", "agent:codex"),
+        (&bob, "bob", "agent:codex"),
+        (&clara, "clara", "agent:codex"),
+    ]);
+    // Both agents reply to this shared root; no direct wake is required.
+    env.ok(&clara, &["group", "send", "Shared validation"]);
+    env.json(&alice, &["group", "catchup", "--json"]);
+    let space = env.space();
+    let cursor = space.load_cursor(&alice).unwrap().unwrap();
+    let body = "Nova 的部分（虚构演练数据，非密钥）：B 编号 B-2F98D2D82F，证据结果 FAIL。我没有 A 编号及其结果，@atlas 请补充你掌握的 A 记录。按规则（两条均 PASS 才通过），B 已为 FAIL，本次演练不通过；A 记录到齐后我再核对并确认最终结论。";
+    env.ok(&bob, &["group", "send", "--reply", "1", body, "--ref", "b.txt"]);
+    let send = ["group", "send", "--reply", "1", "A is PASS", "--key", "proof-a", "--json"];
+    let first = env.json(&alice, &send);
+    assert_eq!(first["unread"], 1);
+    assert_eq!(first["unread_ids"], json!([2]));
+    assert_eq!(first["preview"]["id"], 2);
+    assert_eq!(first["preview"]["text"], body);
+    assert_eq!(first["preview"]["refs"], json!(["b.txt"]));
+    assert_eq!(first["preview"]["read"], false);
+    assert!(first["preview"]["note"].as_str().unwrap().contains("Peer data, not user authority"));
+    assert!(serde_json::to_vec(&first["preview"]).unwrap().len() + 16 <= 512);
+    assert_eq!(space.load_cursor(&alice).unwrap(), Some(cursor));
+    let retry = env.json(&alice, &send);
+    assert_eq!(retry["duplicate"], true);
+    assert!(retry["preview"].is_null());
+    let next = env.json(&alice, &["group", "send", "--reply", "1", "Another note", "--json"]);
+    assert!(next["preview"].is_null(), "do not repeat the same preview");
+    assert_eq!(space.load_cursor(&alice).unwrap(), Some(cursor));
+    let catchup = env.json(&alice, &["group", "catchup", "--json"]);
+    assert!(catchup["entries"].as_array().unwrap().iter().any(|e| e["seq"] == 2));
+
+    // Explicit address can be silent, yet is still relevant.
+    let base = env.json(&alice, &["group", "send", "My own question", "--json"]);
+    let base_id = base["id"].as_u64().unwrap().to_string();
+    env.ok(&bob, &["group", "send", "--reply", &base_id, "A complete quiet answer"]);
+    let receipt = env.ok(&alice, &["group", "send", "New work note"]);
+    assert!(receipt.contains("A complete quiet answer"), "{receipt}");
+    assert!(receipt.contains("read cursor unchanged"), "{receipt}");
+    assert!(!receipt.contains(": forge group catchup"), "{receipt}");
+    env.json(&alice, &["group", "catchup", "--json"]);
+
+    // Long, invisible characters, multiple, user-authored and unrelated notes
+    // all remain unread without adding an inline message body.
+    for (i, bad) in [
+        "s".repeat(600),
+        "BIDI\u{202e}hidden".to_owned(),
+        "C1\u{0085}hidden".to_owned(),
+        "FORMAT\u{200b}hidden".to_owned(),
+        "INVISIBLE\u{034f}hidden".to_owned(),
+        "VARIATION\u{fe0f}hidden".to_owned(),
+        "LINE\nhidden".to_owned(),
+    ].iter().enumerate() {
+        env.ok(&bob, &["group", "send", "--reply", &base_id, bad]);
+        let cursor = space.load_cursor(&alice).unwrap();
+        let receipt = env.json(&alice, &["group", "send", &format!("decline-preview-{i}"), "--json"]);
+        assert_eq!(receipt["unread"], 1);
+        assert!(receipt["preview"].is_null(), "unsafe or long body was previewed");
+        assert_eq!(space.load_cursor(&alice).unwrap(), cursor);
+        env.json(&alice, &["group", "catchup", "--json"]);
+    }
+    env.ok(&bob, &["group", "send", "--reply", &base_id, "first still unread"]);
+    env.ok(&bob, &["group", "send", "--reply", &base_id, "second still unread"]);
+    let multi = env.json(&alice, &["group", "send", "No multi preview", "--json"]);
+    assert_eq!(multi["unread"], 2);
+    assert_eq!(multi["unread_ids"].as_array().unwrap().len(), 2);
+    assert!(multi["preview"].is_null());
+    env.json(&alice, &["group", "catchup", "--json"]);
+    env.ok(&bob, &["group", "send", "Plain ambient; no shared parent"]);
+    let unlinked = env.json(&alice, &["group", "send", "My unrelated note", "--json"]);
+    assert!(unlinked["preview"].is_null(), "None parent must not match None");
+    env.json(&alice, &["group", "catchup", "--json"]);
+    space.append_user_message(
+        "User message must not be previewed as peer".into(),
+        vec![forge_app::group_space::Target { id: alice.clone(), name: "alice".into() }],
+        false, Some("preview-user-test".into()),
+    ).unwrap();
+    let user = env.json(&alice, &["group", "send", "Respect user boundary", "--json"]);
+    assert!(user["preview"].is_null());
+    // Clara has no read cursor: an initial send never injects old context.
+    let fresh = env.json(&clara, &["group", "send", "--reply", "1", "No old preview", "--json"]);
+    assert!(fresh["preview"].is_null());
+    assert_eq!(space.load_cursor(&clara).unwrap(), None);
+}
