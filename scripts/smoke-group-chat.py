@@ -303,6 +303,33 @@ os.execv("/bin/bash",["/bin/bash","--noprofile","--norc","-i"])
         term.send(b"\x1b[6~"*5)
         wait(lambda s:"MESSAGE-19" in s,"latest after PageDown")
         print("PASS: scroll history and jump to latest")
+        # The history indicator used to steal a row from the composer. Check
+        # the actual painted draft coordinates, not just that text survives.
+        term.send(b"FIXED-DRAFT")
+        latest=wait(lambda s:"FIXED-DRAFT" in s and "Browsing history" not in s,"composer at live edge")
+        def draft_rows(screen):
+            return tuple(i for i,line in enumerate(screen.splitlines())
+                         if "FIXED-DRAFT" in line or "SECOND-DRAFT" in line)
+        original=draft_rows(latest)
+        assert len(original)==1,original
+        for _ in range(3):
+            term.send(b"\x1b[<64;45;12M") # SGR mouse wheel up over history.
+            browsing=wait(lambda s:"Browsing history" in s and "FIXED-DRAFT" in s,"wheel scroll history")
+            assert draft_rows(browsing)==original,(original,draft_rows(browsing))
+            term.send(b"\x1b[<65;45;12M") # Mouse wheel down returns live.
+            latest=wait(lambda s:"Browsing history" not in s and "FIXED-DRAFT" in s,"wheel scroll live")
+            assert draft_rows(latest)==original,(original,draft_rows(latest))
+        term.send(b"\x1b[13;2uSECOND-DRAFT")
+        latest=wait(lambda s:"SECOND-DRAFT" in s,"multiline draft grows")
+        multiline=draft_rows(latest)
+        assert len(multiline)==2 and multiline[-1]==original[-1],(original,multiline)
+        term.send(b"\x1b[5~")
+        browsing=wait(lambda s:"Browsing history" in s and "SECOND-DRAFT" in s,"keyboard scroll multiline draft")
+        assert draft_rows(browsing)==multiline,(multiline,draft_rows(browsing))
+        term.send(b"\x1b[6~"*5)
+        latest=wait(lambda s:"Browsing history" not in s and "SECOND-DRAFT" in s,"keyboard live multiline draft")
+        assert draft_rows(latest)==multiline,(multiline,draft_rows(latest))
+        print(f"PASS: composer rows fixed through three mouse wheel round trips and multiline keyboard scroll: {original}, {multiline}")
     finally:
         term.close()
         # Terminate only IDs from this dedicated temporary runtime and repo.

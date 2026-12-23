@@ -331,7 +331,7 @@ fn draw_mention_popup(
     frame: &mut Frame<'_>,
     chat: &mut crate::group_chat::Chat,
     column: Rect,
-    composer_box: Rect,
+    popup_bottom: u16,
     cursor_col: usize,
     p: Palette,
 ) {
@@ -339,7 +339,7 @@ fn draw_mention_popup(
     let Some(popup) = chat.mention_popup() else {
         return;
     };
-    let available = composer_box.y.saturating_sub(column.y);
+    let available = popup_bottom.saturating_sub(column.y);
     if available < 3 || column.width < 12 {
         return;
     }
@@ -356,7 +356,7 @@ fn draw_mention_popup(
         .saturating_add(cursor_col as u16)
         .saturating_sub(query_cells);
     let x = preferred.clamp(column.x, column.right().saturating_sub(width));
-    let box_area = Rect::new(x, composer_box.y.saturating_sub(height), width, height);
+    let box_area = Rect::new(x, popup_bottom.saturating_sub(height), width, height);
     // Never retain a click target for a fold control covered by the popup.
     chat.message_hits.retain(|(r, _)| {
         r.right() <= box_area.x
@@ -554,13 +554,13 @@ pub(super) fn draw(frame: &mut Frame<'_>, area: Rect, model: &mut App, p: Palett
     let draft_height = input.lines.len().max(1).min(max_draft) as u16;
     let composer_height = draft_height + 2;
     let action_y = column.height - 1;
-    let status_needed = chat.error.is_some()
-        || chat.offset.is_some()
-        || input.total_rows > draft_height as usize
-        || (chat.mention_popup().is_some() && column.width < 12);
-    let status_y = action_y.saturating_sub(u16::from(status_needed));
-    let composer_y = status_y.saturating_sub(composer_height);
-    let history_h = composer_y.saturating_sub(1);
+    // Anchor the composer to the action bar, independent of history,
+    // errors, and other transient status text. Reuse the existing spacer
+    // above it as a stable status row; no extra row is taken on scroll.
+    let composer_y = action_y.saturating_sub(composer_height);
+    let status_y = composer_y.saturating_sub(1);
+    let history_h = status_y;
+    let popup_bottom = column.y + status_y;
     chat.history = Rect::new(area.x, column.y, area.width, history_h);
     let mut rows = Vec::<ChatRow>::new();
     if chat.older {
@@ -679,7 +679,7 @@ pub(super) fn draw(frame: &mut Frame<'_>, area: Rect, model: &mut App, p: Palett
     } else if chat.offset.is_some() {
         "Browsing history · at latest".into()
     } else if chat.mention_popup().is_some()
-        && (composer_box.y.saturating_sub(column.y) < 3 || column.width < 12)
+        && (popup_bottom.saturating_sub(column.y) < 3 || column.width < 12)
     {
         "Not enough space for mentions · Esc closes".into()
     } else if input.total_rows > draft_height as usize {
@@ -692,7 +692,7 @@ pub(super) fn draw(frame: &mut Frame<'_>, area: Rect, model: &mut App, p: Palett
     } else {
         String::new()
     };
-    if status_needed {
+    if !status.is_empty() {
         frame.render_widget(
             Paragraph::new(clip(&status, width)).style(if chat.error.is_some() {
                 dim.fg(p.warning)
@@ -747,7 +747,7 @@ pub(super) fn draw(frame: &mut Frame<'_>, area: Rect, model: &mut App, p: Palett
     }
     frame.render_widget(Paragraph::new(" Send ").style(send_style), chat.send);
 
-    draw_mention_popup(frame, chat, column, composer_box, input.cursor_col, p);
+    draw_mention_popup(frame, chat, column, popup_bottom, input.cursor_col, p);
     if owns_keyboard && chat.composer.width > 0 && chat.composer.height > 0 {
         let x = (chat.composer.x + input.cursor_col as u16).min(chat.composer.right() - 1);
         let y = (chat.composer.y + input.cursor_row as u16).min(chat.composer.bottom() - 1);
