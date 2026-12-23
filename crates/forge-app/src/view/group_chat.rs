@@ -6,10 +6,6 @@ use ratatui::layout::Alignment;
 use unicode_segmentation::UnicodeSegmentation;
 use unicode_width::UnicodeWidthStr;
 
-const READING_WIDTH: u16 = 92;
-const AGENT_BODY_WIDTH: u16 = 78;
-const HUMAN_BODY_WIDTH: u16 = 68;
-
 fn row(area: Rect, y: u16) -> Rect {
     Rect::new(area.x, area.y.saturating_add(y), area.width, 1)
 }
@@ -115,8 +111,10 @@ fn clock(ms: u64) -> String {
 }
 
 fn reading_column(area: Rect) -> Rect {
+    // Use the entire chat pane, with only a small breathing margin.
+    // The composer, history and action hitboxes share this geometry.
     let margins = if area.width >= 28 { 4 } else { 2 };
-    let width = area.width.saturating_sub(margins).min(READING_WIDTH);
+    let width = area.width.saturating_sub(margins);
     Rect::new(
         area.x + area.width.saturating_sub(width) / 2,
         area.y,
@@ -181,11 +179,7 @@ fn message_rows(
     let dim = normal.fg(p.fg_dim);
     let human = message.is_user_message();
     let goal = message.is_user_goal();
-    let card_limit = column.min(if human {
-        HUMAN_BODY_WIDTH
-    } else {
-        AGENT_BODY_WIDTH
-    });
+    let card_limit = column;
     if card_limit < 4 {
         return vec![ChatRow::new(
             0,
@@ -231,8 +225,9 @@ fn message_rows(
     } else {
         format!("▸ Show all {} lines", body.len())
     };
-    // Compact short messages, with enough room for the actor, timestamp and
-    // a fold action. Large bodies never span the whole terminal.
+    // Keep conversational notes compact and right-align the user's notes.
+    // Goals and substantial Agent output use the available reading surface;
+    // no fixed-width cap forces wide terminals to wrap prematurely.
     let min_width = (meta.width() + time.width() + 5).max(22);
     let content_width = body
         .iter()
@@ -246,7 +241,11 @@ fn message_rows(
             recipient.width() + 3
         })
         .max(if long { control.width() + 3 } else { 0 });
-    let width = min_width.max(content_width).min(card_limit as usize) as u16;
+    let width = if goal || (!human && body.len() > 1) || long {
+        card_limit
+    } else {
+        min_width.max(content_width).min(card_limit as usize) as u16
+    };
     let x = if human {
         column.saturating_sub(width)
     } else {
@@ -794,6 +793,38 @@ mod tests {
             assert!(row.x + row.width <= 108);
         }
     }
+    #[test]
+    fn reading_surface_uses_all_available_width() {
+        for width in [12, 24, 60, 92, 120, 180, 240] {
+            let area = Rect::new(25, 3, width, 40);
+            let column = reading_column(area);
+            let margin = if width >= 28 { 2 } else { 1 };
+            assert_eq!(column.x, area.x + margin);
+            assert_eq!(column.right(), area.right() - margin);
+            assert_eq!(column.y, area.y);
+            assert_eq!(column.height, area.height);
+        }
+    }
+
+    #[test]
+    fn wide_output_reflows_but_short_chat_stays_compact() {
+        let text = "中文 diagnostic result ".repeat(16);
+        let m = agent(text);
+        let p = workspace_palette();
+        let narrow = message_rows(&m, 52, 7, true, p);
+        let wide = message_rows(&m, 172, 7, true, p);
+        assert!(wide.len() < narrow.len());
+        assert_eq!(wide[0].width, 172);
+        assert_eq!(narrow[0].width, 52);
+        for row in &wide {
+            assert!(row.x + row.width <= 172);
+            assert!(row.content.width() <= row.width as usize);
+        }
+        let short = message_rows(&agent("OK".into()), 172, 7, false, p);
+        assert!(short[0].width < 40);
+        assert_eq!(short[0].x, 0);
+    }
+
     #[test]
     fn body_wrap_is_bounded_and_preserves_unicode() {
         let input = "你好 世界/long_id_and_words";

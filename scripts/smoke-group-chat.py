@@ -272,6 +272,14 @@ os.execv("/bin/bash",["/bin/bash","--noprofile","--norc","-i"])
         for w,h,tag in ((200,46,"wide"),(84,24,"narrow")):
             resize(w,h)
             capture=wait(lambda s:"Group chat" in s and "Mention an Agent" in s and "请帮我确认" in s,f"{tag} Group chat capture")
+            # The composer/action bar must track the pane, not a fixed 92-cell
+            # centered column. Check actual terminal cells at each resize.
+            action_line=next(line for line in capture.splitlines() if "Goal to all" in line and "Send" in line)
+            assert w-action_line.rfind("Send") <= 12, (tag, action_line)
+            composer_line=next(line for line in capture.splitlines() if "请帮我确认" in line and "▏" in line)
+            separator=composer_line.index("│")
+            assert 0 < composer_line.index("▏", separator)-separator <= 4, (tag, composer_line)
+            print(f"PASS: {tag} layout spans pane, composer margin and send anchor follow resize")
             if os.environ.get("FORGE_GROUP_CHAT_CAPTURE"):
                 path=Path(os.environ["FORGE_GROUP_CHAT_CAPTURE"])
                 capture_path=path.with_name(path.stem+"-"+tag+path.suffix)
