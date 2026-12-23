@@ -10,7 +10,7 @@ pub(super) fn discovery(path: &Path) -> Result<String> {
         path.is_absolute() && !file.chars().any(|c| c.is_control() || c == '`'),
         "Invalid shared context path"
     );
-    Ok(format!("You are working in a Forge workspace. Before starting each new task, decide whether shared facts matter; ordinary short exchanges need no extra reads. Bound shared context file: `{file}` (binding is independent of sidebar placement). Prefer the Forge CLI when accessible; never guess another context. Verify live facts when relevant. {}", crate::executable::render_commands(crate::group_context::GROUP_COLLABORATION_HINT)))
+    Ok(format!("You are working in a Forge workspace. Before starting each new task, consider shared facts. Bound context only: `{file}`. Use exact executable {} for these subcommands. {}", crate::executable::command(), crate::group_context::GROUP_COLLABORATION_HINT))
 }
 
 fn has_flag(args: &[String], name: &str) -> bool {
@@ -224,9 +224,16 @@ mod tests {
             "keep detail in the optional context skill"
         );
         let message = discovery(&path).unwrap();
-        let rendered = crate::executable::render_commands(hint);
-        assert!(message.ends_with(&rendered));
-        assert_eq!(message.matches(&rendered).count(), 1);
+        let exe = crate::executable::command();
+        assert!(message.ends_with(hint));
+        assert_eq!(message.matches(hint).count(), 1);
+        assert_eq!(message.matches(&exe).count(), 1, "declare the executable only once");
+        assert!(
+            message.len() <= hint.len() + path.to_str().unwrap().len() + exe.len() + 190,
+            "keep launch overhead small as paths vary"
+        );
+        assert!(hint.contains("group send") && hint.contains("--to @name") && hint.contains("--reply ID"));
+        assert!(!hint.contains("group ask") && !hint.contains("group reply") && !hint.contains("group post"));
         assert!(!message.contains(original));
         assert_eq!(std::fs::read_to_string(&path).unwrap(), original);
         let log = crate::group_context::space_directory(root.path(), 1)

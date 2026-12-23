@@ -560,18 +560,20 @@ Details, CLI and evidence: [group-collaboration.md](group-collaboration.md).
   immutable text/target snapshot and key rather than widening recipients.
 - FR: notify a quiet Agent when a request, answer or explicitly addressed
   human message is waiting, without taking over user input. DP: the log is
-  authoritative. Agent CLI `ask` and at most two addressed direct replies
-  mark `wake` and may drop a marker. Ordinary Agent posts and unaddressed
-  human messages stay silent. Human @mentions and Goal to all mark only
+  authoritative. One Agent CLI `send` keeps explicit `--to` addressing and
+  `--reply` parent references independent. Explicit addressing and at most two
+  direct replies to an addressed parent may mark `wake` and drop a marker.
+  Replies without new addressing create no new return path. Ordinary messages
+  and unaddressed human messages stay silent. Human @mentions and Goal to all mark only
   their explicit live-recipient snapshot. The runtime `GroupWake` pump
   derives/reconstructs markers from the log and verifies live effective
   membership, workspace and read cursor. It requires Ready twice on one
   epoch/revision, persists a claim and uses the existing
   `input_if_unchanged` guard. Unknown delivery retains the claim (no resend);
   guard refusal releases it. The existing reminder budget (6 per 10 minutes
-  per member) and ask caps still apply. The fixed reminder contains no
-  message body; Group entries do not grant authority or bypass native
-  permission prompts.
+  per member), per-message recipient and log-size limits still apply;
+  unreturned attention is not a permanent sending quota. Group entries do not
+  grant authority or bypass native permission prompts.
 - FR: tell a joining Agent the collaboration rules once without copying
   private context, interrupting work, or broadening authorization.
   DP: a versioned rules claim in the existing per-member wake checkpoint;

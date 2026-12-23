@@ -226,7 +226,7 @@ fn request_and_up_to_two_addressed_replies_wake_without_loops() {
 }
 
 #[test]
-fn open_requests_are_derived_and_bounded() {
+fn unanswered_directed_messages_never_block_further_sends() {
     let (_d, s) = space();
     let q = s.append(ask("a", "b", "q0")).unwrap().entry;
     let open = s.all().unwrap();
@@ -235,18 +235,15 @@ fn open_requests_are_derived_and_bounded() {
     assert_eq!(pending[0].waiting[0].id, "b");
     s.append(reply("b", q.seq, "done")).unwrap();
     assert!(open_asks(&s.all().unwrap()).is_empty());
-    for i in 1..=MAX_OPEN_PER_PAIR {
-        s.append(ask("a", "b", &format!("pending {i}"))).unwrap();
+    for i in 0..10 {
+        let target = if i < 5 { "b" } else { "c" };
+        assert!(s.append(ask("a", target, &format!("directed {i}"))).unwrap().entry.wake);
     }
-    let err = s
-        .append(ask("a", "b", "one too many"))
-        .unwrap_err()
-        .to_string();
-    assert!(
-        err.contains("unanswered") && err.contains("forge group post"),
-        "{err}"
-    );
-    s.append(ask("a", "c", "another member is fine")).unwrap();
+    assert_eq!(open_asks(&s.all().unwrap()).len(), 10);
+    assert_eq!(s.wake_pending("b", 0).unwrap().len(), 6);
+    assert_eq!(s.wake_pending("c", 0).unwrap().len(), 5);
+    assert!(s.append(ask("a", "b", "still send")).unwrap().entry.wake);
+    assert_eq!(open_asks(&s.all().unwrap()).len(), 11);
     assert!(s.append(ask("a", "a", "self")).is_err());
 }
 
@@ -528,4 +525,148 @@ fn user_targets_are_explicit_valid_and_unique() {
             ..draft("a", Kind::Post, "agent post")
         })
         .is_err());
+}
+
+#[test]
+fn linked_directed_message_neither_answers_nor_wakes_parent_author() {
+    let (_d, s) = space();
+    let original = s.append(ask("a", "b", "first")).unwrap().entry;
+    let delegated = s.append(Draft {
+        re: Some(original.seq),
+        ..ask("b", "c", "forward this")
+    }).unwrap().entry;
+    assert_eq!(delegated.re, Some(original.seq));
+    assert!(delegated.wake);
+    assert_eq!(delegated.to, vec![who("c")]);
+    assert!(s.wake_pending("a", 0).unwrap().is_empty());
+    let entries = s.all().unwrap();
+    let open = open_asks(&entries);
+    assert_eq!(open.len(), 2);
+    assert_eq!(open[0].ask.seq, original.seq);
+    assert_eq!(open[0].waiting[0].id, "b");
+    let answer = s.append(reply("c", delegated.seq, "answer")).unwrap().entry;
+    assert_eq!(answer.to, vec![who("b")]);
+    assert!(answer.wake);
+    let entries = s.all().unwrap();
+    let pending = open_asks(&entries);
+    assert_eq!(pending.len(), 1);
+    assert_eq!(pending[0].ask.seq, original.seq);
+    let done = s.append(reply("b", original.seq, "result")).unwrap().entry;
+    assert_eq!(done.to, vec![who("a")]);
+    assert!(done.wake);
+    assert!(s.append(reply("b", original.seq, "updated result")).unwrap().entry.wake);
+    assert!(!s.append(reply("b", original.seq, "extra detail")).unwrap().entry.wake);
+    assert!(!s.append(reply("a", done.seq, "thanks")).unwrap().entry.wake);
+    assert!(open_asks(&s.all().unwrap()).is_empty());
+    assert!(s.append(Draft {
+        re: Some(999),
+        ..ask("b", "c", "no such parent")
+    }).is_err());
+}
+
+#[test]
+fn text_mentions_are_not_addresses_and_metadata_remains_distinct() {
+    let (_d, s) = space();
+    let note = s.append(draft("a", Kind::Post, "@b quoted @c a@b.example")).unwrap().entry;
+    assert!(!note.wake && note.to.is_empty());
+    let one = s.append(Draft {
+        tag: Some("intent".into()),
+        ..draft("a", Kind::Post, "same")
+    }).unwrap();
+    let two = s.append(Draft {
+        tag: Some("decision".into()),
+        ..draft("a", Kind::Post, "same")
+    }).unwrap();
+    assert!(!two.duplicate && two.entry.seq == one.entry.seq+1);
+    let three = s.append(Draft {
+        tag: Some("decision".into()),
+        refs: vec!["different.md".into()],
+        ..draft("a", Kind::Post, "same")
+    }).unwrap();
+    assert!(!three.duplicate && three.entry.seq == two.entry.seq+1);
+}
+
+#[test]
+fn explicit_key_for_plain_send_survives_tail_churn() {
+    let (_d, s) = space();
+    let keyed = || Draft {
+        key: Some("stable-retry".into()),
+        ..draft("a", Kind::Post, "first message")
+    };
+    let first = s.append(keyed()).unwrap().entry;
+    for i in 0..70 {
+        let body = format!("churn {i} {}", "x".repeat(4000));
+        s.append(draft("b", Kind::Post, &body)).unwrap();
+    }
+    assert!(s.len() > TAIL_WINDOW as u64);
+    let retry = s.append(keyed()).unwrap();
+    assert!(retry.duplicate);
+    assert_eq!(retry.entry.seq, first.seq);
+    assert_eq!(s.all().unwrap().len(), 71);
+    let conflicting = Draft {
+        text: "not the same message".into(),
+        ..keyed()
+    };
+    assert!(s.append(conflicting).is_err());
+}
+
+#[test]
+fn repeated_original_address_normalizes_before_dedup_and_return_budget() {
+    let (_d, s) = space();
+    let original = s.append(ask("a", "b", "request")).unwrap().entry;
+    let ack = s.append(Draft {
+        re: Some(original.seq),
+        key: Some("ack".into()),
+        ..ask("b", "a", "ack")
+    }).unwrap().entry;
+    assert_eq!(ack.kind, Kind::Reply);
+    assert_eq!(ack.to, vec![who("a")]);
+    assert!(ack.wake);
+    let retry = s.append(Draft {
+        key: Some("ack".into()),
+        ..reply("b", original.seq, "ack")
+    }).unwrap();
+    assert!(retry.duplicate);
+    assert_eq!(retry.entry.seq, ack.seq);
+    assert!(open_asks(&s.all().unwrap()).is_empty());
+
+    let done = s.append(reply("b", original.seq, "result")).unwrap().entry;
+    assert!(done.wake);
+    let same_result = s.append(Draft {
+        re: Some(original.seq),
+        ..ask("b", "a", "result")
+    }).unwrap();
+    assert!(same_result.duplicate);
+    assert_eq!(same_result.entry.seq, done.seq);
+    let quiet = s.append(Draft {
+        re: Some(original.seq),
+        ..ask("b", "a", "extra")
+    }).unwrap().entry;
+    assert_eq!(quiet.kind, Kind::Reply);
+    assert!(!quiet.wake);
+    assert!(!s.append(reply("a", done.seq, "thanks")).unwrap().entry.wake);
+    assert!(open_asks(&s.all().unwrap()).is_empty());
+
+    // Explicit other/multiple audiences are new directed messages; neither
+    // an unaddressed participant nor a multi-recipient send answers the parent.
+    let another = s.append(ask("a", "b", "another request")).unwrap().entry;
+    let outsider = s.append(Draft {
+        re: Some(another.seq),
+        ..ask("c", "a", "outsider notice")
+    }).unwrap().entry;
+    assert_eq!(outsider.kind, Kind::Ask);
+    assert!(outsider.wake);
+    let multi = s.append(Draft {
+        re: Some(another.seq),
+        to: vec![who("a"), who("c")],
+        ..draft("b", Kind::Ask, "new multi")
+    }).unwrap().entry;
+    assert_eq!(multi.kind, Kind::Ask);
+    assert_eq!(multi.to, vec![who("a"), who("c")]);
+    assert!(multi.wake);
+    let entries = s.all().unwrap();
+    let pending = open_asks(&entries);
+    assert!(pending.iter().any(|o| o.ask.seq == another.seq && o.waiting.iter().any(|t| t.id == "b")));
+    assert!(pending.iter().any(|o| o.ask.seq == outsider.seq));
+    assert!(pending.iter().any(|o| o.ask.seq == multi.seq));
 }

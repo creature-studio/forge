@@ -139,7 +139,9 @@ fn install_once_for_shared_native_skill_roots() {
     let universal = temp.path().join(".agents/skills/forge-context/SKILL.md");
     let claude = temp.path().join(".claude/skills/forge-context/SKILL.md");
     let contents = fs::read_to_string(&universal).unwrap();
-    assert!(contents.contains("forge context"));
+    assert!(contents.contains("Use the exact Forge executable"));
+    assert!(contents.contains("Read `context`"));
+    assert!(contents.contains("`group send"));
     assert_eq!(fs::read_to_string(&claude).unwrap(), contents);
     successful(run());
     fs::write(&universal, "user-owned").unwrap();

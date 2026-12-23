@@ -219,7 +219,7 @@ fn message_rows(
     let kind = if !human && message.re.is_some() {
         format!(" · Reply #{}", message.re.unwrap_or_default())
     } else if !human && message.kind == Kind::Ask {
-        " · Ask".into()
+        " · Mention".into()
     } else {
         String::new()
     };

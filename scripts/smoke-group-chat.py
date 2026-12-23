@@ -240,7 +240,7 @@ os.execv("/bin/bash",["/bin/bash","--noprofile","--norc","-i"])
         wait(lambda s:"draft preserved" in s,"draft composer")
         term.send(b"\x1b1") # Alt+1 restores the terminal, not the Group.
         wait(lambda s:"FIXTURE_GROUP_AGENT_READY" in s and "Group chat" not in s,"PTY restored")
-        term.send(("sleep 2; "+str(binary)+" group post 'AGENT-FROM-PTY'\r").encode())
+        term.send(("sleep 2; "+str(binary)+" group send 'AGENT-FROM-PTY'\r").encode())
         hit("Team",True)
         # The post is appended after returning to the Group; no user action
         # should be required for the visible chat to refresh.
@@ -252,7 +252,7 @@ os.execv("/bin/bash",["/bin/bash","--noprofile","--norc","-i"])
         log=messages();assert len(log)==4 and log[-1]["text"]=="AGENT-FROM-PTY" and log[-1]["from"]!=log[0]["from"],log
         # A long real Agent post must not consume the complete viewport.
         term.send(b"\x1b1")
-        cmd=("for i in $(seq -w 1 36); do printf 'TRACE-LINE-%s: diagnostic detail 中文\\n' \"$i\"; done | "+str(binary)+" group post\r")
+        cmd=("for i in $(seq -w 1 36); do printf 'TRACE-LINE-%s: diagnostic detail 中文\\n' \"$i\"; done | "+str(binary)+" group send\r")
         term.send(cmd.encode())
         hit("Team",True)
         folded=wait(lambda s:"Show all" in s and "TRACE-LINE-01" in s,"long output folded")
@@ -284,7 +284,7 @@ os.execv("/bin/bash",["/bin/bash","--noprofile","--norc","-i"])
         # Generate rows via actual Agent CLI, then inspect real scrolling.
         term.send(b"\x1b1")
         for i in range(20):
-            term.send((str(binary)+f" group post 'MESSAGE-{i:02}'\r").encode())
+            term.send((str(binary)+f" group send 'MESSAGE-{i:02}'\r").encode())
         hit("Team",True)
         wait(lambda s:"Browsing history" in s and "TRACE-LINE-01" in s,"old history anchor retained after incoming messages")
         assert messages()[-1]["text"]=="MESSAGE-19",messages()[-1]

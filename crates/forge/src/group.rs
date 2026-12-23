@@ -37,10 +37,17 @@ pub enum GroupCommand {
         #[arg(long)]
         json: bool,
     },
-    /// Share a finding, question or decision. Never wakes anyone.
-    Post {
-        /// Message; omit to read stdin.
+    /// Send a Group message; --to notifies members, --reply links to an entry.
+    Send {
+        /// Message; omit to read stdin. Body @mentions are plain text.
         text: Option<String>,
+        /// Notify current Group member(s): @name, or @a,@b.
+        #[arg(long)]
+        to: Option<String>,
+        /// Link to an entry; answering a directed message without --to (or
+        /// with only its author as --to) allows up to two return reminders.
+        #[arg(long)]
+        reply: Option<String>,
         /// Declare what you are working on now (replaces your previous intent).
         #[arg(long, conflicts_with = "decision")]
         intent: bool,
@@ -51,31 +58,6 @@ pub enum GroupCommand {
         #[arg(long = "ref", value_name = "REF")]
         refs: Vec<String>,
         /// Idempotency key: a retry with the same key never duplicates.
-        #[arg(long)]
-        key: Option<String>,
-        #[arg(long)]
-        json: bool,
-    },
-    /// Ask one or more members for help; they are woken once.
-    Ask {
-        /// Member(s): @name, or @a,@b.
-        to: String,
-        /// Request; omit to read stdin.
-        text: Option<String>,
-        #[arg(long = "ref", value_name = "REF")]
-        refs: Vec<String>,
-        #[arg(long)]
-        key: Option<String>,
-        #[arg(long)]
-        json: bool,
-    },
-    /// Answer an entry. Answering a request wakes the asker (up to two replies per addressee).
-    Reply {
-        id: String,
-        /// Answer; omit to read stdin.
-        text: Option<String>,
-        #[arg(long = "ref", value_name = "REF")]
-        refs: Vec<String>,
         #[arg(long)]
         key: Option<String>,
         #[arg(long)]
@@ -265,7 +247,7 @@ mod local {
     /// stat per refresh and a workspace without Groups costs one failed read_dir.
     pub(crate) fn notices(root: &Path) -> Result<Vec<forge_app::ReportNotice>> {
         use forge_app::group_space::Kind;
-        use std::{collections::HashMap, sync::Mutex, time::SystemTime};
+        use std::{collections::{HashMap, HashSet}, sync::Mutex, time::SystemTime};
         const STALE_MS: u64 = 6 * 3600 * 1000;
         struct Light {
             seq: u64,
@@ -333,14 +315,21 @@ mod local {
                     light
                 }
             };
+            let answers: HashSet<_> = entries
+                .iter()
+                .filter(|r| r.kind == Kind::Reply)
+                .flat_map(|r| {
+                    r.re.into_iter().flat_map(move |re| {
+                        r.to.iter().map(move |id| (re, r.from.as_str(), id.as_str()))
+                    })
+                })
+                .collect();
             for ask in entries
                 .iter()
                 .filter(|e| e.kind == Kind::Ask && e.at + STALE_MS > now)
             {
                 for target in &ask.to {
-                    let answered = entries.iter().any(|r| {
-                        r.kind == Kind::Reply && r.re == Some(ask.seq) && &r.from == target
-                    });
+                    let answered = answers.contains(&(ask.seq, target.as_str(), ask.from.as_str()));
                     if answered {
                         continue;
                     }
@@ -349,7 +338,7 @@ mod local {
                         worker: ask.from.clone(),
                         worker_name: Some(ask.name.clone()),
                         task: format!("#{}", ask.seq),
-                        label: "Waiting",
+                        label: "Unreplied",
                     });
                 }
             }
@@ -496,9 +485,18 @@ mod local {
         };
         let kind = match (e.kind, e.re) {
             (Kind::Post, _) => e.tag.clone().unwrap_or_default(),
-            (Kind::Ask, _) => "ask".to_owned(),
+            (Kind::Ask, Some(re)) => format!("directed; reply to #{re}"),
+            (Kind::Ask, None) => "directed".to_owned(),
             (Kind::Reply, Some(re)) => format!("reply to #{re}"),
             (Kind::Reply, None) => "reply".to_owned(),
+        };
+        let kind = if e.kind != Kind::Post {
+            match &e.tag {
+                Some(tag) => format!("{kind}; {tag}"),
+                None => kind,
+            }
+        } else {
+            kind
         };
         let kind = if kind.is_empty() {
             String::new()
@@ -610,8 +608,10 @@ mod local {
                 let _ = e;
                 render(r, &thread, true, json, "")
             }
-            GroupCommand::Post {
+            GroupCommand::Send {
                 text,
+                to,
+                reply,
                 intent,
                 decision,
                 refs,
@@ -621,70 +621,32 @@ mod local {
                 let tag = intent
                     .then(|| "intent".to_owned())
                     .or(decision.then(|| "decision".to_owned()));
-                write(
-                    &ctx,
-                    Kind::Post,
-                    vec![],
-                    None,
-                    tag,
-                    refs,
-                    key,
-                    read_text(text)?,
-                    json,
-                )
-            }
-            GroupCommand::Ask {
-                to,
-                text,
-                refs,
-                key,
-                json,
-            } => {
+                let re = reply.as_deref().map(space::parse_seq).transpose()?;
                 let mut targets: Vec<Target> = Vec::new();
-                for who in to.split(',').filter(|w| !w.trim().is_empty()) {
-                    let m = r.find(who)?;
-                    if !targets.iter().any(|t| t.id == m.id) {
-                        targets.push(Target {
-                            id: m.id.clone(),
-                            name: m.name.clone(),
-                        });
+                let kind = if let Some(to) = to {
+                    for who in to.split(',').filter(|w| !w.trim().is_empty()) {
+                        let m = r.find(who)?;
+                        if !targets.iter().any(|t| t.id == m.id) {
+                            targets.push(Target {
+                                id: m.id.clone(),
+                                name: m.name.clone(),
+                            });
+                        }
                     }
-                }
-                ensure!(
-                    !targets.is_empty(),
-                    "name who to ask, e.g. forge group ask @claude \"…\""
-                );
-                write(
-                    &ctx,
-                    Kind::Ask,
-                    targets,
-                    None,
-                    None,
-                    refs,
-                    key,
-                    read_text(text)?,
-                    json,
-                )
-            }
-            GroupCommand::Reply {
-                id,
-                text,
-                refs,
-                key,
-                json,
-            } => {
-                let seq = space::parse_seq(&id)?;
-                write(
-                    &ctx,
-                    Kind::Reply,
-                    vec![],
-                    Some(seq),
-                    None,
-                    refs,
-                    key,
-                    read_text(text)?,
-                    json,
-                )
+                    ensure!(
+                        !targets.is_empty(),
+                        "name who to notify, e.g. forge group send --to @claude \"…\""
+                    );
+                    // An explicit address proposes a directed message. The
+                    // store recognizes a sole original sender address as an
+                    // ordinary answer to a directed message under the log lock.
+                    Kind::Ask
+                } else if re.is_some() {
+                    Kind::Reply
+                } else {
+                    Kind::Post
+                };
+                write(&ctx, kind, targets, re, tag, refs, key, read_text(text)?, json)
             }
             GroupCommand::Catchup {
                 peek,
@@ -769,13 +731,17 @@ mod local {
             text,
         })?;
         let e = &done.entry;
-        let mut woke = false;
+        let mut queued = Vec::new();
         if e.wake {
             for t in &e.to {
-                woke |= mark_wake(&ctx.runtime, &t.id, &r.root, r.group).is_ok();
+                if mark_wake(&ctx.runtime, &t.id, &r.root, r.group).is_ok()
+                    && ctx.wake_available
+                {
+                    queued.push(t.name.clone());
+                }
             }
         }
-        let reminders = woke && ctx.wake_available;
+        let reminders = !queued.is_empty();
         let unread = s
             .since_cursor(s.load_cursor(&r.me.id)?.unwrap_or_default())
             .map(|(v, _)| v.iter().filter(|x| x.from != r.me.id).count())
@@ -783,7 +749,8 @@ mod local {
         if json {
             return print_json(json!({
                 "ok": true, "id": e.seq, "duplicate": done.duplicate, "kind": e.kind,
-                "to": e.to, "reminder": if e.wake { Value::Bool(reminders) } else { Value::Null },
+                "to": e.to, "re": e.re,
+                "reminder": if e.wake && !done.duplicate { Value::Bool(reminders) } else { Value::Null },
                 "unread": unread,
             }));
         }
@@ -792,32 +759,20 @@ mod local {
         } else {
             ""
         };
-        let names =
-            e.to.iter()
-                .map(|t| t.name.clone())
-                .collect::<Vec<_>>()
-                .join(", ");
-        match e.kind {
-            Kind::Post => println!("posted #{}{dup}", e.seq),
-            Kind::Ask => println!(
-                "asked {names} as #{}{dup}. {} Keep working or end your turn.",
-                e.seq,
-                if reminders {
-                    "They get one reminder; you are reminded when they reply."
-                } else {
-                    "Automatic reminders are unavailable, so they see it at their next 'forge group catchup'."
-                }
-            ),
-            Kind::Reply => println!(
-                "replied to #{}{dup}{}",
-                e.re.unwrap_or(0),
-                if e.wake && reminders {
-                    format!("; {names} gets one reminder")
-                } else {
-                    String::new()
-                }
-            ),
+        let mut receipt = format!("sent #{}{dup}", e.seq);
+        if let Some(re) = e.re {
+            receipt.push_str(&format!(" (reply to #{re})"));
         }
+        if !done.duplicate {
+            if reminders {
+                receipt.push_str(&format!("; reminder queued: {}", queued.join(", ")));
+            } else if e.wake {
+                receipt.push_str("; automatic reminder unavailable");
+            } else {
+                receipt.push_str("; no wake");
+            }
+        }
+        println!("{receipt}");
         if unread > 0 {
             println!(
                 "{unread} unread entr{} for you: forge group catchup",
@@ -848,13 +803,22 @@ mod local {
         let last = |id: &str| recent.iter().rev().find(|e| e.from == id).map(|e| e.at);
         let live_ids: Vec<&str> = r.members.iter().map(|m| m.id.as_str()).collect();
         let mut gone: Vec<(&str, &str, u64)> = Vec::new();
-        for e in recent.iter().rev() {
-            if !e.is_user_message()
-                && !live_ids.contains(&e.from.as_str())
-                && !gone.iter().any(|g| g.0 == e.from)
-                && gone.len() < 5
+        // A former member may only appear as the addressee of a directed
+        // message. Do not hide their departure when older history is omitted
+        // from the bounded unanswered-message projection.
+        'history: for e in recent.iter().rev() {
+            for (id, name) in std::iter::once((e.from.as_str(), e.name.as_str()))
+                .chain(e.to.iter().map(|t| (t.id.as_str(), t.name.as_str())))
             {
-                gone.push((&e.from, &e.name, e.at));
+                if id != "@user"
+                    && !live_ids.contains(&id)
+                    && !gone.iter().any(|g| g.0 == id)
+                {
+                    gone.push((id, name, e.at));
+                    if gone.len() == 5 {
+                        break 'history;
+                    }
+                }
             }
         }
         let latest_goal = recent.iter().rev().find(|e| e.is_user_goal());
@@ -864,9 +828,18 @@ mod local {
             .rev()
             .take(3)
             .collect();
-        let waits: Vec<_> = all_open
+        // Unanswered directed messages are observations, not a task queue.
+        // Prefer the caller's own exchanges and keep status output bounded.
+        const MAX_STATUS_WAITS: usize = 12;
+        let waiting_total: usize = all_open.iter().map(|o| o.waiting.len()).sum();
+        let recent_waits = || all_open
             .iter()
-            .flat_map(|o| o.waiting.iter().map(move |t| (o.ask, *t)))
+            .rev()
+            .flat_map(|o| o.waiting.iter().map(move |t| (o.ask, *t)));
+        let waits: Vec<_> = recent_waits()
+            .filter(|(a, t)| a.from == r.me.id || t.id == r.me.id)
+            .chain(recent_waits().filter(|(a, t)| a.from != r.me.id && t.id != r.me.id))
+            .take(MAX_STATUS_WAITS)
             .collect();
         if json {
             let members: Vec<Value> = r.members.iter().map(|m| {
@@ -884,9 +857,11 @@ mod local {
                 "members": members,
                 "left": gone.iter().map(|g| json!({"id": g.0, "name": g.1, "last_entry_ms": g.2})).collect::<Vec<_>>(),
                 "waiting": waits.iter().map(|(a, t)| json!({"entry": a.seq, "from": a.name, "from_id": a.from, "on": t.name, "on_id": t.id, "since_ms": a.at})).collect::<Vec<_>>(),
+                "waiting_total": waiting_total,
+                "waiting_omitted": waiting_total - waits.len(),
                 "decisions": decisions.iter().map(|e| entry_json(r, e, false)).collect::<Vec<_>>(),
                 "unread": unread, "entries": s.end()?.seq,
-                "note": "observed = runtime facts; declared = what a member said about itself; nothing here is inferred",
+                "note": "observed = runtime facts; declared = what a member said about itself; waiting = unanswered directed messages, not tasks; nothing here is inferred",
             }));
         }
         println!("Group {} · you are {}", r.group, r.my_display_name());
@@ -929,7 +904,7 @@ mod local {
             println!("  {name} · left (last entry {} ago)", age(*at));
         }
         if !waits.is_empty() {
-            println!("Waiting:");
+            println!("Unanswered directed messages (not task assignments):");
             for (a, t) in &waits {
                 let from = if a.from == r.me.id {
                     "you".to_owned()
@@ -954,6 +929,9 @@ mod local {
                         .replace('\n', " ")
                 );
             }
+        }
+        if waiting_total > waits.len() {
+            println!("  ({} other unanswered recipients omitted; forge group log for history)", waiting_total - waits.len());
         }
         for e in &decisions {
             println!(
@@ -1124,7 +1102,7 @@ mod local {
         for e in &shown {
             println!("{}", line(r, e, e.is_user_message() && mine(e)));
             if mine(e) && (e.kind == Kind::Ask || e.is_user_message()) {
-                println!("    → answer with: forge group reply {} \"…\"", e.seq);
+                println!("    → answer with: forge group send --reply {} \"…\"", e.seq);
             }
         }
         if more {
@@ -1191,7 +1169,7 @@ mod tests {
         let n = local::notices(root).unwrap();
         assert_eq!(
             (n[0].controller.as_str(), n[0].worker.as_str(), n[0].label),
-            ("b", "a", "Waiting")
+            ("b", "a", "Unreplied")
         );
         space
             .append(draft("b", Kind::Reply, &[], Some(2), "done"))

@@ -13,6 +13,7 @@
 use anyhow::{bail, ensure, Context, Result};
 use serde::{Deserialize, Serialize};
 use std::{
+    collections::HashSet,
     fs::{self, File, OpenOptions},
     io::{Read, Seek, SeekFrom, Write},
     path::{Path, PathBuf},
@@ -28,9 +29,6 @@ const MAX_USER_TARGETS: usize = 64;
 const USER_AUTHOR: &str = "@user";
 /// Same author, kind, addressees and text inside this window is one message.
 const DUPLICATE_WINDOW_MS: u64 = 120_000;
-/// Unanswered requests one member may have outstanding to one other member.
-pub const MAX_OPEN_PER_PAIR: usize = 3;
-pub const MAX_OPEN_TOTAL: usize = 8;
 /// Maximum wake-producing direct replies one addressee may send to one Ask
 /// (e.g. an acknowledgement followed by the completed result).
 pub const MAX_REPLY_WAKES_PER_ASK: usize = 2;
@@ -44,7 +42,7 @@ pub enum Kind {
     /// Free text for whoever needs it. Agent posts never wake anyone.
     /// Explicitly addressed human UI messages may request a reminder.
     Post,
-    /// A request addressed to specific members. Wakes them once.
+    /// A directed message to specific members. Wakes them once and allows an answer.
     Ask,
     /// Answer to an entry. Wakes the asker only when it answers a request.
     Reply,
@@ -442,7 +440,7 @@ impl Space {
         self.append_validated(draft, true)
     }
 
-    fn append_validated(&self, draft: Draft, user: bool) -> Result<Appended> {
+    fn append_validated(&self, mut draft: Draft, user: bool) -> Result<Appended> {
         let _lock = self.lock()?;
         let path = self.log();
         let len = fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
@@ -453,13 +451,34 @@ impl Space {
             path.display()
         );
         self.repair_torn_tail(len)?;
-        // UI retry keys remain valid even after a large amount of chatter.
-        let needs_full = draft.kind != Kind::Post || user && draft.key.is_some();
+        // Explicit retry keys remain valid even after a large amount of chatter.
+        let needs_full = draft.kind != Kind::Post || draft.key.is_some();
         let window = if needs_full {
             self.all()?
         } else {
             self.tail_entries_for_dedupe()?
         };
+        // Resolve the parent and normalize delivery under the same log lock,
+        // before idempotency. Repeating only the original sender's address
+        // when answering a directed message is the same reply, not a new
+        // directed request. Other explicit addresses remain a new message.
+        let parent = draft.re.map(|re| {
+            window.iter().find(|e| e.seq == re).with_context(|| {
+                format!("no entry #{re} in this Group. Run 'forge group log' to see entry numbers")
+            })
+        }).transpose()?;
+        if draft.kind == Kind::Ask
+            && draft.to.len() == 1
+            && parent.is_some_and(|p| {
+                p.kind == Kind::Ask
+                    && p.from != draft.from
+                    && p.to.iter().any(|t| t.id == draft.from)
+                    && draft.to[0].id == p.from
+            })
+        {
+            draft.kind = Kind::Reply;
+            draft.to.clear();
+        }
         // Two deliberate human sends of identical text are separate events;
         // only a stable explicit retry key is deduplicated for the UI.
         if !user || draft.key.is_some() {
@@ -479,33 +498,13 @@ impl Space {
         let mut to = draft.to.clone();
         match draft.kind {
             Kind::Post => wake = user && !to.is_empty(),
-            Kind::Ask => {
-                let open = open_asks(&window);
-                let mine = open.iter().filter(|o| o.ask.from == draft.from);
-                ensure!(
-                    mine.clone().count() < MAX_OPEN_TOTAL,
-                    "you already have {MAX_OPEN_TOTAL} unanswered requests. Wait for replies (forge group status) or use 'forge group post' for information that needs no answer"
-                );
-                for target in &draft.to {
-                    let pending = mine
-                        .clone()
-                        .filter(|o| o.waiting.iter().any(|w| w.id == target.id))
-                        .count();
-                    ensure!(
-                        pending < MAX_OPEN_PER_PAIR,
-                        "{} already has {pending} unanswered requests from you. Wait for a reply, or use 'forge group post' to leave a note",
-                        target.name
-                    );
-                }
-                wake = true;
-            }
+            // A directed message requests attention, not a mandatory reply.
+            // Unanswered history never prevents a new message. The runtime
+            // independently limits reminders and the log retains every send.
+            Kind::Ask => wake = true,
             Kind::Reply => {
                 let re = draft.re.context("reply needs the entry number")?;
-                let parent = window.iter().find(|e| e.seq == re).with_context(|| {
-                    format!(
-                        "no entry #{re} in this Group. Run 'forge group log' to see entry numbers"
-                    )
-                })?;
+                let parent = parent.context("reply needs a valid entry number")?;
                 if parent.from != draft.from {
                     to = vec![Target {
                         id: parent.from.clone(),
@@ -669,13 +668,15 @@ fn validate(d: &Draft, user: bool) -> Result<()> {
                 !d.to.is_empty() && d.to.len() <= MAX_TARGETS,
                 "a request needs 1-{MAX_TARGETS} addressees"
             );
-            ensure!(d.re.is_none(), "a request cannot be a reply");
             ensure!(
                 d.to.iter().all(|t| t.id != d.from),
-                "you cannot ask yourself. Use 'forge group post' for notes"
+                "you cannot ask yourself. Use 'forge group send' for notes"
             );
         }
-        Kind::Reply => ensure!(d.re.is_some(), "reply needs the entry number"),
+        Kind::Reply => ensure!(
+            d.re.is_some() && d.to.is_empty(),
+            "an ordinary reply needs the entry number and no explicit addressees"
+        ),
     }
     Ok(())
 }
@@ -708,7 +709,8 @@ fn same_content(e: &Entry, d: &Draft) -> bool {
     if e.kind != d.kind
         || e.re != d.re
         || e.text != d.text
-        || (e.is_user_message() && e.tag != d.tag)
+        || e.tag != d.tag
+        || e.refs != d.refs
     {
         return false;
     }
@@ -730,9 +732,18 @@ pub struct OpenAsk<'a> {
     pub waiting: Vec<&'a Target>,
 }
 
-/// Requests that still have an addressee who has not replied. Derived from
-/// the log; there is no separate request state to drift out of sync.
+/// Directed messages whose addressees have not replied in the shared log.
+/// This is observation, not a required response or separate task state.
 pub fn open_asks(entries: &[Entry]) -> Vec<OpenAsk<'_>> {
+    let answers: HashSet<_> = entries
+        .iter()
+        .filter(|r| r.kind == Kind::Reply)
+        .flat_map(|r| {
+            r.re.into_iter().flat_map(move |re| {
+                r.to.iter().map(move |t| (re, r.from.as_str(), t.id.as_str()))
+            })
+        })
+        .collect();
     entries
         .iter()
         .filter(|e| e.kind == Kind::Ask)
@@ -741,9 +752,7 @@ pub fn open_asks(entries: &[Entry]) -> Vec<OpenAsk<'_>> {
                 .to
                 .iter()
                 .filter(|t| {
-                    !entries
-                        .iter()
-                        .any(|r| r.kind == Kind::Reply && r.re == Some(ask.seq) && r.from == t.id)
+                    !answers.contains(&(ask.seq, t.id.as_str(), ask.from.as_str()))
                 })
                 .collect();
             (!waiting.is_empty()).then_some(OpenAsk { ask, waiting })

@@ -45,7 +45,7 @@ enum Command {
         #[command(subcommand)]
         command: agent::AgentCommand,
     },
-    /// Work with the other Agents in your Group: status, post, ask, reply, catchup.
+    /// Work with the other Agents in your Group: status, send, catchup, search.
     Group {
         #[command(subcommand)]
         command: group::GroupCommand,

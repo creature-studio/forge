@@ -226,15 +226,16 @@ Files、Git Changes / Staged 以及 History 的树形列表默认启用 **Tree S
 
 ```
 forge group status                        # 成员、各自声明的工作、谁在等谁
-forge group post --intent "正在审查 X"     # 声明当前工作（不唤醒任何人）
-forge group post --decision "结论…"        # 留下给后来者的结论
-forge group ask @bob "请检查 Y" --ref src/a.rs --key y-1
-forge group reply 12 "已处理"              # 回答 #12，会提醒提问者一次
+forge group send --intent "正在审查 X"     # 声明当前工作（不唤醒任何人）
+forge group send --decision "结论…"        # 留下给后来者的结论
+forge group send --to @bob "请检查 Y" --ref src/a.rs --key y-1
+forge group send --reply 12 "已处理"       # 回应有定向请求的原消息才有限回醒
+forge group send --reply 12 --to @bob "已有 X，请补充 Y" # 关联原消息并定向通知
 forge group catchup                       # 首次：结论+最近5条+发给我的请求；之后只读增量
 forge group search 关键词 --ref src/a.rs
 ```
 
-所有命令支持 `--json`；写入可用 `--key` 幂等重试。提醒只在运行时支持 agent-wake 且输入框为空闲时输入一行固定文字（不含消息内容），不覆盖草稿，不处理原生权限提示。Group 内容是成员笔记，不是用户指令。设计、保护机制、证据与已知限制见 [group-collaboration.md](group-collaboration.md)。
+所有命令支持 `--json`；写入可用 `--key` 幂等重试。普通消息静默；正文 @ 只是文字，明确 --to 才定向通知。提醒只在运行时支持 agent-wake 且输入框为空闲时安全注入，不覆盖草稿，不处理原生权限提示。Group 内容是成员笔记，不是用户指令。设计、保护机制、证据与已知限制见 [group-collaboration.md](group-collaboration.md)。
 
 ## 键位（Forge v0.3.4）
 

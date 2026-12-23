@@ -143,16 +143,22 @@ post. The user-authored Context is not an Agent scratchpad.
 | Command | Purpose |
 | --- | --- |
 | `forge group status [--json]` | Goals (including latest Group goal as history), members, declared work, waits, decisions, unread count |
-| `forge group post "text" [--intent] [--decision] [--ref R] [--key K]` | Share a note. Never wakes anyone. `--intent` replaces your current declared work; `--decision` marks a conclusion kept for later members |
-| `forge group ask @name[,@b] "text" [--ref R] [--key K]` | Directed request. Wakes the target once |
-| `forge group reply <id> "text"` | Answer an entry. Answering an ask wakes the asker (up to two direct replies per addressee) |
+| `forge group send "text" [--to @name[,@b]] [--reply ID] [--intent / --decision] [--ref R] [--key K]` | Send once to the shared log. No recipient means ordinary quiet chat; explicit `--to` queues a safe directed notification. `--reply` links a message independently; answering a directed parent without new recipients may notify its author (up to two direct replies per addressee). `--intent` declares work; `--decision` records a conclusion. |
 | `forge group catchup [--peek] [--max-bytes N] [--json]` | First: latest goal background if not addressed to you, decisions, recent entries, open requests and direct traffic; later: only new entries. Excess direct traffic is paged, not skipped. `--peek` does not advance |
 | `forge group log [--since N] [--limit N] [--from M] [--tag T] [--full] [--json]` | Read the record |
 | `forge group show <id>` | One entry in full with replies |
 | `forge group search words… [--from] [--tag] [--ref] [--limit] [--full]` | Search the whole record |
 
-Text can come from stdin (omit the argument). Writes print a receipt with the
-entry number, whether a reminder can be delivered, and your unread count.
+Text can come from stdin (omit the argument). Use one send command for normal
+talk, explicitly addressing peers, and replying to an entry. The body remains
+text: an @mention in a quoted message, code or email cannot notify a peer.
+A new explicit recipient and a reply reference can be combined; the explicit
+recipient determines directed attention rather than implicitly notifying the
+parent author. When answering a directed message addressed to you, naming
+only its author again is equivalent to an ordinary reply, not a new request.
+A plain reply to an ordinary message does not start a new notification chain. A directed message is a request for attention, not an
+assignment or required reply. Writes print a receipt with the entry number,
+notification state (queued is not receipt), and your unread count.
 Errors say what to do next (unknown or ambiguous `@name` lists the members;
 an unbound session explains how to bind; a departed member says so).
 Write commands are idempotent with `--key`: the same author and key with the
@@ -169,12 +175,12 @@ entries about it.
 `status` never mixes sources.
 
 - **Observed** (runtime): alive or exited, profile, stable Agent name (`Atlas`, `Nova`, or custom `--name`/rename, separate from CLI type and dynamic window titles), pid.
-- **Declared** (the member's own `post --intent`): what it says it is doing.
+- **Declared** (the member's own `send --intent`): what it says it is doing.
 - **Left**: authors in the log whose session is gone. They stay listed so that
-  an ask to them is visible as "waiting on a departed member".
+  a directed message to them remains visible as unreplied or departed.
 
 Existing user aliases (`session_alias`) in saved sessions are preserved.
-`forge group ask @Name` matches case-insensitively against both the display name
+`forge group send --to @Name` matches case-insensitively against both the display name
 and its lowercase `@handle`. Renaming a session (`forge session rename <id> <name>`
 or sidebar Rename) updates group display and `@addressing` while keeping the
 internal session ID unchanged.
@@ -232,10 +238,10 @@ The log is the only source of truth. Reminders are derived and loss-tolerant:
    nothing is resent. If the guard refuses (no input was queued) the claim is
    released and it retries on a later tick.
 5. Budget: at most 6 reminders per member per 10 minutes; more are recorded as
-   suppressed, still visible through `catchup`. At most 3 open asks per
-   author→target pair and 8 open asks per author in a Group; the next one is rejected with
-   an actionable error. Open asks are derived from the log (an ask is open until
-   a reply names it), not stored.
+   suppressed, still visible through `catchup`. Directed messages may be FYI;
+   the absence of a reply is observational, not a permanent quota or a task
+   state. Unanswered directed messages are derived from the log, not stored.
+   Every message remains subject to the member, text and log-size bounds.
 
 Wake only works where Forge can recognise the Agent composer (currently the
 `codex` single- or two-line footer, `claude`, `agy`, `opencode`, and a positively recognised empty native `droid` composer) and the runtime advertises
@@ -319,7 +325,7 @@ binding, so they have no Group space unless the user binds them.
 
 Click a Group name for its chat; the sidebar remains an independent session
 and Group view. A member with an unanswered directed Agent request shows the
-existing Waiting notice; a delivered answer shows the Reply notice. Notices
+existing Unreplied notice; a delivered answer shows the Reply notice. Notices
 are cached by log length and mtime and become stale after 6 hours. Those
 notices are not a human-message delivery or task-completion tracker.
 
@@ -340,8 +346,9 @@ composer; **mock Agents, not evidence about real models**):
 - B: a new member, after the original sessions are gone, gets decisions, search
   and ref queries; first catchup 866 B with a 303-entry log; empty catchup 24 B.
 - D: busy and draft-bearing composers are not typed into; duplicate keys give
-  one entry and one wake; a replayed marker gives no second reminder; the 4th
-  open ask is rejected; a departed member produces a recoverable error; 20
+  one entry and one wake; a replayed marker gives no second reminder; previously the fourth unanswered ask was rejected (this old permanent
+  limit has been replaced by bounded reminders without rejecting ordinary
+  directed messages); a departed member produces a recoverable error; 20
   concurrent posts stay dense; the 7th wake within the budget window is
   suppressed yet visible.
 - E: idle runtime host 0.000 % CPU over 10 s, RSS about 19 MB; a pending hint
