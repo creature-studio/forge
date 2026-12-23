@@ -91,6 +91,9 @@ struct TerminalCallbacks {
 }
 
 impl vt100::Callbacks for TerminalCallbacks {
+    fn full_reset(&mut self, _: &mut vt100::Screen) {
+        self.program_status.full_reset();
+    }
     fn unhandled_osc(&mut self, _: &mut vt100::Screen, params: &[&[u8]]) {
         if self.clipboard.osc(params) {
             return;
@@ -313,6 +316,8 @@ pub struct EmbeddedTerminal {
     pub id: u64,
     visible: bool,
     focused: bool,
+    image_focus_epoch: Arc<AtomicU64>,
+    native_images: Arc<Mutex<forge_runtime::image_retention::RetainedImages>>,
     pub maximized: bool,
     pub revision: Arc<AtomicU64>,
     pub drawn_revision: u64,
@@ -351,6 +356,7 @@ pub struct EmbeddedTerminal {
     pub(super) sidebar_group: Option<String>,
     pub(super) context_binding: crate::group_context::Binding,
     pub(super) session_alias: Option<String>,
+    pub(super) agent_name: Option<String>,
     pub(super) is_controller: bool,
     tab_title: Arc<Mutex<TabTitle>>,
     search: search::Search,
@@ -391,6 +397,19 @@ impl EmbeddedTerminal {
         }
         Ok(())
     }
+    pub(super) fn rename_persistent(
+        &self,
+        name: Option<String>,
+        custom: bool,
+    ) -> anyhow::Result<()> {
+        #[cfg(unix)]
+        if let TerminalChild::Remote(h) = &self.child {
+            return remote::rename(h.id(), name, custom);
+        }
+        #[cfg(not(unix))]
+        let _ = (name, custom);
+        Ok(())
+    }
     pub(super) fn start_persistent(
         cwd: &Path,
         width: u16,
@@ -398,14 +417,34 @@ impl EmbeddedTerminal {
         notify: Arc<tokio::sync::Notify>,
         profile: Option<&shell::ShellProfile>,
         workspace: &Path,
+        agent_name: Option<String>,
+        agent_name_custom: bool,
     ) -> anyhow::Result<Self> {
         #[cfg(unix)]
         {
-            remote::start(cwd, width, height, notify, profile, workspace)
+            remote::start(
+                cwd,
+                width,
+                height,
+                notify,
+                profile,
+                workspace,
+                agent_name,
+                agent_name_custom,
+            )
         }
         #[cfg(not(unix))]
         {
-            let _ = (cwd, width, height, notify, profile, workspace);
+            let _ = (
+                cwd,
+                width,
+                height,
+                notify,
+                profile,
+                workspace,
+                agent_name,
+                agent_name_custom,
+            );
             anyhow::bail!("persistent terminal runtime is not supported on this platform")
         }
     }
@@ -427,7 +466,6 @@ impl EmbeddedTerminal {
         info: forge_runtime::SessionInfo,
         notify: Arc<tokio::sync::Notify>,
     ) -> anyhow::Result<Self> {
-        crate::agent_shadow::learning::initialize();
         remote::attach(info, notify)
     }
 
@@ -443,9 +481,13 @@ impl EmbeddedTerminal {
     }
 
     pub(super) fn set_focused(&mut self, focused: bool) {
+        let before = self.focused;
         self.focused = focused
             && self.visible
             && ((!self.ended.load(Ordering::Acquire) && !self.disconnected()) || self.search.open);
+        if self.focused != before {
+            self.image_focus_epoch.fetch_add(1, Ordering::AcqRel);
+        }
         if !self.focused {
             if let Ok(mut parser) = self.parser.lock() {
                 parser.callbacks_mut().clipboard.revoke();
@@ -498,7 +540,6 @@ impl EmbeddedTerminal {
         profile: Option<&shell::ShellProfile>,
         history: Option<&HistorySnapshot>,
     ) -> anyhow::Result<Self> {
-        crate::agent_shadow::learning::initialize();
         let imported = history.and_then(|h| h.import_text().map(|text| (h.width(), text)));
         let cols = imported.as_ref().map_or(width.max(1), |(width, _)| *width);
         let rows = height.max(1);
@@ -516,6 +557,14 @@ impl EmbeddedTerminal {
             cmd
         };
         cmd.env("TERM", "xterm-256color");
+        if let Some(profile) = profile {
+            forge_runtime::launch_env::isolate_opencode_tabs(
+                &mut cmd,
+                Some(&profile.id),
+                profile.is_agent,
+            )?;
+            forge_runtime::launch_env::normalize_grok_terminal(&mut cmd, Some(&profile.id), profile.is_agent);
+        }
         let child = pty.slave.spawn_command(cmd)?;
         // A shell's own foreground group is not a mouse-aware child. Explicit
         // agent/custom application profiles keep normal mouse negotiation.
@@ -656,6 +705,10 @@ impl EmbeddedTerminal {
                     sync.closed = true;
                     sync.gate = FrameGate::default();
                 }
+                if let Ok(mut parser) = read_parser.lock() {
+                    parser.callbacks_mut().program_status.end_activity();
+                    read_parser_revision.fetch_add(1, Ordering::Release);
+                }
                 read_sync_state.1.notify_all();
                 read_sync_update.store(false, Ordering::Release);
                 read_revision.fetch_add(1, Ordering::Release);
@@ -667,6 +720,8 @@ impl EmbeddedTerminal {
             id: NEXT_TERMINAL_ID.fetch_add(1, Ordering::Relaxed),
             visible: true,
             focused: true,
+            image_focus_epoch: Arc::new(AtomicU64::new(1)),
+            native_images: Default::default(),
             maximized: false,
             revision,
             drawn_revision: 0,
@@ -710,6 +765,7 @@ impl EmbeddedTerminal {
             sidebar_group: None,
             context_binding: crate::group_context::Binding::Unbound,
             session_alias: None,
+            agent_name: None,
             is_controller: false,
             is_agent: profile.is_some_and(|p| p.is_agent),
             agent_observation: Mutex::default(),
@@ -722,12 +778,6 @@ impl EmbeddedTerminal {
 
     pub(super) fn is_agent(&self) -> bool {
         self.is_agent
-    }
-
-    pub(super) fn learning_profile(&self) -> Option<&str> {
-        self.launch_profile
-            .as_deref()
-            .filter(|p| self.is_agent && !p.is_empty())
     }
 
     /// Sample only committed, live terminal screens, never scrolled history.
@@ -753,14 +803,7 @@ impl EmbeddedTerminal {
                 if observation.needs_sample(revision) && !self.sync_update.load(Ordering::Acquire) {
                     let native_report = parser.callbacks().program_status;
                     if observation.sample_native(native_report, revision, self.is_visible()) {
-                        let status = observation.status(self.is_visible());
-                        observation.capture_native_learning(
-                            profile,
-                            revision,
-                            screen,
-                            native_report.phase,
-                        );
-                        return status;
+                        return observation.status(self.is_visible());
                     }
                     if !supports_screen {
                         observation.sample(profile, revision, "", self.is_visible());
@@ -776,76 +819,6 @@ impl EmbeddedTerminal {
             }
         }
         observation.status(self.is_visible())
-    }
-
-    pub(super) fn has_learning_sample(&self) -> bool {
-        self.agent_observation
-            .lock()
-            .map(|observation| observation.has_learning_sample())
-            .unwrap_or(false)
-    }
-
-    pub(super) fn record_learning_feedback(
-        &self,
-        label: crate::agent_shadow::learning::Label,
-    ) -> bool {
-        self.agent_observation
-            .lock()
-            .map(|observation| observation.label_latest_learning_sample(label))
-            .unwrap_or(false)
-    }
-
-    /// Optional second opinion for presentation. Never used by input,
-    /// permission, dispatch, or lifecycle decisions.
-    // The sidebar can paint before the terminal pane in the same frame.
-    // A newer pane snapshot must not acknowledge an older neural prediction.
-    pub(super) fn neural_hint_stale(&self) -> bool {
-        use crate::agent_shadow::mode;
-        if !self.is_agent
-            || !mode().is_ml()
-            || self.sync_update.load(Ordering::Acquire)
-            || self.ended.load(Ordering::Acquire)
-            || self.disconnected()
-        {
-            return false;
-        }
-        self.agent_observation.lock().is_ok_and(|observation| {
-            observation
-                .shadow
-                .needs_refresh(self.parser_revision.load(Ordering::Acquire))
-        })
-    }
-
-    pub(super) fn agent_shadow_hint(&self) -> Option<String> {
-        use crate::agent_shadow;
-        let mode = agent_shadow::mode();
-        if mode == agent_shadow::Mode::Off
-            || !self.is_agent
-            || self.disconnected()
-            || self.ended.load(Ordering::Acquire)
-        {
-            return None;
-        }
-        let mut observation = self.agent_observation.lock().ok()?;
-        let revision = self.parser_revision.load(Ordering::Acquire);
-        if observation.shadow.revision != Some(revision) {
-            if self.sync_update.load(Ordering::Acquire) {
-                return None;
-            }
-            let parser = self.parser.try_lock().ok()?;
-            let revision = self.parser_revision.load(Ordering::Acquire);
-            if self.sync_update.load(Ordering::Acquire) || parser.screen().scrollback() != 0 {
-                return None;
-            }
-            observation.shadow.observe(
-                self.launch_profile.as_deref().unwrap_or(""),
-                revision,
-                parser.screen(),
-                mode.suppresses(parser.callbacks().program_status.phase.is_some()),
-                mode == agent_shadow::Mode::Rules,
-            );
-        }
-        mode.label(observation.shadow.hint)
     }
 
     pub(super) fn agent_status_details(
@@ -891,6 +864,7 @@ impl EmbeddedTerminal {
             sidebar_rank: self.sidebar_rank,
             sidebar_group: self.sidebar_group.clone(),
             session_alias: self.session_alias.clone(),
+            agent_name: self.agent_name.clone(),
             label: self
                 .draw_tab_title()
                 .chars()
@@ -927,6 +901,67 @@ impl EmbeddedTerminal {
         true
     }
 
+    /// Apply the runtime's authoritative name to a persistent Agent tab.
+    /// A custom runtime name is the user-visible alias; it must replace any
+    /// older alias. The assigned name stays untouched so clearing the alias
+    /// can restore it. A non-custom name never clears a (legacy) local alias.
+    pub(super) fn adopt_runtime_name(&mut self, name: Option<&str>, custom: bool) -> bool {
+        let Some(name) = name.map(str::trim).filter(|n| !n.is_empty()) else {
+            return false;
+        };
+        let before = (self.session_alias.clone(), self.agent_name.clone());
+        if custom {
+            self.session_alias = Some(name.to_owned());
+        } else {
+            self.agent_name = Some(name.to_owned());
+        }
+        before != (self.session_alias.clone(), self.agent_name.clone())
+    }
+
+    /// Re-apply saved naming after attaching to a live runtime session: the
+    /// runtime's custom name (already adopted) beats a stale saved alias.
+    pub(super) fn restore_saved_names(&mut self, alias: Option<&str>, agent_name: Option<&str>) {
+        if self.agent_name.is_none() {
+            self.set_agent_name(agent_name.map(str::to_owned));
+        }
+        if self.session_alias.is_none() {
+            self.set_session_alias(alias.unwrap_or(""));
+        }
+    }
+
+    pub(super) fn set_agent_name(&mut self, value: Option<String>) {
+        self.agent_name = value.and_then(|v| {
+            let trimmed = v.trim();
+            (!trimmed.is_empty() && !trimmed.chars().any(char::is_control))
+                .then(|| trimmed.to_owned())
+        });
+    }
+
+    /// Stable recognizable name for an Agent: explicit user alias, then assigned Agent name.
+    pub(super) fn effective_agent_name(&self) -> Option<&str> {
+        self.session_alias
+            .as_deref()
+            .filter(|s| !s.trim().is_empty())
+            .or_else(|| self.agent_name.as_deref().filter(|s| !s.trim().is_empty()))
+    }
+
+    /// Dynamic task/window title reported by the child process, kept separate from stable name & CLI type.
+    pub(super) fn dynamic_task_title(&self) -> Option<String> {
+        let reported = self.reported_title()?;
+        let trimmed = reported.trim();
+        if trimmed.is_empty() {
+            return None;
+        }
+        if self
+            .effective_agent_name()
+            .is_some_and(|n| n.eq_ignore_ascii_case(trimmed))
+            || self.name.eq_ignore_ascii_case(trimmed)
+        {
+            return None;
+        }
+        Some(trimmed.to_owned())
+    }
+
     pub(super) fn reported_title(&self) -> Option<String> {
         self.tab_title
             .lock()
@@ -937,6 +972,7 @@ impl EmbeddedTerminal {
     pub fn display_title(&self) -> String {
         self.session_alias
             .clone()
+            .or_else(|| self.agent_name.clone())
             .or_else(|| self.reported_title())
             .unwrap_or_else(|| self.name.clone())
     }
@@ -954,6 +990,7 @@ impl EmbeddedTerminal {
         let reported = self.draw_reported_title();
         self.session_alias
             .clone()
+            .or_else(|| self.agent_name.clone())
             .or(reported)
             .unwrap_or_else(|| self.name.clone())
     }
@@ -1231,20 +1268,124 @@ impl EmbeddedTerminal {
 
     pub(super) fn paste_image_file(&mut self, path: &Path) -> std::io::Result<()> {
         let data = clipboard_bridge::Payload::file(path)?;
-        self.paste_image_payload(data)
+        self.paste_image_payload(data, self.capture_image_target())
     }
 
     pub(super) fn paste_external_image(
         &mut self,
         mime: &'static str,
         data: Vec<u8>,
+        target: Option<(u64, forge_runtime::image_attachment::ImageOwner)>,
     ) -> std::io::Result<()> {
-        self.paste_image_payload(clipboard_bridge::Payload::from_image(mime, data)?)
+        self.paste_image_payload(clipboard_bridge::Payload::from_image(mime, data)?, target)
     }
 
-    fn paste_image_payload(&mut self, data: clipboard_bridge::Payload) -> std::io::Result<()> {
+    pub(super) fn capture_image_target(
+        &self,
+    ) -> Option<(u64, forge_runtime::image_attachment::ImageOwner)> {
+        if !self.is_agent
+            || self.launch_profile.as_deref() != Some("agent:codex")
+            || !self.is_focused()
+            || self.scrollback_position() != 0
+            || self.search.open
+            || self.ended.load(Ordering::Acquire)
+            || self.disconnected()
+            || !self
+                .input_screen(|s| forge_runtime::image_composer::accepts(s, &self.launch_directory))
+                .ok()?
+        {
+            return None;
+        }
+        let owner = forge_runtime::image_attachment::current_codex(
+            self.launch_profile.as_deref(),
+            self.child.process_id(),
+        )?;
+        {
+            let master = self.master.lock().ok()?;
+            if matches!(&*master, TerminalMaster::Native(_))
+                && foreground_owner(&master) != i32::try_from(owner.pid).ok()
+            {
+                return None;
+            }
+        }
+        Some((self.image_focus_epoch.load(Ordering::Acquire), owner))
+    }
+    fn deliver_image_path(
+        &mut self,
+        target: (u64, forge_runtime::image_attachment::ImageOwner),
+        mime: &str,
+        bytes: &[u8],
+    ) -> std::io::Result<()> {
+        use forge_runtime::image_attachment::{bracketed_path, current_codex, stage};
+        if self.capture_image_target() != Some(target) {
+            return Err(std::io::Error::other(
+                "Image target changed; nothing was pasted",
+            ));
+        }
+        let (epoch, owner) = target;
+        let staged = stage(owner, mime, bytes)?;
+        #[cfg(unix)]
+        if let TerminalChild::Remote(h) = &self.child {
+            return h.image(owner, staged, self.image_focus_epoch.clone(), epoch);
+        }
+        let encoded = bracketed_path(owner, staged.path())?;
+        let focus = self.image_focus_epoch.clone();
+        let images = Arc::downgrade(&self.native_images);
+        let master = Arc::downgrade(&self.master);
+        let parser = Arc::downgrade(&self.parser);
+        let direct = self.child.process_id();
+        let profile = self.launch_profile.clone();
+        let cwd = self.launch_directory.clone();
+        self.writer
+            .as_ref()
+            .ok_or_else(|| std::io::Error::other("Terminal has no input writer"))?
+            .send_guarded(&encoded, move || {
+                let Some(images) = images.upgrade() else {
+                    return false;
+                };
+                let Ok(mut stash) = images.lock() else {
+                    return false;
+                };
+                if focus.load(Ordering::Acquire) != epoch
+                    || !stash.available()
+                    || master
+                        .upgrade()
+                        .and_then(|m| m.lock().ok().and_then(|m| foreground_owner(&m)))
+                        != i32::try_from(owner.pid).ok()
+                    || current_codex(profile.as_deref(), direct) != Some(owner)
+                    || !parser.upgrade().is_some_and(|p| {
+                        p.lock()
+                            .is_ok_and(|p| forge_runtime::image_composer::accepts(p.screen(), &cwd))
+                    })
+                {
+                    return false;
+                }
+                stash.retain(owner, staged.keep());
+                true
+            })
+    }
+    fn paste_image_payload(
+        &mut self,
+        data: clipboard_bridge::Payload,
+        target: Option<(u64, forge_runtime::image_attachment::ImageOwner)>,
+    ) -> std::io::Result<()> {
         if !self.is_focused() {
             return Err(std::io::Error::other("Terminal is not focused"));
+        }
+        if target.is_some()
+            || (cfg!(target_os = "linux")
+                && self.is_agent
+                && self.launch_profile.as_deref() == Some("agent:codex"))
+        {
+            let target = target.ok_or_else(|| {
+                std::io::Error::other(
+                    "Could not verify the focused local Codex; nothing was pasted",
+                )
+            })?;
+            let (mime, bytes) = data
+                .image_bytes()
+                .ok_or_else(|| std::io::Error::other("No supported image"))?;
+            return self.deliver_image_path(target, mime, bytes);
         }
         self.service_clipboard_reads(false);
         self.parser

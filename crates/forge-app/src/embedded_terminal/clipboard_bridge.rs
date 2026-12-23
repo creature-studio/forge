@@ -52,6 +52,9 @@ impl Payload {
         Self { text, image }
     }
 
+    pub(super) fn image_bytes(&self) -> Option<(&'static str, &[u8])> {
+        self.image.as_ref().map(|(mime, b)| (*mime, b.as_slice()))
+    }
     pub(super) fn from_image(mime: &'static str, data: Vec<u8>) -> io::Result<Self> {
         if data.len() > MAX_BYTES
             || !match mime {

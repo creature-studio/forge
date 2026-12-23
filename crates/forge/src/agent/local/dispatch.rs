@@ -35,16 +35,25 @@ pub(super) fn start(
         me,
         &args.profile,
         args.model.as_deref(),
+        args.name.as_deref(),
     )?;
+    let label = worker
+        .display_name()
+        .map(|n| format!("{n} ({})", worker.id))
+        .unwrap_or_else(|| worker.id.clone());
     let result = wait_ready(&mut client, me, &worker, args.seconds, Some(0), || Ok(true))
-        .with_context(|| format!("created Worker {}; inspect before retrying", worker.id))?;
+        .with_context(|| format!("created Worker {label}; inspect before retrying"))?;
     let reason = match result {
         Readiness::Ready(_) => None,
         Readiness::Paused(reason) => Some(reason),
     };
-    Ok(
-        serde_json::json!({"worker_id":worker.id,"input":"not_sent","ready":reason.is_none(),"reason":reason}),
-    )
+    Ok(serde_json::json!({
+        "worker_id": worker.id,
+        "worker_name": worker.display_name(),
+        "input": "not_sent",
+        "ready": reason.is_none(),
+        "reason": reason
+    }))
 }
 
 pub(super) fn resume(
@@ -107,12 +116,14 @@ pub(super) fn launch(
         me,
         &args.start.profile,
         args.start.model.as_deref(),
+        args.start.name.as_deref(),
     )?;
+    let label = worker
+        .display_name()
+        .map(|n| format!("{n} ({})", worker.id))
+        .unwrap_or_else(|| worker.id.clone());
     dispatch(&mut client, store, me, &worker, &id, args).with_context(|| {
-        format!(
-            "created Worker {} for task {id}; inspect before retrying",
-            worker.id
-        )
+        format!("created Worker {label} for task {id}; inspect before retrying")
     })
 }
 
@@ -257,6 +268,7 @@ fn submit_when_ready(
             }
             let mut receipt = tracked_receipt(task, &state, !pending(&state));
             receipt["worker_id"] = worker.id.clone().into();
+            receipt["worker_name"] = worker.display_name().into();
             receipt["reason"] = reason.into();
             return Ok(receipt);
         }
@@ -290,6 +302,7 @@ fn submit_when_ready(
         },
     )?;
     receipt["worker_id"] = worker.id.clone().into();
+    receipt["worker_name"] = worker.display_name().into();
     if receipt["phase"] == "not_sent" {
         receipt["reason"] = "prompt_changed".into();
     }

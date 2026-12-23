@@ -1456,12 +1456,19 @@ impl App {
                     {
                         return None;
                     }
+                    let dynamic_title = term.is_agent().then(|| term.dynamic_task_title()).flatten();
+                    let label = match dynamic_title {
+                        Some(task_title) => {
+                            format!("[{status}] {title} · {} · {task_title} · {project}", term.name)
+                        }
+                        None => format!("[{status}] {title} · {} · {project}", term.name),
+                    };
                     Some((
                         root.to_path_buf(),
                         term.sidebar_rank.unwrap_or(u64::MAX),
                         term.id,
                         ToolRow {
-                            label: format!("[{status}] {title} · {} · {project}", term.name),
+                            label,
                             value: RowValue::Session(term.id),
                         },
                     ))
@@ -1477,9 +1484,11 @@ impl App {
                 } else {
                     "Relaunch"
                 };
-                let title = tab.session_alias.as_deref().unwrap_or(&tab.label);
+                let title = tab.display_name();
                 let searchable = format!(
-                    "saved {action} {title} {} {} {}",
+                    "saved {action} {title} {} {} {} {} {}",
+                    tab.agent_name.as_deref().unwrap_or(""),
+                    tab.label,
                     tab.profile_id.as_deref().unwrap_or(""),
                     tab.sidebar_group.as_deref().unwrap_or(""),
                     root.display()

@@ -149,27 +149,64 @@ fn torn_tail_is_repaired_without_hiding_later_entries() {
 }
 
 #[test]
-fn only_a_request_and_its_first_answer_wake() {
+fn request_and_up_to_two_addressed_replies_wake_without_loops() {
     let (_d, s) = space();
     let post = s.append(draft("a", Kind::Post, "fyi")).unwrap();
     assert!(!post.entry.wake);
-    let q = s.append(ask("a", "b", "check merge logic")).unwrap().entry;
+    let q = s
+        .append(Draft {
+            to: vec![who("b"), who("d")],
+            ..draft("a", Kind::Ask, "check merge logic")
+        })
+        .unwrap()
+        .entry;
     assert!(q.wake && q.to[0].id == "b");
-    let answer = s.append(reply("b", q.seq, "fixed")).unwrap().entry;
-    assert!(answer.wake, "the asker is woken once");
-    assert_eq!(answer.to[0].id, "a");
-    // Thanks, corrections and replies to replies stay quiet: no ping-pong.
+    let ack = s
+        .append(Draft {
+            key: Some("ack-1".into()),
+            ..reply("b", q.seq, "acknowledged, starting")
+        })
+        .unwrap()
+        .entry;
+    assert!(ack.wake, "the asker is woken on first reply");
+    assert_eq!(ack.to[0].id, "a");
+    // Retrying the same ack is deduplicated and does not consume the completion wake.
+    let ack_retry = s
+        .append(Draft {
+            key: Some("ack-1".into()),
+            ..reply("b", q.seq, "acknowledged, starting")
+        })
+        .unwrap();
+    assert!(ack_retry.duplicate);
+    assert_eq!(ack_retry.entry.seq, ack.seq);
+    let done = s
+        .append(reply("b", q.seq, "completed findings"))
+        .unwrap()
+        .entry;
     assert!(
-        !s.append(reply("a", answer.seq, "thanks"))
-            .unwrap()
-            .entry
-            .wake
+        done.wake,
+        "the asker is woken on completion reply after ack"
     );
+    assert_eq!(done.to[0].id, "a");
+    // Further replies from the same addressee, thanks, self-replies, unaddressed
+    // replies and replies to posts stay quiet: no ping-pong or unbounded spam.
     assert!(
         !s.append(reply("b", q.seq, "one more detail"))
             .unwrap()
             .entry
-            .wake
+            .wake,
+        "third reply to the same ask stays quiet"
+    );
+    assert!(
+        !s.append(reply("a", done.seq, "thanks")).unwrap().entry.wake,
+        "reply to reply never wakes"
+    );
+    assert!(
+        !s.append(reply("a", q.seq, "self follow-up"))
+            .unwrap()
+            .entry
+            .wake,
+        "asker replying to own ask never wakes"
     );
     assert!(
         !s.append(reply("c", q.seq, "me too")).unwrap().entry.wake,
@@ -179,8 +216,13 @@ fn only_a_request_and_its_first_answer_wake() {
         !s.append(reply("a", post.entry.seq, "ok"))
             .unwrap()
             .entry
-            .wake
+            .wake,
+        "reply to post never wakes"
     );
+    // Another addressee on the same Ask has its own independent reply-wake budget.
+    assert!(s.append(reply("d", q.seq, "d ack")).unwrap().entry.wake);
+    assert!(s.append(reply("d", q.seq, "d done")).unwrap().entry.wake);
+    assert!(!s.append(reply("d", q.seq, "d extra")).unwrap().entry.wake);
 }
 
 #[test]
@@ -390,4 +432,100 @@ fn limits_and_wake_state() {
     assert_eq!(parse_seq("#12").unwrap(), 12);
     assert_eq!(parse_seq("m7").unwrap(), 7);
     assert!(parse_seq("zero").is_err());
+}
+
+#[test]
+fn explicit_user_messages_share_log_without_impersonating_agents() {
+    let (_dir, s) = space();
+    assert!(!valid_session(USER_AUTHOR));
+    assert!(s.append(draft(USER_AUTHOR, Kind::Post, "spoof")).is_err());
+    let mut renamed = draft("a", Kind::Post, "looks like user");
+    renamed.name = "User".into();
+    assert!(!s.append(renamed).unwrap().entry.is_user_message());
+    let ordinary = s
+        .append_user_message("hello".into(), vec![], false, None)
+        .unwrap()
+        .entry;
+    assert!(ordinary.is_user_message());
+    assert!(!ordinary.wake);
+    assert!(
+        !s.append_user_message("hello".into(), vec![], false, None)
+            .unwrap()
+            .duplicate
+    );
+    let goal = s
+        .append_user_message(
+            "fix startup".into(),
+            vec![who("b"), who("c")],
+            true,
+            Some("goal-1".into()),
+        )
+        .unwrap()
+        .entry;
+    assert!(goal.is_user_goal());
+    assert!(goal.wake);
+    assert_eq!(s.wake_pending("b", 0).unwrap(), vec![goal.clone()]);
+    assert_eq!(s.wake_pending("c", 0).unwrap(), vec![goal.clone()]);
+    assert!(s.wake_pending("a", 0).unwrap().is_empty());
+    assert!(
+        s.append_user_message(
+            "fix startup".into(),
+            vec![who("c"), who("b")],
+            true,
+            Some("goal-1".into())
+        )
+        .unwrap()
+        .duplicate
+    );
+    assert!(s
+        .append_user_message(
+            "fix startup".into(),
+            vec![who("b"), who("c")],
+            false,
+            Some("goal-1".into())
+        )
+        .is_err());
+    let reply = s
+        .append(reply("b", goal.seq, "findings ready"))
+        .unwrap()
+        .entry;
+    assert!(!reply.wake);
+    assert_eq!(reply.to[0].id, USER_AUTHOR);
+    assert!(!reply.is_user_message());
+    assert_eq!(s.all().unwrap().len(), 5);
+}
+
+#[test]
+fn user_targets_are_explicit_valid_and_unique() {
+    let (_dir, s) = space();
+    for targets in [
+        vec![who("../evil")],
+        vec![who(USER_AUTHOR)],
+        vec![who("one"), who("one")],
+        vec![Target {
+            id: "one".into(),
+            name: "\x1b[31m".into(),
+        }],
+    ] {
+        assert!(s
+            .append_user_message("invalid".into(), targets, true, None)
+            .is_err());
+    }
+    assert!(s
+        .append_user_message("  ".into(), vec![], false, None)
+        .is_err());
+    assert!(s.is_empty());
+    let goal = s
+        .append_user_message("goal without a recipient".into(), vec![], true, None)
+        .unwrap()
+        .entry;
+    assert!(goal.is_user_goal());
+    assert!(!goal.wake);
+    assert!(s.wake_pending("one", 0).unwrap().is_empty());
+    assert!(s
+        .append(Draft {
+            to: vec![who("one")],
+            ..draft("a", Kind::Post, "agent post")
+        })
+        .is_err());
 }

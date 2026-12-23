@@ -11,8 +11,8 @@ pub(super) struct Stamp {
 }
 #[derive(Clone, Copy)]
 pub(super) enum Mark {
-    Submit(u64),
-    Clear(u64),
+    Submit(u64, u64),
+    Clear(u64, u64),
 }
 #[derive(Clone, Copy)]
 pub(super) enum Action {
@@ -46,8 +46,8 @@ impl Action {
             return None;
         }
         Some(match self {
-            Self::Submit => Mark::Submit(status.generation),
-            Self::Clear => Mark::Clear(t.revision()),
+            Self::Submit => Mark::Submit(status.generation, t.wake_scope()),
+            Self::Clear => Mark::Clear(t.revision(), t.wake_scope()),
         })
     }
 }
@@ -58,16 +58,19 @@ impl Stamp {
         revision: u64,
         status: ProgramStatus,
         working: Option<u64>,
+        scope: u64,
     ) -> bool {
         match self.mark {
             None => placeholder && self.epoch == 0 && status.phase == Some(Phase::Idle),
-            Some(Mark::Clear(before)) => {
-                placeholder
+            Some(Mark::Clear(before, observed)) => {
+                observed == scope
+                    && placeholder
                     && revision > before
                     && matches!(status.phase, Some(Phase::Idle | Phase::Done))
             }
-            Some(Mark::Submit(before)) => {
-                status.phase == Some(Phase::Done)
+            Some(Mark::Submit(before, observed)) => {
+                observed == scope
+                    && status.phase == Some(Phase::Done)
                     && working.is_some_and(|g| before < g && g < status.generation)
             }
         }
@@ -105,21 +108,31 @@ mod tests {
     #[test]
     fn bare_requires_a_new_completed_turn_and_no_intervening_input() {
         let mut stamp = Stamp::default();
-        assert!(stamp.permits(true, 2, st(Phase::Idle, 1), None));
-        assert!(!stamp.permits(false, 2, st(Phase::Idle, 1), None));
+        assert!(stamp.permits(true, 2, st(Phase::Idle, 1), None, 0));
+        assert!(!stamp.permits(false, 2, st(Phase::Idle, 1), None, 0));
         stamp.epoch = 1;
-        stamp.mark = Some(Mark::Submit(2));
-        assert!(stamp.permits(false, 41, st(Phase::Done, 4), Some(3)));
-        assert!(!stamp.permits(false, 41, st(Phase::Done, 2), Some(1)));
-        assert!(!stamp.permits(false, 41, st(Phase::Blocked, 4), Some(3)));
-        assert!(!stamp.permits(false, 41, st(Phase::Done, 4), None));
+        stamp.mark = Some(Mark::Submit(2, 0));
+        assert!(stamp.permits(false, 41, st(Phase::Done, 4), Some(3), 0));
+        assert!(!stamp.permits(false, 41, st(Phase::Done, 2), Some(1), 0));
+        assert!(!stamp.permits(false, 41, st(Phase::Blocked, 4), Some(3), 0));
+        assert!(!stamp.permits(false, 41, st(Phase::Done, 4), None, 0));
         stamp.mark = None;
         stamp.epoch += 1;
-        assert!(!stamp.permits(false, 41, st(Phase::Done, 4), Some(3)));
-        assert!(!stamp.permits(true, 41, st(Phase::Idle, 1), None));
-        stamp.mark = Some(Mark::Clear(41));
-        assert!(!stamp.permits(true, 41, st(Phase::Idle, 1), None));
-        assert!(stamp.permits(true, 42, st(Phase::Idle, 1), None));
-        assert!(!stamp.permits(false, 42, st(Phase::Done, 4), Some(3)));
+        assert!(!stamp.permits(false, 41, st(Phase::Done, 4), Some(3), 0));
+        assert!(!stamp.permits(true, 41, st(Phase::Idle, 1), None, 0));
+        stamp.mark = Some(Mark::Clear(41, 0));
+        assert!(!stamp.permits(true, 41, st(Phase::Idle, 1), None, 0));
+        assert!(stamp.permits(true, 42, st(Phase::Idle, 1), None, 0));
+        assert!(!stamp.permits(false, 42, st(Phase::Done, 4), Some(3), 0));
+    }
+    #[test]
+    fn old_scope_never_authorizes_a_reminder_even_after_new_native_reports() {
+        let mut stamp = Stamp {
+            epoch: 4,
+            mark: Some(Mark::Submit(2, 7)),
+        };
+        assert!(!stamp.permits(false, 60, st(Phase::Done, 11), Some(10), 8));
+        stamp.mark = Some(Mark::Clear(42, 7));
+        assert!(!stamp.permits(true, 60, st(Phase::Idle, 11), None, 8));
     }
 }

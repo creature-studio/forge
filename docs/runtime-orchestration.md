@@ -9,16 +9,51 @@ as the PTY. Creation and parent validation are one registry operation.
 The root controller's session ID is the stable group identity. The
 group name in the Runtime is the initial presentation label; the UI
 projects it into its existing group model. The registry rejects children
-whose parent is absent, exited, outside the workspace or not part of an
-orchestration tree. No session-link files or compatibility daemon exist.
+whose parent is absent, exited, not an Agent or outside the workspace.
+No session-link files or compatibility daemon exist.
+
+### Ordinary Agents as orchestration roots
+
+A user can ask any live Forge Agent, not only a "+ Orchestrator" session, to
+create child Agents with `forge session create` or `forge agent run`. The
+ordinary parent keeps its launch metadata: no `FORGE_ROLE`, no Controller
+coordination and no change to its sidebar identity. Only its children carry
+`Child { parent, controller, group }`, where `controller` is the ordinary
+parent's ID. A child of a child records the same root, so `forge group`,
+task ownership (`forge agent result/resume`) and the sidebar group resolve
+through that root. If the root tab is unknown to the frontend, the Runtime
+label falls back to the parent's name (or "Agent"). An existing Controller
+tree is unchanged: its root and group name still come from the Controller.
+
+The creation rules are the same for both kinds of parent: the parent is a live
+Agent in the same workspace, the session limits apply, and every child is a
+separate Agent session whose own tool approvals are not bypassed. Creating a
+child is still an explicit user-requested action; the Skill text is not
+permission to create Agents. A child does not receive the parent's Group
+binding file; it shares the parent's Group through the recorded root. Two
+unrelated Agents never join each other's tree.
 
 ```sh
 forge session self
 forge session profiles
-forge session create --profile agent:codex
+forge session create --profile agent:codex [--name Vega]
+forge session rename SESSION_ID NewName
 forge session capture SESSION_ID
 forge session send SESSION_ID --message 'Review the README; report findings'
 ```
+
+Ordinary and child Agents automatically receive a short, stable, group-unique
+name (such as `Atlas`, `Nova`, `Orion`) when created without `--name`. You can
+also pass `--name` to `forge session create`, `forge agent start`, or
+`forge agent run`, and rename a live Agent later with `forge session rename` or
+from the sidebar context menu. The stable name is kept separate from the CLI
+profile (`Codex`, `Claude Code`, etc.) and dynamic OSC task titles, and appears
+across the sidebar, session list, `forge group status` / `@addressing`, dispatch
+receipts, wake notices, `agent inbox`, `agent results`, and `agent result`.
+Internal session IDs, task ownership, and permissions never change on rename.
+`forge session rename` requires a runtime daemon that advertises
+`session_rename`; older running daemons remain compatible for launch and list
+without requiring a restart.
 
 The registry cursor includes daemon generation and revision. One frontend
 subscription waits on a condition variable and receives a membership

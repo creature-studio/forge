@@ -15,6 +15,8 @@ pub(crate) struct RestorableTab {
     pub(crate) sidebar_group: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) session_alias: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) agent_name: Option<String>,
     pub(crate) label: String,
     pub(crate) initial_cwd: PathBuf,
     pub(crate) reported_cwd: Option<PathBuf>,
@@ -25,6 +27,34 @@ pub(crate) struct RestorableTab {
 }
 
 impl RestorableTab {
+    /// Recognizable display name: explicit user alias, then stable Agent name, then fallback label.
+    pub(crate) fn display_name(&self) -> &str {
+        self.session_alias
+            .as_deref()
+            .filter(|s| !s.trim().is_empty())
+            .or_else(|| self.agent_name.as_deref().filter(|s| !s.trim().is_empty()))
+            .unwrap_or(&self.label)
+    }
+
+    /// A named, previously persistent Agent bound to a Group can be started
+    /// again without reusing its old process or native conversation.
+    pub(crate) fn offline_group_agent(&self) -> bool {
+        self.runtime_id.is_some()
+            && self.context_binding.id().is_some()
+            && self.sidebar_group.is_some()
+            && self.profile_id.as_deref().is_some_and(|p| !p.trim().is_empty())
+            && self.agent_name.as_deref().is_some_and(|n| !n.trim().is_empty())
+    }
+
+    /// Ephemeral hit target identity, not a persisted or delivery identity.
+    pub(crate) fn offline_hit(&self) -> Option<u64> {
+        use std::hash::{Hash, Hasher};
+        if !self.offline_group_agent() { return None; }
+        let mut hasher = std::collections::hash_map::DefaultHasher::new();
+        self.runtime_id.hash(&mut hasher);
+        Some(hasher.finish())
+    }
+
     pub(crate) fn directory(&self) -> &Path {
         self.process_cwd
             .as_deref()
@@ -34,7 +64,7 @@ impl RestorableTab {
 
     pub(crate) fn menu_label(&self) -> String {
         let label: String = self
-            .label
+            .display_name()
             .chars()
             .filter(|c| !c.is_control())
             .take(128)

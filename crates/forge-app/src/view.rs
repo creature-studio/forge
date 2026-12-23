@@ -18,6 +18,7 @@ use ratatui_kit::{Component, ComponentDrawer, ComponentUpdater, Context};
 use tui_input::backend::crossterm::EventHandler;
 mod activity_bar;
 mod agent_sidebar;
+mod group_chat;
 pub(crate) mod commit_detail;
 pub(crate) mod dialog;
 mod terminal_tabs;
@@ -149,25 +150,41 @@ pub struct WorkspaceProps {
 fn dispatch_outer_event(model: &mut App, event: Event) -> bool {
     if let Event::ClipboardResponse(body) = &event {
         use crate::outer_clipboard::Action;
+        if !crate::outer_clipboard_transport::current().available() {
+            model.outer_clipboard.cancel();
+            return true;
+        }
         let owner = if model.typing_owner() == input_router::KeyOwner::Terminal {
             model.terminals.active.as_ref().map(|t| t.id)
         } else {
             None
         };
-        match model.outer_clipboard.receive(owner, body) {
+        let target = model
+            .terminals
+            .active
+            .as_ref()
+            .filter(|t| Some(t.id) == owner);
+        match model.outer_clipboard.receive_bound(owner, body, || {
+            target.and_then(|t| t.capture_image_target())
+        }) {
             Action::None => {}
             Action::Query(query) => {
                 use std::io::Write;
                 let mut out = std::io::stdout().lock();
-                if out
-                    .write_all(query.as_bytes())
+                if crate::outer_clipboard_transport::current()
+                    .write_query(&mut out, query.as_bytes())
                     .and_then(|_| out.flush())
                     .is_err()
                 {
                     model.outer_clipboard.cancel();
                 }
             }
-            Action::Paste { owner, mime, data } => {
+            Action::Paste {
+                owner,
+                mime,
+                data,
+                image_target,
+            } => {
                 if let Some(term) = model
                     .terminals
                     .active
@@ -179,7 +196,7 @@ fn dispatch_outer_event(model: &mut App, event: Event) -> bool {
                             .map_err(std::io::Error::other)
                             .and_then(|s| term.paste(&s))
                     } else {
-                        term.paste_external_image(mime, data)
+                        term.paste_external_image(mime, data, image_target)
                     };
                     if let Err(error) = result {
                         model.session.status = format!("Clipboard paste failed: {error}");
@@ -261,9 +278,6 @@ pub fn Workspace(props: &mut WorkspaceProps, mut hooks: Hooks) -> impl Into<AnyE
             }
             if notice_app.read().terminal_copy_notice_expired() {
                 notice_app.write().expire_terminal_copy_notice();
-            }
-            if notice_app.read().training.needs_tick() {
-                notice_app.write().tick_training();
             }
         }
     });
@@ -366,15 +380,37 @@ pub fn Workspace(props: &mut WorkspaceProps, mut hooks: Hooks) -> impl Into<AnyE
             while let Some(sessions) = rx.recv().await {
                 let mut app = created_app.write();
                 match sessions {
-                    Some(sessions) if app.agent_desktop() => {
-                        app.sync_created_runtime_snapshot(sessions)
+                    Some(sessions) => {
+                        // Names changed by the CLI must reach open tabs before
+                        // the next sidebar draw or save.
+                        if app.terminals.sync_runtime_names(&sessions) {
+                            app.save_workspace_state();
+                        }
+                        if app.agent_desktop() {
+                            app.sync_created_runtime_snapshot(sessions)
+                        } else {
+                            app.terminals.set_runtime_listing(Some(&sessions))
+                        }
                     }
-                    Some(sessions) => app.terminals.set_runtime_listing(Some(&sessions)),
                     None => app.terminals.set_runtime_listing(None),
                 }
             }
         });
     }
+    // Group chat can receive a new log entry even if every native PTY is
+    // quiet. Check the selected log's metadata only while this view is open;
+    // the existing PTY output path remains event-driven independently.
+    let chat_app = app;
+    hooks.use_future(async move {
+        loop {
+            tokio::time::sleep(Duration::from_millis(350)).await;
+            let changed = chat_app.read().group_chat_changed();
+            if changed {
+                let mut model = chat_app.write();
+                model.group_chat_update();
+            }
+        }
+    });
     // A PTY output event schedules the first frame immediately. Coalesce
     // subsequent output to 30 FPS, with no idle timer or hidden-panel redraw.
     let terminal_app = app;
@@ -480,9 +516,11 @@ pub fn Workspace(props: &mut WorkspaceProps, mut hooks: Hooks) -> impl Into<AnyE
                         .filter_map(|id| model.terminals.get(id))
                         .any(changed)
                         || model.agent_badges_changed()
+                        || model.group_chat_changed()
                 } else {
                     active.is_some_and(|t| t.is_visible() && changed(t))
                         || model.agent_badges_changed()
+                        || model.group_chat_changed()
                 }
             };
             if changed {
@@ -1695,6 +1733,10 @@ impl Component for NativePane {
                 );
             }
             PaneKind::Terminal | PaneKind::MainTerminal => {
+                if model.active_group_chat().is_some() && matches!(self.kind, PaneKind::Terminal) {
+                    group_chat::draw(drawer.frame, area, &mut model, p);
+                    return;
+                }
                 let inner = if matches!(self.kind, PaneKind::MainTerminal) {
                     let body = draw_workspace_tab_strip(drawer.frame, area, &mut model, p);
                     if model.detached_terminal_id().is_some() {
@@ -1856,12 +1898,14 @@ impl Component for NativePane {
                         || status.ends_with("· role configured; no prompt sent");
                     let footer = if failure {
                         fit_label(&format!(" {status}"), area.width as usize, false)
-                    } else if let Some(notice) = model.training.notice() {
-                        fit_label(&format!(" {notice}"), area.width as usize, false)
                     } else if lifecycle_notice {
                         fit_label(&format!(" {status}"), area.width as usize, false)
                     } else {
-                        " Alt+Shift+Left / F8: Files  |  + New  |  Ctrl+Shift+W: Close  |  Alt+1..8: Switch".into()
+                        if model.active_group_chat().is_some() {
+                            " F8: Files  |  Esc: Agent  |  Alt+1..8: Switch  |  PgUp/PgDn: History".into()
+                        } else {
+                            " Alt+Shift+Left / F8: Files  |  + New  |  Ctrl+Shift+W: Close  |  Alt+1..8: Switch".into()
+                        }
                     };
                     drawer.frame.render_widget(
                         Paragraph::new(footer).style(Style::default().fg(if failure {

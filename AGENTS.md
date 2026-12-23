@@ -51,3 +51,19 @@ evidence, and known limitations.
 - Report actual evidence, skipped or failed checks, and remaining coupling.
   Passing tests or splitting files does not prove global FR independence or
   strict triangularity. Never mark unverified platforms or scenarios as passed.
+
+## Build and test workflow
+
+- Default to the real Forge checkout and the existing shared Cargo target directory.
+  Reuse the normal incremental cache for routine builds, checks and tests. Do not
+  create per-agent, per-task or per-iteration worktrees or target directories just
+  to run tests; coordinate ownership and sequence conflicting build changes instead.
+- Isolated testing is an exception, not the default. Use it only when concurrent
+  changes or a genuinely destructive risk require it, and keep the isolation as
+  small as possible. Record the reason, preserve necessary evidence/rollback
+  artifacts, and remove disposable build outputs after verification. Do not leave
+  a growing collection of candidate binaries or full duplicate dependency caches.
+- Preserve the main development cache, the current installed binary and any active
+  sessions. Do not run `cargo clean` or delete build artifacts indiscriminately.
+  Measure actual check/build performance and verify affected behavior before claiming
+  a speed improvement. Prefer one canonical development build and one release profile.

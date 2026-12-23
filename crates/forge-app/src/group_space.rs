@@ -2,12 +2,14 @@
 //!
 //! The log is the single source of truth for what members said, asked and
 //! answered. Wake reminders, cursors and status views are all derived from it
-//! and can be lost without losing a message. Entries are working notes from
-//! other members: data, never instructions with the user's authority.
+//! and can be lost without losing a message. Agent entries are working notes;
+//! user-origin entries come from an explicit Group UI send. Neither enlarges
+//! the native Agent's authority.
 //!
 //! Only identity, addressing, reply links and the wake decision are
 //! structured; the body is free text. The author is supplied by the caller
-//! from the runtime-attested session, never from user-controlled text.
+//! from the runtime-attested session, never from user-controlled text. The
+//! human author is a reserved identity, not a runtime session.
 use anyhow::{bail, ensure, Context, Result};
 use serde::{Deserialize, Serialize};
 use std::{
@@ -21,11 +23,17 @@ pub const MAX_TEXT: usize = 4096;
 pub const MAX_REFS: usize = 8;
 const MAX_REF: usize = 200;
 const MAX_TARGETS: usize = 4;
+/// UI-selected live members, bounded independently from Agent Ask traffic.
+const MAX_USER_TARGETS: usize = 64;
+const USER_AUTHOR: &str = "@user";
 /// Same author, kind, addressees and text inside this window is one message.
 const DUPLICATE_WINDOW_MS: u64 = 120_000;
 /// Unanswered requests one member may have outstanding to one other member.
 pub const MAX_OPEN_PER_PAIR: usize = 3;
 pub const MAX_OPEN_TOTAL: usize = 8;
+/// Maximum wake-producing direct replies one addressee may send to one Ask
+/// (e.g. an acknowledgement followed by the completed result).
+pub const MAX_REPLY_WAKES_PER_ASK: usize = 2;
 /// One log file never grows past this; see docs for the archive procedure.
 pub const MAX_LOG_BYTES: u64 = 32 * 1024 * 1024;
 const TAIL_WINDOW: u64 = 256 * 1024;
@@ -33,7 +41,8 @@ const TAIL_WINDOW: u64 = 256 * 1024;
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Kind {
-    /// Free text for whoever needs it. Never wakes anyone.
+    /// Free text for whoever needs it. Agent posts never wake anyone.
+    /// Explicitly addressed human UI messages may request a reminder.
     Post,
     /// A request addressed to specific members. Wakes them once.
     Ask,
@@ -52,7 +61,7 @@ pub struct Entry {
     pub seq: u64,
     /// Milliseconds since the Unix epoch.
     pub at: u64,
-    /// Runtime session ID of the author.
+    /// Runtime session ID of the author, or the reserved human UI identity.
     pub from: String,
     /// Author's label when written; sessions are renamed and restarted.
     pub name: String,
@@ -73,6 +82,17 @@ pub struct Entry {
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub wake: bool,
     pub text: String,
+}
+
+impl Entry {
+    /// A human send from the Group UI, not an Agent display-name claim.
+    pub fn is_user_message(&self) -> bool {
+        self.from == USER_AUTHOR
+    }
+
+    pub fn is_user_goal(&self) -> bool {
+        self.is_user_message() && self.tag.as_deref() == Some("goal")
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -107,6 +127,9 @@ pub struct WakeState {
     pub claimed: u64,
     pub sent_ms: Vec<u64>,
     pub suppressed: u64,
+    /// Rules configured at native launch or claimed for a safe wake. A claim is not delivery confirmation.
+    #[serde(default)]
+    pub rules_version: u32,
 }
 
 pub fn now_ms() -> u64 {
@@ -389,7 +412,37 @@ impl Space {
     }
 
     pub fn append(&self, draft: Draft) -> Result<Appended> {
-        validate(&draft)?;
+        validate(&draft, false)?;
+        self.append_validated(draft, false)
+    }
+
+    /// Only for an explicit human Group UI send. The UI supplies current Group
+    /// members as targets, not IDs parsed from untrusted message text. With no
+    /// target the message is visible in history but never triggers a reminder.
+    /// The runtime revalidates live membership before any input delivery.
+    pub fn append_user_message(
+        &self,
+        text: String,
+        targets: Vec<Target>,
+        goal: bool,
+        key: Option<String>,
+    ) -> Result<Appended> {
+        let draft = Draft {
+            from: USER_AUTHOR.into(),
+            name: "User".into(),
+            kind: Kind::Post,
+            to: targets,
+            re: None,
+            tag: goal.then(|| "goal".into()),
+            refs: vec![],
+            key,
+            text,
+        };
+        validate(&draft, true)?;
+        self.append_validated(draft, true)
+    }
+
+    fn append_validated(&self, draft: Draft, user: bool) -> Result<Appended> {
         let _lock = self.lock()?;
         let path = self.log();
         let len = fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
@@ -400,27 +453,32 @@ impl Space {
             path.display()
         );
         self.repair_torn_tail(len)?;
-        let needs_full = draft.kind != Kind::Post;
+        // UI retry keys remain valid even after a large amount of chatter.
+        let needs_full = draft.kind != Kind::Post || user && draft.key.is_some();
         let window = if needs_full {
             self.all()?
         } else {
             self.tail_entries_for_dedupe()?
         };
-        if let Some(found) = find_duplicate(&window, &draft, now_ms())? {
-            return Ok(Appended {
-                entry: found.clone(),
-                duplicate: true,
-            });
+        // Two deliberate human sends of identical text are separate events;
+        // only a stable explicit retry key is deduplicated for the UI.
+        if !user || draft.key.is_some() {
+            if let Some(found) = find_duplicate(&window, &draft, now_ms())? {
+                return Ok(Appended {
+                    entry: found.clone(),
+                    duplicate: true,
+                });
+            }
         }
         let last = if needs_full {
             window.last().map(|e| e.seq).unwrap_or(0)
         } else {
             self.tail(1)?.last().map(|e| e.seq).unwrap_or(0)
         };
-        let mut wake = false;
+        let wake;
         let mut to = draft.to.clone();
         match draft.kind {
-            Kind::Post => {}
+            Kind::Post => wake = user && !to.is_empty(),
             Kind::Ask => {
                 let open = open_asks(&window);
                 let mine = open.iter().filter(|o| o.ask.from == draft.from);
@@ -457,12 +515,16 @@ impl Space {
                 let addressed = parent.kind == Kind::Ask
                     && parent.to.iter().any(|t| t.id == draft.from)
                     && parent.from != draft.from;
-                let answered = window
+                let prior_wakes = window
                     .iter()
-                    .any(|e| e.kind == Kind::Reply && e.re == Some(re) && e.from == draft.from);
-                // Only the first answer to a request returns a wake. Thanks,
-                // corrections and replies to replies stay quiet.
-                wake = addressed && !answered;
+                    .filter(|e| {
+                        e.kind == Kind::Reply && e.re == Some(re) && e.from == draft.from && e.wake
+                    })
+                    .count();
+                // Allow a confirmation reply plus a completion reply from an
+                // addressed member to wake the asker without guessing text.
+                // Further replies, thanks and replies to replies stay quiet.
+                wake = addressed && prior_wakes < MAX_REPLY_WAKES_PER_ASK;
             }
         }
         let entry = Entry {
@@ -550,7 +612,7 @@ impl Space {
     }
 }
 
-fn validate(d: &Draft) -> Result<()> {
+fn validate(d: &Draft, user: bool) -> Result<()> {
     ensure!(
         !d.text.trim().is_empty(),
         "message is empty. Pass the text as an argument or on stdin"
@@ -561,7 +623,14 @@ fn validate(d: &Draft) -> Result<()> {
         d.text.len()
     );
     ensure!(!d.text.contains('\0'), "message contains a NUL byte");
-    ensure!(valid_session(&d.from), "invalid author session");
+    ensure!(
+        if user {
+            d.from == USER_AUTHOR
+        } else {
+            valid_session(&d.from)
+        },
+        "invalid author session"
+    );
     ensure!(d.refs.len() <= MAX_REFS, "at most {MAX_REFS} --ref values");
     for r in &d.refs {
         ensure!(
@@ -579,6 +648,21 @@ fn validate(d: &Draft) -> Result<()> {
         );
     }
     match d.kind {
+        Kind::Post if user => {
+            ensure!(d.re.is_none(), "user post cannot be a reply");
+            ensure!(d.to.len() <= MAX_USER_TARGETS, "too many Group recipients");
+            let mut ids = std::collections::BTreeSet::new();
+            for target in &d.to {
+                ensure!(valid_session(&target.id), "invalid recipient session");
+                ensure!(ids.insert(&target.id), "duplicate Group recipient");
+                ensure!(
+                    !target.name.trim().is_empty()
+                        && target.name.len() <= 200
+                        && !target.name.chars().any(char::is_control),
+                    "invalid recipient label"
+                );
+            }
+        }
         Kind::Post => ensure!(d.to.is_empty() && d.re.is_none(), "post has no addressee"),
         Kind::Ask => {
             ensure!(
@@ -621,11 +705,22 @@ fn find_duplicate<'a>(window: &'a [Entry], d: &Draft, now: u64) -> Result<Option
 }
 
 fn same_content(e: &Entry, d: &Draft) -> bool {
+    if e.kind != d.kind
+        || e.re != d.re
+        || e.text != d.text
+        || (e.is_user_message() && e.tag != d.tag)
+    {
+        return false;
+    }
+    if e.kind == Kind::Reply {
+        // Reply recipients are derived from `re` and `from` after deduplication.
+        return true;
+    }
     let mut a: Vec<_> = e.to.iter().map(|t| t.id.as_str()).collect();
     let mut b: Vec<_> = d.to.iter().map(|t| t.id.as_str()).collect();
     a.sort_unstable();
     b.sort_unstable();
-    e.kind == d.kind && e.re == d.re && a == b && e.text == d.text
+    a == b
 }
 
 #[derive(Debug)]

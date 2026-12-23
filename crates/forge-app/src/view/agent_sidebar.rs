@@ -167,7 +167,8 @@ pub(super) fn draw_agent_sidebar(frame: &mut Frame<'_>, area: Rect, model: &mut 
         );
         y += 1;
     }
-    let active = model.terminals.active.as_ref().map(|t| t.id);
+    let active_chat = model.active_group_chat();
+    let active = active_chat.is_none().then(|| model.terminals.active.as_ref().map(|t| t.id)).flatten();
     model.acknowledge_agent_badges();
     // Flat presentation rows with group headers. Keep the viewport bounded
     // and make all sessions reachable even when the sidebar is short.
@@ -188,9 +189,7 @@ pub(super) fn draw_agent_sidebar(frame: &mut Frame<'_>, area: Rect, model: &mut 
         grouped: bool,
     ) {
         let title: String = tab
-            .session_alias
-            .as_deref()
-            .unwrap_or(&tab.label)
+            .display_name()
             .chars()
             .filter(|c| !c.is_control())
             .collect();
@@ -201,9 +200,12 @@ pub(super) fn draw_agent_sidebar(frame: &mut Frame<'_>, area: Rect, model: &mut 
             DormantKind::Archive => "Read-only output",
             DormantKind::Launch => "Launch again · new process",
             DormantKind::Stale => return,
+            DormantKind::Offline => "Offline · Start new",
         };
         let indent = if grouped { "   " } else { " " };
-        let action = AgentAction::Saved(index);
+        let action = if kind == DormantKind::Offline {
+            AgentAction::Offline(tab.offline_hit().expect("offline Agent identity"))
+        } else { AgentAction::Saved(index) };
         rows.push((
             action,
             format!("{indent}{title}"),
@@ -229,7 +231,7 @@ pub(super) fn draw_agent_sidebar(frame: &mut Frame<'_>, area: Rect, model: &mut 
     let in_place = |i: usize| {
         matches!(
             kinds.get(i),
-            Some(DormantKind::Background | DormantKind::Finishing | DormantKind::Unverified)
+            Some(DormantKind::Background | DormantKind::Finishing | DormantKind::Unverified | DormantKind::Offline)
         )
     };
     let entry_for = |block| match block {
@@ -352,7 +354,30 @@ pub(super) fn draw_agent_sidebar(frame: &mut Frame<'_>, area: Rect, model: &mut 
                 .filter(|r| r.controller == session)
                 .count();
             if pending > 0 {
-                Some(format!("{pending} pending"))
+                let single_peer = (pending == 1)
+                    .then(|| {
+                        model
+                            .desktop
+                            .reports
+                            .iter()
+                            .find(|r| r.controller == session)
+                            .and_then(|r| {
+                                r.worker_name.clone().or_else(|| {
+                                    model
+                                        .terminals
+                                        .inactive()
+                                        .iter()
+                                        .chain(model.terminals.active.iter())
+                                        .find(|t| t.persistent_id() == Some(r.worker.as_str()))
+                                        .and_then(|t| t.effective_agent_name().map(str::to_owned))
+                                })
+                            })
+                    })
+                    .flatten();
+                Some(match single_peer {
+                    Some(peer) => format!("{pending} pending · {peer}"),
+                    None => format!("{pending} pending"),
+                })
             } else {
                 model
                     .desktop
@@ -395,14 +420,10 @@ pub(super) fn draw_agent_sidebar(frame: &mut Frame<'_>, area: Rect, model: &mut 
         let indent = if grouped { "  " } else { "" };
         let main_label = format!("{indent} {marker} {display}");
         let state = status.label();
-        // Keep room for both neural predictions on the detail row.
-        let hint = term.agent_shadow_hint();
-        let neural = hint.is_some() && crate::agent_shadow::mode().is_ml();
         let title_space = main_width.saturating_sub(state.width() + 2);
         let status_on_main = !disconnected
             && (term.is_agent() || term.is_controller)
-            && ((neural && body.width >= 20 && title_space >= 7)
-                || (body.width >= 24 && main_label.width() <= title_space)
+            && ((body.width >= 24 && main_label.width() <= title_space)
                 || (body.width >= 29 && title_space >= 16));
         if status_on_main {
             right_labels.insert((false, id), state.to_owned());
@@ -415,48 +436,56 @@ pub(super) fn draw_agent_sidebar(frame: &mut Frame<'_>, area: Rect, model: &mut 
             false,
             status,
         ));
-        let identity = if display == term.name {
+        let dynamic_title = term.is_agent().then(|| term.dynamic_task_title()).flatten();
+        let identity_base = if display == term.name {
             if term.is_agent() {
-                "Agent"
+                "Agent".to_owned()
             } else {
-                "Shell"
+                "Shell".to_owned()
             }
+        } else if let Some(task_title) = dynamic_title.as_deref() {
+            format!("{} · {task_title}", term.name)
         } else {
-            &term.name
+            term.name.clone()
         };
         let identity = if disconnected {
             "Disconnected · Reconnect".to_owned()
         } else if status_on_main {
             if repeats_group || display == term.name {
-                String::new()
+                dynamic_title.unwrap_or_default()
             } else if term.is_controller {
-                format!("Lead · {identity}")
+                format!("Lead · {identity_base}")
             } else {
-                identity.to_owned()
+                identity_base
             }
         } else if repeats_group {
-            status.label().to_owned()
-        } else if term.is_controller {
-            format!("Lead · {identity} · {}", status.label())
-        } else if term.is_agent() && display == term.name {
-            status.label().to_owned()
-        } else if term.is_agent() {
-            format!("{identity} · {}", status.label())
-        } else {
-            identity.to_owned()
-        };
-        // In the explicitly enabled experiment the primary badge is unchanged.
-        // On narrow layouts keep the rule and ML opinion next to each other.
-        let identity = if let Some(hint) = hint {
-            if status_on_main {
-                hint
+            if let Some(task_title) = dynamic_title {
+                format!("{task_title} · {}", status.label())
             } else {
-                format!("{} · {hint}", status.label())
+                status.label().to_owned()
             }
+        } else if term.is_controller {
+            format!("Lead · {identity_base} · {}", status.label())
+        } else if term.is_agent() && display == term.name {
+            if let Some(task_title) = dynamic_title {
+                format!("{task_title} · {}", status.label())
+            } else {
+                status.label().to_owned()
+            }
+        } else if term.is_agent() {
+            format!("{identity_base} · {}", status.label())
         } else {
-            identity
+            identity_base
         };
         let identity = report.unwrap_or(identity);
+        // A native context binding is independent of visual grouping. Tell
+        // the user when moving an existing Agent did not change its audience.
+        let shown_context = term.sidebar_group.as_deref()
+            .and_then(|name| model.terminals.group_id(&root, name))
+            .and_then(|id| model.terminals.group(&root, id)).map(|g| g.context_id());
+        let identity = if let Some(bound) = term.context_binding.id().filter(|id| Some(*id) != shown_context) {
+            format!("Shared context #{bound} · {identity}")
+        } else { identity };
         // The second row is useful for actual agents and titled sessions, not
         // for every ordinary shell. Keep simple shells compact.
         if !identity.is_empty()
@@ -504,11 +533,23 @@ pub(super) fn draw_agent_sidebar(frame: &mut Frame<'_>, area: Rect, model: &mut 
     model.desktop.agent_list_offset = model.desktop.agent_list_offset.min(max_offset);
     if model.desktop.agent_reveal_selection && capacity > 0 {
         if let Some(index) = rows.iter().position(
-            |(action, _, _, _, _, _)| matches!(action, AgentAction::Select(id) if Some(*id) == active),
+            |(action, _, _, _, _, _)| matches!(action, AgentAction::Select(id) if Some(*id) == active)
+                || matches!(action, AgentAction::Group(id) if Some(*id) == active_chat),
         ) {
             let offset = model.desktop.agent_list_offset;
-            let end = if capacity >= 2 && rows.get(index + 1).is_some_and(|r| r.0 == rows[index].0) { index+2 } else {index+1};
-            model.desktop.agent_list_offset = if index < offset {index} else if end > offset+capacity {end-capacity} else {offset};
+            let end = index
+                + rows[index..]
+                    .iter()
+                    .take(capacity)
+                    .take_while(|r| r.0 == rows[index].0)
+                    .count();
+            model.desktop.agent_list_offset = if index < offset {
+                index
+            } else if end > offset + capacity {
+                end - capacity
+            } else {
+                offset
+            };
         }
         model.desktop.agent_reveal_selection = false;
     }
@@ -532,7 +573,7 @@ pub(super) fn draw_agent_sidebar(frame: &mut Frame<'_>, area: Rect, model: &mut 
             y += 1;
             continue;
         }
-        if matches!(action, AgentAction::SavedHeader | AgentAction::Saved(_)) {
+        if matches!(action, AgentAction::SavedHeader | AgentAction::Saved(_) | AgentAction::Offline(_)) {
             let r = row(y);
             let style = if matches!(action, AgentAction::SavedHeader) {
                 normal.add_modifier(Modifier::BOLD)
@@ -557,6 +598,7 @@ pub(super) fn draw_agent_sidebar(frame: &mut Frame<'_>, area: Rect, model: &mut 
         let grouped_session = matches!(action, AgentAction::Select(id)
             if model.terminals.get(*id).is_some_and(|t| t.sidebar_group.is_some()));
         let selected = matches!(action, AgentAction::Select(id) if Some(*id)==active)
+            || matches!(action, AgentAction::Group(id) if Some(*id) == active_chat)
             || matches!(action,AgentAction::Group(id) if model.terminals.group(&root,*id).is_some_and(|g|g.collapsed) && active.and_then(|a|model.terminals.session_group_id(&root,a))==Some(*id));
         let full = row(y);
         let session_hovered = !modal
@@ -649,6 +691,14 @@ pub(super) fn draw_agent_sidebar(frame: &mut Frame<'_>, area: Rect, model: &mut 
         } else {
             fit_label(label, label_area.width as usize, false)
         };
+        if let AgentAction::Group(id) = action {
+            // Register the disclosure hit before the title hit. The title
+            // still owns clicks, context menu and drag gestures elsewhere.
+            if label_area.width >= 2 {
+                let disclosure = Rect::new(full.x, full.y, 2, 1);
+                model.agent_hits.draw_text(frame, disclosure, AgentAction::ToggleGroup(*id), "", style, style);
+            }
+        }
         model.agent_hits.draw_text(
             frame,
             if menu { label_area } else { full },

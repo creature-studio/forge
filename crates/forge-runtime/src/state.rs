@@ -67,8 +67,31 @@ struct Callbacks {
     program_status: crate::program_status::ProgramStatus,
     colors: crate::terminal_colors::TerminalColors,
     last_working: Option<u64>,
+    // A local wake fence, not session identity or part of the checkpoint.
+    wake_scope: u64,
+}
+impl Callbacks {
+    fn boundary(&mut self) {
+        self.last_working = None;
+        self.wake_scope = self.wake_scope.wrapping_add(1);
+    }
+
+    fn native_query(&mut self, params: &[&[u8]]) -> bool {
+        match self.program_status.observe(params) {
+            crate::program_status::OscEvent::Query => true,
+            crate::program_status::OscEvent::Boundary => {
+                self.boundary();
+                false
+            }
+            crate::program_status::OscEvent::Other => false,
+        }
+    }
 }
 impl vt100::Callbacks for Callbacks {
+    fn full_reset(&mut self, _: &mut vt100::Screen) {
+        self.program_status.full_reset();
+        self.boundary();
+    }
     fn unhandled_osc(&mut self, _: &mut vt100::Screen, params: &[&[u8]]) {
         if let Some(reply) = self.colors.osc(params) {
             if !reply.is_empty()
@@ -79,7 +102,7 @@ impl vt100::Callbacks for Callbacks {
             {
                 self.reply_overflow = true;
             }
-        } else if self.program_status.osc(params) {
+        } else if self.native_query(params) {
             if self
                 .input
                 .try_send(crate::InputPacket::Bytes(
@@ -280,6 +303,7 @@ impl Archive {
             discarded: self.info.discarded_rows,
             cwd_report: self.info.cwd_report.clone(),
             program_status: self.info.program_status,
+            wake_scope: 0,
             last_working: None, // Replayed output is not proof of a live submission.
             colors: self.info.colors.clone(),
         };
@@ -324,6 +348,7 @@ impl Terminal {
                     program_status: Default::default(),
                     colors: Default::default(),
                     last_working: None,
+                    wake_scope: 0,
                 },
             ),
             revision: 1,
@@ -345,6 +370,9 @@ impl Terminal {
             self.history_epoch += 1;
             self.revision += 1;
         }
+    }
+    pub(crate) fn image_paste_mode(&self, cwd: &std::path::Path) -> bool {
+        crate::image_composer::accepts(self.parser.screen(), cwd)
     }
     pub(crate) fn has_mouse_lease(&self, owner: Option<i32>) -> bool {
         self.protocol.has_mouse_lease(&self.parser, owner)
@@ -389,7 +417,7 @@ impl Terminal {
             discarded_rows: callbacks.discarded,
             protocol: self.protocol.clone(),
             cwd_report: callbacks.cwd_report.clone(),
-            program_status: callbacks.program_status,
+            program_status: callbacks.program_status.at_end(eof),
             colors: callbacks.colors.clone(),
             gate: self.gate.checkpoint(),
             eof,
@@ -420,6 +448,9 @@ impl Terminal {
         })
     }
 
+    pub(crate) fn wake_scope(&self) -> u64 {
+        self.parser.callbacks().wake_scope
+    }
     pub(crate) fn wake_status(&self) -> (crate::program_status::ProgramStatus, Option<u64>) {
         let cb = self.parser.callbacks();
         (cb.program_status, cb.last_working)
@@ -632,7 +663,11 @@ impl Terminal {
         Ok((
             FrameInfo {
                 view,
-                program_status: self.parser.callbacks().program_status,
+                program_status: self
+                    .parser
+                    .callbacks()
+                    .program_status
+                    .at_end(eof || exit_code.is_some()),
                 row_hashes,
                 eof,
                 exit_code,
@@ -832,7 +867,9 @@ mod tests {
             server.parser.screen().state_formatted(),
             client.screen().state_formatted()
         );
-        println!("N={N}, screen=120x40, raw={raw_time:?}, diff={diff_time:?}, raw_body={raw_bytes}, diff_body={diff_bytes}");
+        println!(
+            "N={N}, screen=120x40, raw={raw_time:?}, diff={diff_time:?}, raw_body={raw_bytes}, diff_body={diff_bytes}"
+        );
         println!(
             "CPU-path ratio {:.2}x; payload ratio {:.2}x",
             diff_time.as_secs_f64() / raw_time.as_secs_f64(),
@@ -1015,3 +1052,7 @@ mod tests {
             .is_err());
     }
 }
+
+#[cfg(test)]
+#[path = "native_status_contract.rs"]
+mod native_status_contract;

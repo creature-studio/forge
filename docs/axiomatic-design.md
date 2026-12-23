@@ -485,14 +485,7 @@ performance, legacy PTY, and cross-platform limitations remain.
 - TerminalSessions owns PTY identities, attachment references, workspace-scoped group records and selected rank. A group has a persisted monotonically allocated ID, rank, name and collapsed flag; its position is independent of member availability. The sidebar projects group, live-session and saved-record blocks. Empty and populated groups use the same drag and menu targets. Explicit placement changes reflow ranks without changing process ownership. Old name-based group snapshots migrate on load; member metadata still carries the group name for compatibility, so renames update attached and saved members together.
 - Restart/duplicate resolve a saved profile against current configuration. Restart first creates a replacement, then separately confirms termination of the original. If the replacement is observed exited/disconnected, keep the original. Cancel keeps both. Process creation is not Agent readiness. No saved command, input or conversation is replayed.
 - Profile discovery retains its scoped group destination and anchor. A workspace change or removed group invalidates that launch target.
-- Agent awareness distinguishes native OSC reports from screen inference and records monotonic observation timestamps on samples, without a timer. Unknown is not Idle. Details are a snapshot, not an asserted task runtime.
-- Local learning readiness is user-wide per launch profile. The writer publishes a revision after successful appends. Optional reminders use that revision to throttle read-only audits. Only a manual Agent menu command can request a candidate fit. Both operations use the bundled Python dataset checks off the UI thread. Results update profile reports and notices without loading weights, routing input or changing Agent state. See [learning sidecar](agent-learning-sidecar.md) for runtime dependencies and evaluation limits.
-- The Agent desktop checks the last sampled neural revision on output notifications. The terminal pane can draw a later revision than the sidebar in the same frame, especially when a clear and a repaint arrive separately. A pane draw cannot acknowledge that later revision for the model. This check is scoped to the current project and the optional ML modes.
-- The [optional neural comparison](screen-mlp.md) reads visible terminal rows through the existing revision cache. Shared immutable models independently predict turn activity from rows and draft presence from cursor-relative cells. With a hidden terminal cursor, the draft model uses a unique reverse-video cell in the bottom 16 rows as a possible painted cursor. Highlighting can therefore affect the draft prediction. The sidebar combines both predictions alongside the native report. No classifier result enters lifecycle, input, dispatch or approval decisions. Screen size and redraw timing affect the sample. Inference runs synchronously under the existing parser lock. `scripts/smoke-screen-mlp.py` checks the combined indicators in one real terminal.
-- In temporal mode each terminal's Shadow owns the last distinct sample's row hashes and scores. A change of geometry or alternate buffer, blank or oversized input, or a gap of at least ten seconds invalidates that context on the next sample. Sampling follows sidebar observations, so intermediate PTY updates may be skipped. No timer changes lifecycle state. The original single-frame mode remains available for comparison.
-- FR: preserve the advisory turn prediction when a taller viewport adds blank space below visible text. DP: the single-frame and temporal text models share a window ending at the last nonblank visible row. Single-frame sampling reads the bounded visible viewport to find that row. The window preserves internal gaps. Composer cell sampling and primary agent state are independent of this window.
-- FR: recognize activity from unfamiliar Agent layouts. DP: the optional sequence model in Shadow projects a per-revision terminal snapshot into physical row and style summaries, the span below the visible caret, screen scores up to the caret, and four recent changes. Shadow owns both models' bounded per-session histories. The new prediction takes precedence when confident, and an abstention retains the existing temporal prediction. Both predictions share the same screen rows and time of observation. No profile identity, raw draft history, scheduled polling, or cross-session memory is required. Cell scanning adds parser-lock work proportional to the bounded viewport area. Scoring the extra window above a popup adds at most one 16-row classifier pass. Draft classification remains independently owned by the composer model.
-
+- Agent awareness distinguishes native OSC reports from deterministic screen rules and records monotonic observation timestamps on samples, without a timer. Unknown is not Idle. Details are a snapshot, not an asserted task runtime.
 - Runtime launch capacity distinguishes a fully exited PTY (both EOF and known exit status) from a live session. The host samples the configured limit on each create (default 16, range 1–64). Checking live capacity and inserting the session share the registry lock. Lowering the limit leaves existing PTYs intact. The independent retention ceiling is 80 and explicit archive close releases its registry entry. Older daemons retain their own capacity until intentionally restarted.
 - Agent report polling uses a derived pending directory in the private mailbox. The host imports existing ledgers under the journal lock. Writers add candidates before publishing active or unread state and remove them after committing inactive, acknowledged state. A stale entry can cause extra reads. Only the ledger determines visibility, wake eligibility and worker occupancy. Cancel requests suppress pending notifications while preserving late reports in task history. Inbox and results are per-task snapshots, with the journal lock required for file report ingestion.
 - Task history has a separate byte budget for escaped payloads and reserves recovery events after the ordinary 256-event limit. A decision is committed to history before publishing the versioned file. Publication uses a synced temporary file and an atomic no-replace link in the same outbox. Retries verify existing bytes.
@@ -537,44 +530,140 @@ performance, legacy PTY, and cross-platform limitations remain.
 
 ### Group collaboration
 Details, CLI and evidence: [group-collaboration.md](group-collaboration.md).
-- FR: let Agents in one Group share durable text, discover each other and ask
-  for help without a leader or a new user concept. DP: one append-only
-  `log.jsonl` in the Group's existing Context directory, owned by
-  `forge_app::group_space` (flock, dense sequence numbers, size/rate caps,
-  idempotency keys). The CLI (`forge group`) is the only writer. Identity is the
-  runtime-resolved calling session; Group identity is the persisted Context
-  binding, so renames, moves and restarts do not matter.
-- FR: reflect member state without guessing. DP: `status` reports runtime facts
-  (live, profile, pid), the member's own declared intent, and departed authors
-  as separate fields; nothing is inferred.
-- FR: notify a quiet Agent exactly once when a request or answer is waiting,
-  without polling or touching user input. DP: the log is the only truth. A
-  write only drops an atomic marker; the runtime host's `GroupWake` pump
-  (inotify plus 2 s fallback) verifies the marker against live session,
-  persisted binding, workspace and read cursor, requires a Ready composer twice
-  on one epoch/revision, persists a claim, then uses the existing
-  `input_if_unchanged` guard. An unknown delivery keeps the claim (no resend); a
-  guard refusal releases it. Reminder budget (6 per 10 minutes per member) and
-  open-ask caps bound looping. Reminder text is fixed and carries no message
-  text. Native permission prompts are never answered.
-- FR: keep context cost low without losing a peer's answer. DP: a short optional
-  pointer to search, show, status and sharing in the existing Context discovery
-  text. Use actual record-end offsets and monotone per-member cursors. Catchup
-  budgets displayed entries at 4 KiB by default, prioritising and paging
-  directed items; no history injection or mandatory coordination.
+- FR: let the user and Agents in one Group share durable text, discover each
+  other and ask for help without a mandatory leader or another Group type.
+  DP: one append-only `log.jsonl` in the existing Context directory, owned
+  by `forge_app::group_space` (flock, dense sequence numbers, size/rate caps,
+  idempotency keys). The existing Agent CLI and explicit human Group-chat
+  Send actions write through that same owner. Agent identity is the
+  runtime-resolved session; a human entry uses a reserved non-session author,
+  not a caller-selected name. The persisted Context ID is the message scope.
+  Visual Groups sharing the same Context share the log; the view states this.
+- FR: use the same effective live membership for Agent CLI addressing,
+  human @mentions/Goal and wake validation. DP: the read-only
+  `group_context` resolver combines the persisted terminal binding with
+  the existing runtime snapshot. A member's own explicit Context wins;
+  a child without one may inherit its controller's, then its parent's
+  binding. Detached inherited live Agents are included; exited/non-Agent
+  sessions and different canonical workspaces or effective Context IDs
+  are excluded. Sidebar names are not identity. Membership lookup never
+  launches the runtime or writes a binding.
+- FR: let human chat own its draft, visible history and input independently
+  of terminal sessions (FR5/FR6). DP: `group_chat::State` holds presentation,
+  draft, bounded history and pending send identity, scoped to workspace,
+  visual Group and Context. History is a read-only projection of the log.
+  Clicking a Group parks the terminal without closing it; `input_router`'s
+  GroupChat owner (below modal precedence) routes keyboard, paste and cursor
+  to that composer. Registry refresh cannot retarget a chat draft to a PTY.
+  Explicit addressed Send or Goal to all resolves current live member IDs;
+  lookup errors retain the draft. An uncertain append retries the same
+  immutable text/target snapshot and key rather than widening recipients.
+- FR: notify a quiet Agent when a request, answer or explicitly addressed
+  human message is waiting, without taking over user input. DP: the log is
+  authoritative. Agent CLI `ask` and at most two addressed direct replies
+  mark `wake` and may drop a marker. Ordinary Agent posts and unaddressed
+  human messages stay silent. Human @mentions and Goal to all mark only
+  their explicit live-recipient snapshot. The runtime `GroupWake` pump
+  derives/reconstructs markers from the log and verifies live effective
+  membership, workspace and read cursor. It requires Ready twice on one
+  epoch/revision, persists a claim and uses the existing
+  `input_if_unchanged` guard. Unknown delivery retains the claim (no resend);
+  guard refusal releases it. The existing reminder budget (6 per 10 minutes
+  per member) and ask caps still apply. The fixed reminder contains no
+  message body; Group entries do not grant authority or bypass native
+  permission prompts.
+- FR: tell a joining Agent the collaboration rules once without copying
+  private context, interrupting work, or broadening authorization.
+  DP: a versioned rules claim in the existing per-member wake checkpoint;
+  native launch carriers configure it before persisting the binding, while
+  first bindings of running Agents and unsupported native carriers use the existing safe
+  composer gate. Workspace snapshot replacement triggers rediscovery of
+  live bindings; ordinary notes still do not wake peers. Claim/unknown
+  transport is not a receipt; the UI reports pending rather than read.
+  A running unbound Agent can receive a first binding via explicit Move
+  to group; existing Bound identities remain independent of visual moves.
+  There is no new persisted binding form. The workspace owner and
+  PTY input owner are separate; final binding checks before and after
+  claiming narrow (but cannot eliminate) the snapshot-to-queue race.
+- FR: keep context cost low without losing direct traffic or the latest
+  shared goal. DP: agents actively invoke status, catchup, search and show
+  from their own native context; only explicit post/ask/reply publish.
+  Catchup uses actual
+  record-end offsets and monotone cursors, with a default 4 KiB display
+  budget and paging of directed items. A first look can show the latest
+  non-addressed human goal as a bounded historical summary, not a new
+  assignment, authorization or wake. No full history injection or mandatory
+  coordination.
+- Ordinary-Agent roots: FR: let a user-requested ordinary Agent create child
+  Agents without becoming an Orchestrator. DP: `Host::create` records the
+  parent as the child's `controller` when the parent has no coordination
+  metadata; the parent's own launch, environment and role are untouched.
+  The checks (live Agent, same workspace, capacity, shutdown) are the existing
+  admission checks in the same registry operation. Group membership still
+  needs the existing effective Context binding, not the coordination label.
+  Regression: `crates/forge-runtime/tests/ordinary_parent.rs`, the ordinary
+  tests in `agent_handoff.rs` and `group_collab.rs`.
 - Orchestrator independence: task ledger, mailbox and report pump keep their
-  own store and are not modified. Children of a bound controller appear as
-  members. Controllers launched without a Context binding have no Group space.
-- New dependencies and rationale: (1) the CLI and pump read the UI's persisted
-  `terminals.json` binding through `group_context::bound_group`, a read-only
-  query, because the runtime registry does not know UI Groups; the UI does not
-  depend on the pump. (2) The report pump thread also ticks `GroupWake` and the
+  own store and are not modified. Controllers launched without an effective
+  Context binding have no Group space.
+- New dependencies and rationale: human chat, CLI and wake consume the same
+  live membership resolver; only explicit writers append to Group space.
+  The Group log never calls back into UI or runtime. Chat renders log
+  snapshots; runtime notifications are derived from those records, not
+  presentation state. The report-pump thread also ticks `GroupWake`; the
   sidebar merges `group::notices` (read-only, cached by log length and mtime).
-  (3) `agent::composer_state` re-exports the existing prompt classification;
-  no new detector. Dependencies are one-directional (log ← CLI ← pump/sidebar);
-  the log never calls back.
-- Verified: Group CLI and storage regressions, a placeholder-based real-model
-  CLI trial, and separate native Droid trials (guarded wake and one unscripted
-  two-peer exchange); see [evidence](group-collaboration.md#evidence). This
-  does not establish native wake for every provider, Windows support or
-  isolation from hostile processes under the same OS user.
+  `agent::composer_state` reuses the existing prompt classification. Input
+  ownership is explicit, not inferred from a message or terminal layout.
+- Regression evidence: Group CLI/storage and log-only human-send runtime/PTY
+  tests, including silent posts, addressed wake, and preservation of PTY drafts.
+  New focused fixtures cover the GroupChat owner, inherited/detached membership,
+  and bounded first-look history for a late member. See
+  [evidence](group-collaboration.md#evidence) for scope. This does not establish
+  native wake for every provider, reliable autonomous work, Windows support
+  or isolation from hostile processes under the same OS user. The Group-chat
+  surface is a development-build feature; old binaries are not implicitly
+  upgraded by source changes.
+
+### Agent naming
+- FR: give every ordinary and child Agent a short, stable, group-unique human
+  name separate from CLI type and dynamic terminal titles, while preserving
+  internal session IDs, task ownership, permissions, and legacy user aliases.
+- DP: `forge_runtime::agent_name` owns validation, canonical collision keys,
+  and pool allocation (`Atlas`, `Nova`, `Orion`, …). `Launch`, `SessionInfo`,
+  and `RestorableTab` carry `agent_name` independently of `profile_id`/profile
+  `name` (CLI type) and OSC window titles (`tab_title`). Same-group uniqueness
+  is enforced by the caller owning the Group view (`TerminalSessions` in the UI
+  and `session::used_names_in_scope` in the CLI); `Host::create` falls back to
+  workspace-scoped auto-allocation when `agent_name` is omitted.
+- The runtime registry owns the live `(agent_name, custom)` pair. A sidebar
+  rename calls `Request::Rename` first (`HostInfo.session_rename` advertises
+  support) and changes `session_alias` only after it succeeds; a failure keeps
+  the old name and reports it. The UI adopts runtime names through
+  `EmbeddedTerminal::adopt_runtime_name` on attach, reconnect and every registry
+  push (`TerminalSessions::sync_runtime_names`), so a CLI rename replaces a stale
+  alias while the assigned `agent_name` stays for later clearing. Clearing an
+  alias restores the assigned `agent_name` (or the first free pool name if a peer
+  now holds it) for Agents, or the automatic title for Shells. Legacy snapshots
+  without `agent_name` retain their existing `session_alias` and fallback
+  labels.
+- Concurrency: `forge_runtime::agent_name::NameLock` serializes "read current
+  names, choose, apply" for CLI create/rename and sidebar create/rename. New
+  dependency: the sidebar and CLI now share this lock file in the Forge home;
+  neither otherwise depends on the other. Group scope still differs by owner
+  (sidebar placement in the UI, context binding in the CLI); a Group's uniqueness
+  is exact only where both views agree.
+- `@name` resolution (`group::find`) ranks exact name/ID above profile type above
+  prefix, so a profile never dilutes an exact name. Reminder commands use
+  `executable::command()`, which never emits Linux's `(deleted)` marker.
+- Internal session IDs remain the sole authority for task ledger ownership,
+  inbox/result scoping, and permissions; `worker_name`/`controller_name` are
+  display metadata resolved live when available with dispatch-time fallback.
+- Regression: `forge_runtime::agent_name::tests`, `view::tests::agent_names_*`,
+  `view::tests::agent_name_restore_and_legacy_alias_compatibility`,
+  `group_collab::agent_naming_multi_session_duplicate_rename_and_addressing`,
+  `group_collab::exact_member_name_beats_profile_when_several_agents_share_a_type`,
+  `group_collab::concurrent_creates_and_renames_keep_group_names_unique`,
+  `view::tests::agent_rename_keeps_names_unique_per_group_and_clear_restores_assigned_name`,
+  `remote::tests::runtime_rename_replaces_stale_alias_on_attach_and_live_sync`,
+  `executable::tests`, `agent_name::tests::name_lock_is_exclusive_until_dropped`,
+  and `agent_handoff::agent_naming_in_dispatch_reports_and_rename_preserves_task_ownership`.

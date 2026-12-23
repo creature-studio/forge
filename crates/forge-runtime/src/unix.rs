@@ -36,6 +36,11 @@ pub enum Request {
     PromptScreen {
         id: String,
     },
+    ImagePath {
+        id: String,
+        owner: crate::image_attachment::ImageOwner,
+        path: std::path::PathBuf,
+    },
     MouseInput {
         id: String,
         owner: i32,
@@ -44,6 +49,12 @@ pub enum Request {
         id: String,
         rows: u16,
         cols: u16,
+    },
+    Rename {
+        id: String,
+        name: Option<String>,
+        #[serde(default)]
+        custom: bool,
     },
     Checkpoint {
         id: String,
@@ -201,12 +212,19 @@ fn dispatch(host: &Host, req: Request, body: Vec<u8>) -> Result<(Response, Vec<u
             epoch,
             revision,
         } => Response::InputQueued(host.input_if_unchanged(&id, epoch, revision, &body)?),
+        Request::ImagePath { id, owner, path } => {
+            Response::InputQueued(host.image_path(&id, owner, path)?)
+        }
         Request::MouseInput { id, owner } => {
             host.mouse_input(&id, owner, &body)?;
             Response::Ok
         }
         Request::Resize { id, rows, cols } => {
             host.resize(&id, rows, cols)?;
+            Response::Ok
+        }
+        Request::Rename { id, name, custom } => {
+            host.rename(&id, name, custom)?;
             Response::Ok
         }
         Request::View { id, request } => {

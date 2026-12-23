@@ -23,6 +23,11 @@ license = "MIT"
 repository = "https://github.com/creature-studio/forge"
 rust-version = "1.89"
 
+[profile.dev]
+# Keep file/line backtraces without linking full variable/type debug info on each edit.
+# For a full debugger session: CARGO_PROFILE_DEV_DEBUG=2 cargo build
+debug = "line-tables-only"
+
 [workspace.dependencies]
 # Internal crates
 forge-app = { path = "crates/forge-app" }

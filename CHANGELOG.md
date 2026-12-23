@@ -6,6 +6,13 @@
 - `forge group` (status, post, ask, reply, catchup, log, show, search): Agents in one Group share an append-only record under the Group's Context directory, discover members from runtime facts and their own declared intent, send directed requests and get one guarded reminder when an answer or request is waiting. No leader, mode or new UI concept; the sidebar reuses the existing Waiting and Reply notices.
 - The Context discovery text and the `forge-context` skill point Agents at the Group commands.
 
+- An ordinary Forge Agent can create child Agents on the user's request (`forge session create`, `forge agent run`). It stays an ordinary Agent; its children, nested children, Group membership, task ownership and results work as for an Orchestrator.
+
+### Fixed
+- Reminders and `agent results` hints no longer print Linux's `(deleted)` suffix after a rebuild; they use the existing quoted path or plain `forge`.
+- A CLI `forge session rename` now reaches open Agent sidebars and reconnects instead of being hidden by an older alias. Clearing an alias keeps the assigned name, a failed runtime update leaves the old name in place, and names stay unique within a Group even under concurrent create/rename (other Groups may reuse a name).
+- `forge group` `@name` prefers an exact member name over a profile type, so several Agents of one type remain addressable.
+
 ### Notes
 - Wake needs a recognised composer layout (codex, claude, agy, opencode) and runtime agent-wake; other profiles can still use `forge group catchup`. Orchestrator task, mailbox and wake behavior is unchanged.
 - Verified with a real runtime daemon, real PTYs and mock Agents, plus one small codex+droid trial of the CLI. Wake delivery into native Agent TUIs, Windows and Orchestrator controllers without a Context binding are not verified. See docs/group-collaboration.md.

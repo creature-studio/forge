@@ -249,9 +249,8 @@ impl App {
     }
 
     pub(super) fn begin_agent_group_drag(&mut self, id: u64, mouse: MouseEvent) {
-        if self.write_busy() {
-            return;
-        }
+        // A stationary click opens the read-only view even if a persistence
+        // write is queued. The release path still gates actual reordering.
         self.tab_interaction.drag = Some(TabDrag {
             source: DragSource::Group(id),
             column: mouse.column,
@@ -286,6 +285,7 @@ impl App {
                             let target = match self.agent_hits.action_at(mouse.column, mouse.row) {
                                 Some(
                                     desktop::AgentAction::Group(g)
+                                    | desktop::AgentAction::ToggleGroup(g)
                                     | desktop::AgentAction::Menu(g, true),
                                 ) => Some(SidebarBlock::Group(g)),
                                 Some(
@@ -344,7 +344,7 @@ impl App {
             if let TabKey::Terminal(id) = from {
                 let root = terminal_sessions::TerminalSessions::root_key(self.files.root());
                 if let Some(
-                    desktop::AgentAction::Group(gid) | desktop::AgentAction::Menu(gid, true),
+                    desktop::AgentAction::Group(gid) | desktop::AgentAction::ToggleGroup(gid) | desktop::AgentAction::Menu(gid, true),
                 ) = self.agent_hits.action_at(column, row)
                 {
                     if let Some(name) = self.terminals.group(&root, gid).map(|g| g.name.clone()) {

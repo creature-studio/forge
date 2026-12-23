@@ -29,8 +29,16 @@ pub enum SessionCommand {
         /// Override the configured Worker model for this new session (OpenCode uses provider/model).
         #[arg(long)]
         model: Option<String>,
+        /// Optional stable name for this Agent (must be unique in its group).
+        #[arg(long)]
+        name: Option<String>,
         #[arg(long)]
         parent: Option<String>,
+    },
+    /// Rename a live Forge Agent session.
+    Rename {
+        id: String,
+        name: String,
     },
     /// Read the current visible terminal screen.
     Capture {
@@ -622,12 +630,107 @@ mod local {
         Ok(())
     }
 
+    /// Collect recognizable names currently used in the same Group (or workspace/coordination scope).
+    pub(crate) fn used_names_in_scope(
+        sessions: &[SessionInfo],
+        anchor: &SessionInfo,
+        exclude_id: Option<&str>,
+    ) -> Vec<String> {
+        let mut names = Vec::new();
+        let Some(root) = anchor.workspace.as_deref().or(Some(anchor.cwd.as_path())) else {
+            return names;
+        };
+        let root = root.canonicalize().unwrap_or_else(|_| root.to_path_buf());
+        let chain: Vec<&str> = match &anchor.coordination {
+            Some(forge_runtime::Coordination::Child {
+                parent, controller, ..
+            }) => vec![anchor.id.as_str(), controller.as_str(), parent.as_str()],
+            _ => vec![anchor.id.as_str()],
+        };
+        let bound = chain
+            .into_iter()
+            .find_map(|id| forge_app::group_context::bound_group(&root, id).ok().flatten());
+        let live = |s: &SessionInfo| s.is_agent && s.pid.is_some() && s.exit_code.is_none();
+        if let Some((_, members)) = bound {
+            let mut member_ids = BTreeSet::new();
+            for m in &members {
+                member_ids.insert(m.session.clone());
+                if exclude_id == Some(m.session.as_str()) {
+                    continue;
+                }
+                if let Some(s) = sessions.iter().find(|s| s.id == m.session && live(s)) {
+                    if s.agent_name_custom {
+                        if let Some(n) = s.display_name() {
+                            names.push(n.to_owned());
+                            continue;
+                        }
+                    }
+                    if let Some(alias) = &m.session_alias {
+                        names.push(alias.clone());
+                    } else if let Some(n) = s.display_name() {
+                        names.push(n.to_owned());
+                    } else if let Some(n) = &m.agent_name {
+                        names.push(n.clone());
+                    }
+                }
+            }
+            // Include live orchestrated children whose controller is in this Group.
+            for s in sessions.iter().filter(|s| live(s)) {
+                if exclude_id == Some(s.id.as_str()) || member_ids.contains(&s.id) {
+                    continue;
+                }
+                if let Some(forge_runtime::Coordination::Child { controller, .. }) = &s.coordination
+                {
+                    if member_ids.contains(controller) {
+                        if let Some(n) = s.display_name() {
+                            names.push(n.to_owned());
+                        }
+                    }
+                }
+            }
+            return names;
+        }
+        // Not bound to a UI Group: scope uniqueness to live Agents in the same workspace & tree.
+        let root_controller: &str = match &anchor.coordination {
+            Some(forge_runtime::Coordination::Child { controller, .. }) => controller.as_str(),
+            _ => anchor.id.as_str(),
+        };
+        for s in sessions.iter().filter(|s| live(s)) {
+            if exclude_id == Some(s.id.as_str()) {
+                continue;
+            }
+            let same_ws = s
+                .workspace
+                .as_deref()
+                .and_then(|w| w.canonicalize().ok())
+                .as_deref()
+                == Some(root.as_path());
+            if !same_ws {
+                continue;
+            }
+            let same_tree = s.id == root_controller
+                || matches!(
+                    &s.coordination,
+                    Some(forge_runtime::Coordination::Child { controller, .. })
+                        if controller == root_controller
+                )
+                || anchor.coordination.is_none() && s.coordination.is_none();
+            if same_tree {
+                if let Some(n) = s.display_name() {
+                    names.push(n.to_owned());
+                }
+            }
+        }
+        names
+    }
+
     pub(crate) fn create_worker(
         client: &mut forge_runtime::unix::Client,
         sessions: &[SessionInfo],
         controller: &SessionInfo,
         profile: &str,
         model: Option<&str>,
+        requested_name: Option<&str>,
     ) -> Result<SessionInfo> {
         let workspace = controller
             .workspace
@@ -644,12 +747,46 @@ mod local {
                 < config.max_live_sessions.clamp(1, 64),
             "configured live session limit reached"
         );
+        // Hold the lock through Create and judge uniqueness on a fresh list:
+        // a concurrent creator or rename must not be invisible to this check.
+        let home = forge_config::user_directory().context("Forge home unavailable")?;
+        let _names = forge_runtime::agent_name::NameLock::acquire(&home)?;
+        let fresh = match client.call(Request::List, &[])?.0 {
+            Response::Sessions(list) => list,
+            _ => bail!("invalid session list response"),
+        };
+        let sessions = if fresh.iter().any(|s| s.id == controller.id) {
+            fresh.as_slice()
+        } else {
+            sessions
+        };
+        let used = used_names_in_scope(sessions, controller, None);
+        let (agent_name, agent_name_custom) = match requested_name {
+            Some(raw) => (
+                Some(
+                    forge_runtime::agent_name::resolve_requested(
+                        raw,
+                        used.iter().map(String::as_str),
+                    )
+                    .map_err(anyhow::Error::msg)?,
+                ),
+                true,
+            ),
+            None => (
+                Some(forge_runtime::agent_name::allocate(
+                    used.iter().map(String::as_str),
+                )),
+                false,
+            ),
+        };
         let launch = forge_app::session_ops::create_launch(
             &config,
             profile,
             workspace,
             &controller.id,
             model,
+            agent_name,
+            agent_name_custom,
         )?;
         let response = client
             .call(Request::Create(launch), &[])
@@ -675,12 +812,7 @@ mod local {
                 "{expected} [Forge Worker task {task_id}, attempt {attempt}. Publish an actual result file at the workspace-relative {path}; do not invoke Forge CLI or merely print it to the terminal. The file is a JSON object with task_id \"{task_id}\", attempt {attempt}, seq 1, status \"ready_for_review\", and nonempty summary (include any report path). Use \"blocked\" or \"failed\" when appropriate. For a follow-up after a blocked report increment seq. Prefer writing a temporary sibling file and renaming it to report.json.]"
             )
         } else {
-            let executable =
-                std::env::current_exe().context("find the running Forge executable")?;
-            let executable = executable
-                .to_str()
-                .context("non-UTF8 Forge executable path")?;
-            let executable = shell_words::quote(executable);
+            let executable = crate::executable::command();
             format!(
                 "{expected} [Forge task {task_id}. Attempt {attempt}. Report with {executable} agent report {task_id} --attempt {attempt} --status ready-for-review --summary TEXT (use blocked or failed when appropriate).]"
             )
@@ -731,6 +863,7 @@ mod local {
             profile,
             parent,
             model,
+            name,
         } = &command
         {
             let controller = forge_app::session_ops::caller(&sessions, parent.as_deref())?;
@@ -740,7 +873,44 @@ mod local {
                 controller,
                 profile,
                 model.as_deref(),
+                name.as_deref(),
             )?);
+        }
+        if let SessionCommand::Rename { id, name } = &command {
+            let host = forge_runtime::launcher::ping(&mut client)?;
+            ensure!(
+                host.session_rename,
+                "running Forge runtime predates session rename support; restart runtime when idle"
+            );
+            let _names = forge_runtime::agent_name::NameLock::acquire(&home)?;
+            let Response::Sessions(sessions) = client.call(Request::List, &[])?.0 else {
+                bail!("invalid session list response");
+            };
+            let target = sessions
+                .iter()
+                .find(|s| &s.id == id && s.is_agent && s.pid.is_some() && s.exit_code.is_none())
+                .context("requires a live Agent session")?;
+            let used = used_names_in_scope(&sessions, target, Some(&target.id));
+            let resolved =
+                forge_runtime::agent_name::resolve_requested(name, used.iter().map(String::as_str))
+                    .map_err(anyhow::Error::msg)?;
+            let Response::Ok = client
+                .call(
+                    Request::Rename {
+                        id: target.id.clone(),
+                        name: Some(resolved.clone()),
+                        custom: true,
+                    },
+                    &[],
+                )?
+                .0
+            else {
+                bail!("invalid rename response");
+            };
+            return json(serde_json::json!({
+                "id": target.id,
+                "agent_name": resolved,
+            }));
         }
         if let SessionCommand::Capture { id, terminal_meta } = &command {
             ensure!(

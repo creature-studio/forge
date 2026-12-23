@@ -1,5 +1,13 @@
-//! OSC 7501 program-status root record, shared by local PTYs and the runtime.
-//! Reports are advisory only: never execute a command or approve a request.
+//! OSC 7501 advisory status for this PTY's root program. Child records
+//! never advance the root. Nothing here interprets reports as commands.
+use base64::{
+    alphabet,
+    engine::{
+        general_purpose::{GeneralPurpose, GeneralPurposeConfig},
+        DecodePaddingMode,
+    },
+    Engine as _,
+};
 use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -21,61 +29,130 @@ pub struct ProgramStatus {
 pub const QUERY_REPLY: &[u8] =
     b"\x1b]7501;?:states=idle,working,done,blocked,error:kinds=permission,question,auth\x1b\\";
 
+pub(crate) enum OscEvent {
+    Other,
+    Query,
+    Boundary,
+}
+
+fn valid_text(bytes: &[u8], encoded_cap: usize, decoded_cap: usize) -> bool {
+    if bytes.len() > encoded_cap {
+        return false;
+    }
+    const B64: GeneralPurpose = GeneralPurpose::new(
+        &alphabet::STANDARD,
+        GeneralPurposeConfig::new().with_decode_padding_mode(DecodePaddingMode::Indifferent),
+    );
+    let Ok(decoded) = B64.decode(bytes) else {
+        return false;
+    };
+    decoded.len() <= decoded_cap
+        && std::str::from_utf8(&decoded).is_ok_and(|s| !s.chars().any(char::is_control))
+}
+
 impl ProgramStatus {
-    /// Handle a parsed OSC, returning true only for the feature query.
-    /// This first implementation keeps the terminal's root record only;
-    /// child records and their untrusted optional metadata are ignored.
+    fn replace(&mut self, next: Option<Phase>) {
+        if self.phase != next {
+            self.phase = next;
+            self.generation = self.generation.wrapping_add(1);
+        }
+    }
+
+    /// A full terminal reset clears even terminal outcomes. Soft reset and
+    /// alternate-screen switches are deliberately not command boundaries.
+    pub fn full_reset(&mut self) {
+        self.replace(None);
+    }
+
+    /// At a shell prompt or real EOF, previous active work must not survive.
+    /// Completed/error records remain useful to an attaching client.
+    pub fn end_activity(&mut self) {
+        if matches!(self.phase, Some(Phase::Working | Phase::Blocked)) {
+            self.replace(None);
+        }
+    }
+
+    pub(crate) fn at_end(mut self, ended: bool) -> Self {
+        if ended {
+            self.end_activity();
+        }
+        self
+    }
+
+    /// A terminal which had a native record but explicitly lost it is not
+    /// evidence that its previous composer is newly ready for automatic input.
+    pub fn cleared_native_record(self) -> bool {
+        self.phase.is_none() && self.generation != 0
+    }
+
     pub fn osc(&mut self, params: &[&[u8]]) -> bool {
+        matches!(self.observe(params), OscEvent::Query)
+    }
+
+    pub(crate) fn observe(&mut self, params: &[&[u8]]) -> OscEvent {
+        if matches!(params, [b"133", b"A", ..]) {
+            self.end_activity();
+            return OscEvent::Boundary;
+        }
         let [b"7501", body] = params else {
-            return false;
+            return OscEvent::Other;
         };
         if *body == b"?" {
-            return true;
+            return OscEvent::Query;
         }
         if body.len() > 4087 {
-            return false;
+            return OscEvent::Other;
         }
-        let Ok(body) = std::str::from_utf8(body) else {
-            return false;
-        };
         let mut state = None;
-        let mut id = "";
-        for pair in body.split(':') {
-            let Some((key, value)) = pair.split_once('=') else {
+        let mut addressed = false;
+        for pair in body.split(|&c| c == b':') {
+            let Some(i) = pair.iter().position(|&c| c == b'=') else {
                 continue;
             };
-            if !value
-                .bytes()
-                .all(|b| b.is_ascii_alphanumeric() || b"_.,+/=-".contains(&b))
+            let key = pair[..i].trim_ascii();
+            let val = pair[i + 1..].trim_ascii();
+            if key.len() > 16 {
+                return OscEvent::Other;
+            }
+            if key.is_empty() || !key.iter().all(u8::is_ascii_lowercase) {
+                continue;
+            }
+            // Presence, not a nonempty value, means "not the root". Even a
+            // malformed id must not downgrade a child report to a root update.
+            if key == b"id" {
+                addressed = true;
+            }
+            if !val
+                .iter()
+                .all(|b| b.is_ascii_alphanumeric() || b"_.,+/=-".contains(b))
             {
-                if key == "id" || key == "state" {
-                    return false;
-                }
                 continue;
             }
             match key {
-                "state" => state = Some(value),
-                "id" => id = value,
+                b"state" => state = Some(val),
+                b"msg" if !valid_text(val, 2732, 2048) => return OscEvent::Other,
+                b"title" if !valid_text(val, 256, 192) => return OscEvent::Other,
+                b"app" if val.len() > 32 => return OscEvent::Other,
+                b"id" if val.len() > 128 => return OscEvent::Other,
                 _ => {}
             }
         }
-        if !id.is_empty() {
-            return false;
+        if addressed {
+            return OscEvent::Other;
         }
-        let phase = match state {
-            Some("idle") => Some(Phase::Idle),
-            Some("working") => Some(Phase::Working),
-            Some("blocked") => Some(Phase::Blocked),
-            Some("done") => Some(Phase::Done),
-            Some("error") => Some(Phase::Error),
-            Some("clear") => None,
-            _ => return false,
-        };
-        if self.phase != phase {
-            self.phase = phase;
-            self.generation = self.generation.wrapping_add(1);
+        match state {
+            Some(b"idle") => self.replace(Some(Phase::Idle)),
+            Some(b"working") => self.replace(Some(Phase::Working)),
+            Some(b"blocked") => self.replace(Some(Phase::Blocked)),
+            Some(b"done") => self.replace(Some(Phase::Done)),
+            Some(b"error") => self.replace(Some(Phase::Error)),
+            Some(b"clear") => {
+                self.full_reset();
+                return OscEvent::Boundary;
+            }
+            _ => {}
         }
-        false
+        OscEvent::Other
     }
 }
 

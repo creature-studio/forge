@@ -85,6 +85,8 @@ pub fn create_launch(
     workspace: &Path,
     parent: &str,
     model: Option<&str>,
+    agent_name: Option<String>,
+    agent_name_custom: bool,
 ) -> Result<forge_runtime::Launch> {
     use crate::embedded_terminal::shell;
     ensure!(valid_id(parent), "invalid parent session");
@@ -147,6 +149,8 @@ pub fn create_launch(
         workspace: Some(workspace),
         profile_id: Some(profile.id),
         name: Some(profile.name),
+        agent_name,
+        agent_name_custom,
         is_agent: true,
         coordination: Some(forge_runtime::Coordination::Child {
             parent: parent.into(),

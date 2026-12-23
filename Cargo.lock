@@ -1037,6 +1037,7 @@ name = "forge-runtime"
 version = "0.7.2"
 dependencies = [
  "anyhow",
+ "base64",
  "flate2",
  "libc",
  "portable-pty",

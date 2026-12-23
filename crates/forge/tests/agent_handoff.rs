@@ -38,6 +38,8 @@ fn guarded_worker_launch_waits_for_empty_prompt_and_never_replays() {
             workspace: Some(home.into()),
             profile_id: Some("agent:codex".into()),
             name: None,
+            agent_name: None,
+            agent_name_custom: false,
             is_agent: true,
             coordination: Some(forge_runtime::Coordination::Controller {
                 group: "test".into(),
@@ -248,6 +250,8 @@ fn launch(host: &Host, home: &Path) -> SessionInfo {
         workspace: Some(home.into()),
         profile_id: Some("fixture".into()),
         name: Some("Fixture".into()),
+        agent_name: None,
+        agent_name_custom: false,
         is_agent: true,
         coordination: None,
         cwd: home.into(),
@@ -609,4 +613,309 @@ fn isolated_runtime_skill_handoff() {
         .output()
         .unwrap());
     assert_eq!(retained["state"]["phase"], "interrupted");
+}
+
+const FIXTURE_AGENT: &str = r#"#!/bin/sh
+stty -echo
+printf '\033[?2004h\033[23;1H\342\200\272 \033[24;1H? for shortcuts\033[23;3H'
+while IFS= read -r line; do printf '%s\n' "$line" >> received; done
+"#;
+
+fn forge(home: &Path, id: &str, args: &[&str]) -> Output {
+    Command::new(BIN)
+        .current_dir(home)
+        .env("FORGE_HOME", home)
+        .env("FORGE_SESSION_ID", id)
+        .env("PATH", format!("{}:/usr/bin:/bin", home.display()))
+        .args(args)
+        .output()
+        .unwrap()
+}
+
+#[test]
+fn ordinary_agent_creates_tracks_and_receives_children_in_isolation() {
+    use std::os::unix::fs::PermissionsExt;
+    let temp = tempfile::tempdir().unwrap();
+    let home = temp.path().canonicalize().unwrap();
+    let home = home.as_path();
+    let socket = Endpoint::new(home).unwrap().socket();
+    std::fs::DirBuilder::new()
+        .mode(0o700)
+        .create(socket.parent().unwrap())
+        .unwrap();
+    let listener = bind(&socket).unwrap();
+    let host = Arc::new(Host::default());
+    let serving = host.clone();
+    let server = std::thread::spawn(move || serve(listener, serving).unwrap());
+    let fixture = home.join("codex");
+    std::fs::write(&fixture, FIXTURE_AGENT).unwrap();
+    std::fs::set_permissions(&fixture, std::fs::Permissions::from_mode(0o700)).unwrap();
+    host.set_agent_wake(true);
+
+    let ordinary = launch(&host, home);
+    let parent = ordinary.id.as_str();
+    let created = |id: &str| -> SessionInfo {
+        let out = forge(home, id, &["session", "create", "--profile", "codex"]);
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        serde_json::from_slice(&out.stdout).unwrap()
+    };
+    let first = created(parent);
+    let nested = created(&first.id);
+    assert!(
+        matches!(&first.coordination, Some(forge_runtime::Coordination::Child { parent: p, controller, .. }) if p == parent && controller == parent)
+    );
+    assert!(
+        matches!(&nested.coordination, Some(forge_runtime::Coordination::Child { parent: p, controller, .. }) if p == &first.id && controller == parent)
+    );
+    assert!(host
+        .list()
+        .iter()
+        .find(|s| s.id == parent)
+        .unwrap()
+        .coordination
+        .is_none());
+
+    let run = |id: &str, task: &str| {
+        forge(
+            home,
+            id,
+            &[
+                "agent",
+                "run",
+                "--profile",
+                "codex",
+                "--task-id",
+                task,
+                "--message",
+                "review",
+                "--seconds",
+                "3",
+            ],
+        )
+    };
+    let receipt = ok(run(parent, "ordinary-task"));
+    assert_eq!(receipt["input"], "queued", "{receipt}");
+    let worker = receipt["worker_id"].as_str().unwrap();
+    let info = host.list().into_iter().find(|s| s.id == worker).unwrap();
+    assert!(
+        matches!(&info.coordination, Some(forge_runtime::Coordination::Child { parent: p, controller, .. }) if p == parent && controller == parent)
+    );
+    let ordinary_run = Instant::now() + Duration::from_secs(5);
+    while !home.join("received").exists() {
+        assert!(Instant::now() < ordinary_run, "task text was not delivered");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+
+    // The worker publishes its result; only the creating ordinary Agent owns the task.
+    let report = home.join(receipt["report_file"].as_str().unwrap());
+    std::fs::create_dir_all(report.parent().unwrap()).unwrap();
+    let tmp = report.with_extension("tmp");
+    std::fs::write(
+        &tmp,
+        r#"{"task_id":"ordinary-task","attempt":1,"seq":1,"status":"ready_for_review","summary":"done"}"#,
+    )
+    .unwrap();
+    std::fs::rename(&tmp, &report).unwrap();
+    let result = ok(cli(home, Some(parent), &["result", "ordinary-task"]));
+    assert_eq!(result["state"]["phase"], "ready_for_review", "{result}");
+    assert_eq!(result["task"]["controller"], parent);
+    assert_eq!(result["task"]["worker"], worker);
+    assert!(!cli(home, Some(&first.id), &["result", "ordinary-task"])
+        .status
+        .success());
+
+    // Non-Agent and exited parents are still refused.
+    let plain = host
+        .create(Launch {
+            program: "/bin/sh".into(),
+            args: vec!["-c".into(), "read -r x".into()],
+            env: None,
+            workspace: Some(home.into()),
+            profile_id: None,
+            name: None,
+            agent_name: None,
+            agent_name_custom: false,
+            is_agent: false,
+            coordination: None,
+            cwd: home.into(),
+            rows: 24,
+            cols: 80,
+        })
+        .unwrap();
+    let before = host.list().len();
+    let refused = forge(
+        home,
+        parent,
+        &[
+            "session",
+            "create",
+            "--profile",
+            "codex",
+            "--parent",
+            &plain.id,
+        ],
+    );
+    assert!(!refused.status.success());
+    assert_eq!(host.list().len(), before);
+    for session in host.list() {
+        host.terminate(&session.id).unwrap();
+    }
+    Client::connect(&socket)
+        .unwrap()
+        .call(Request::Shutdown, &[])
+        .unwrap();
+    server.join().unwrap();
+}
+
+#[test]
+fn agent_naming_in_dispatch_reports_and_rename_preserves_task_ownership() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = tempfile::tempdir().unwrap();
+    let home = dir.path();
+    let socket = Endpoint::new(home).unwrap().socket();
+    std::fs::DirBuilder::new()
+        .mode(0o700)
+        .create(socket.parent().unwrap())
+        .unwrap();
+    let listener = bind(&socket).unwrap();
+    let host = Arc::new(Host::default());
+    host.set_agent_wake(true);
+    let serving = host.clone();
+    let server = std::thread::spawn(move || serve(listener, serving).unwrap());
+    let leader = host
+        .create(Launch {
+            program: "/bin/sh".into(),
+            args: vec!["-c".into(), "exec cat".into()],
+            env: None,
+            workspace: Some(home.into()),
+            profile_id: Some("agent:codex".into()),
+            name: Some("Codex".into()),
+            agent_name: None,
+            agent_name_custom: false,
+            is_agent: true,
+            coordination: Some(forge_runtime::Coordination::Controller {
+                group: "test".into(),
+            }),
+            cwd: home.into(),
+            rows: 24,
+            cols: 100,
+        })
+        .unwrap();
+    let fixture = home.join("codex");
+    std::fs::write(
+        &fixture,
+        "#!/bin/sh\nstty -echo\nprintf '\\033[?2004h\\033[23;1H› \\033[24;1H? for shortcuts\\033[23;3H'\nwhile IFS= read -r line; do printf '%s\\n' \"$line\" >> received; done\n",
+    )
+    .unwrap();
+    std::fs::set_permissions(&fixture, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let run_cli = |session: &str, args: &[&str]| {
+        Command::new(BIN)
+            .current_dir(home)
+            .env("FORGE_HOME", home)
+            .env("FORGE_SESSION_ID", session)
+            .env("PATH", format!("{}:/usr/bin:/bin", home.display()))
+            .args(args)
+            .output()
+            .unwrap()
+    };
+
+    // Launch a Worker with explicit --name and verify dispatch receipt includes both ID and name.
+    let receipt = ok(run_cli(
+        &leader.id,
+        &[
+            "agent",
+            "run",
+            "--profile",
+            "codex",
+            "--name",
+            "Vega",
+            "--task-id",
+            "named-task",
+            "--message",
+            "Check naming",
+            "--seconds",
+            "5",
+        ],
+    ));
+    let worker_id = receipt["worker_id"].as_str().unwrap().to_owned();
+    assert_eq!(receipt["worker_name"], "Vega", "{receipt}");
+
+    // Duplicate --name in the same controller scope is rejected.
+    let dup = run_cli(
+        &leader.id,
+        &[
+            "agent",
+            "start",
+            "--profile",
+            "codex",
+            "--name",
+            "vega",
+            "--seconds",
+            "2",
+        ],
+    );
+    assert!(!dup.status.success());
+
+    // Starting another Worker without --name auto-assigns a distinct short name.
+    let auto = ok(run_cli(
+        &leader.id,
+        &["agent", "start", "--profile", "codex", "--seconds", "5"],
+    ));
+    let auto_name = auto["worker_name"].as_str().unwrap();
+    assert!(!auto_name.is_empty() && auto_name != "Vega", "{auto}");
+
+    // Inbox exposes controller_name and worker_name alongside internal IDs.
+    let inbox = ok(run_cli(&worker_id, &["agent", "inbox"]));
+    assert_eq!(inbox[0]["id"], "named-task");
+    assert_eq!(inbox[0]["worker"], worker_id);
+    assert_eq!(inbox[0]["worker_name"], "Vega");
+    assert_eq!(inbox[0]["controller"], leader.id);
+    assert!(inbox[0]["controller_name"].as_str().is_some());
+
+    // Renaming the Worker keeps internal ID and task ownership intact, and updates reports.
+    let renamed = ok(run_cli(
+        &leader.id,
+        &["session", "rename", &worker_id, "Sentinel"],
+    ));
+    assert_eq!(renamed["id"], worker_id);
+    assert_eq!(renamed["agent_name"], "Sentinel");
+
+    let report = home.join(receipt["report_file"].as_str().unwrap());
+    let tmp = report.with_extension("tmp");
+    std::fs::write(
+        &tmp,
+        serde_json::json!({
+            "task_id": "named-task",
+            "attempt": 1,
+            "seq": 1,
+            "status": "ready_for_review",
+            "summary": "Done by Sentinel"
+        })
+        .to_string(),
+    )
+    .unwrap();
+    std::fs::rename(&tmp, &report).unwrap();
+
+    let results = ok(run_cli(&leader.id, &["agent", "results"]));
+    assert_eq!(results[0]["task_id"], "named-task");
+    assert_eq!(results[0]["worker"], worker_id);
+    assert_eq!(results[0]["worker_name"], "Sentinel");
+
+    let view = ok(run_cli(&leader.id, &["agent", "result", "named-task"]));
+    assert_eq!(view["task"]["worker"], worker_id);
+    assert_eq!(view["task"]["worker_name"], "Sentinel");
+    assert_eq!(view["report"]["summary"], "Done by Sentinel");
+
+    for session in host.list() {
+        host.terminate(&session.id).unwrap();
+    }
+    Client::connect(&socket)
+        .unwrap()
+        .call(Request::Shutdown, &[])
+        .unwrap();
+    server.join().unwrap();
 }

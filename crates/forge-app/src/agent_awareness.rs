@@ -166,6 +166,62 @@ pub fn prompt_state(
     }
 }
 
+/// Positive, Group-only proof for the real boxed Grok input. This is not
+/// lifecycle detection and does not authorize other input paths.
+pub fn grok_group_wake_prompt(rows: &[String], caret: (usize, usize), alternate: bool) -> bool {
+    let (r, col) = caret;
+    if !alternate || r == 0 || r + 1 >= rows.len() || rows.len() - r > 10 {
+        return false;
+    }
+    if rows[r + 2..].iter().any(|line| !line.trim().is_empty()) {
+        return false;
+    }
+    let top = rows[r - 1].trim_end();
+    let left = top.chars().take_while(|c| *c == ' ').count();
+    if col != left + 4 {
+        return false;
+    }
+    let width = top.chars().count();
+    let middle = rows[r].trim_end();
+    let bottom = rows[r + 1].trim_end();
+    if middle.chars().count() != width || bottom.chars().count() != width {
+        return false;
+    }
+    let margin = " ".repeat(left);
+    let Some(top) = top.strip_prefix(&margin).and_then(|s| s.strip_prefix('╭')).and_then(|s| s.strip_suffix('╮')) else {
+        return false;
+    };
+    if top.chars().count() < 24 || !top.chars().all(|c| c == '─') {
+        return false;
+    }
+    let Some(body) = middle.strip_prefix(&margin).and_then(|s| s.strip_prefix("│ ❯ ")).and_then(|s| s.strip_suffix('│')) else {
+        return false;
+    };
+    if !body.chars().all(|c| c == ' ') {
+        return false;
+    }
+    let Some(footer) = bottom.strip_prefix(&margin).and_then(|s| s.strip_prefix('╰')).and_then(|s| s.strip_suffix('╯')) else {
+        return false;
+    };
+    static FOOTER: OnceLock<Regex> = OnceLock::new();
+    if !FOOTER.get_or_init(|| Regex::new(r"^─{20,} Grok [0-9]+(?:\.[0-9]+)+(?: \([a-z]+\))? · (?:always-approve|default|acceptEdits|auto|dontAsk|bypassPermissions|plan) ─+$").expect("Grok Group composer footer")).is_match(footer) {
+        return false;
+    }
+
+    // Reuse the same existing Grok status detection; visible empty input
+    // survives some running turns. Also refuse active menu/approval cues in
+    // the nearby panel, even if its empty composer remains painted.
+    let text = rows.join("\n");
+    if matches!(detect_frame("agent:grok", &text, Some(caret)).0, Status::Working | Status::Blocked | Status::Failed | Status::Exited)
+        || text.to_ascii_lowercase().contains("esc to interrupt")
+    {
+        return false;
+    }
+    static INTERACTION: OnceLock<Regex> = OnceLock::new();
+    let interaction = INTERACTION.get_or_init(|| Regex::new(r"(?i)\b(?:permission (?:required|request)|approval (?:required|request)|requires? approval|allow once|always allow|approve this|trust this|confirm (?:this|execution)|select a model|choose a model|enter (?:to )?(?:select|confirm)|esc (?:to )?cancel)\b|\[\s*stop\s*\]").expect("Grok active interaction exclusion"));
+    !rows[r.saturating_sub(10)..r - 1].iter().any(|line| interaction.is_match(line))
+}
+
 fn empty_composer(profile: &str, rows: &[String], caret: (usize, usize), alternate: bool) -> bool {
     let (r, col) = caret;
     if r == 0 || r >= rows.len() || rows.len() - r > 10 {
@@ -204,7 +260,7 @@ fn empty_composer(profile: &str, rows: &[String], caret: (usize, usize), alterna
                     line.trim_end(),
                     "›" | "› Ask anything" | "› Ask Codex to do anything"
                 )
-                && (footer.contains("? for shortcuts") || footer.contains("context left"))
+                && (footer.contains("? for shortcuts") || codex_context_left(footer))
         }
         ("agent:claude", [bottom, footer, ..]) => {
             col == indent + 2
@@ -217,8 +273,20 @@ fn empty_composer(profile: &str, rows: &[String], caret: (usize, usize), alterna
     }
 }
 
+fn codex_context_left(line: &str) -> bool {
+    let lower = line.to_ascii_lowercase();
+    if lower.contains("context left") {
+        return true;
+    }
+    // Two-line Codex footer: "... · Context 85% left · ~/path · ..."
+    lower.split("context ").skip(1).any(|after| {
+        let digits = after.bytes().take_while(|b| b.is_ascii_digit()).count();
+        digits > 0 && after[digits..].starts_with("% left")
+    })
+}
+
 fn detect_frame(profile: &str, screen: &str, caret: Option<(usize, usize)>) -> Detection {
-    let builtin = super::agent_shadow::screen_signal(profile, screen, caret);
+    let builtin = super::agent_screen_rules::screen_signal(profile, screen, caret);
     if builtin == Some(Status::Blocked) {
         return (Status::Blocked, Some("active_interaction_panel"));
     }
@@ -247,16 +315,17 @@ struct ScreenCache {
     width: u16,
     stamps: Vec<u64>,
     caret: Option<(usize, usize)>,
+    grok_alternate: bool,
     detection: Detection,
 }
 
 pub(super) enum ScreenEvidence {
     Cached(Detection),
     Changed {
-        height: u16,
         width: u16,
         stamps: Vec<u64>,
         caret: Option<(usize, usize)>,
+        grok_alternate: bool,
         text: String,
     },
 }
@@ -294,12 +363,6 @@ pub(super) struct Observation {
     status_since: Option<std::time::Instant>,
     inferred: bool,
     screen_cache: Option<ScreenCache>,
-    learning_session: Option<String>,
-    last_learning_sample: Option<String>,
-    last_learning_capture: Option<std::time::Instant>,
-    last_learning_status: Status,
-    last_learning_label: Option<crate::agent_shadow::learning::Label>,
-    pub(super) shadow: crate::agent_shadow::Shadow,
 }
 impl Observation {
     fn record_sample(&mut self, revision: u64) {
@@ -333,76 +396,6 @@ impl Observation {
     }
     pub(super) fn needs_sample(&self, revision: u64) -> bool {
         self.revision != Some(revision)
-    }
-
-    fn capture_learning_frame(
-        &mut self,
-        profile: &str,
-        revision: u64,
-        screen: String,
-        size: (u16, u16),
-        native_phase: Option<forge_runtime::program_status::Phase>,
-    ) {
-        use crate::agent_shadow::learning;
-        if !learning::enabled() {
-            return;
-        }
-        let now = std::time::Instant::now();
-        let native_label = learning::label_from_phase(native_phase);
-        let state_changed = self.status != self.last_learning_status;
-        let label_changed = native_label.is_some() && native_label != self.last_learning_label;
-        let interval_elapsed = self.last_learning_capture.map_or(true, |last| {
-            now.saturating_duration_since(last) >= std::time::Duration::from_millis(500)
-        });
-        if !state_changed && !label_changed && !interval_elapsed {
-            return;
-        }
-        if let Some(sample_id) = learning::capture_frame(
-            &mut self.learning_session,
-            profile,
-            revision,
-            screen,
-            size,
-            self.status,
-            native_phase,
-        ) {
-            self.last_learning_sample = Some(sample_id);
-            self.last_learning_capture = Some(now);
-            self.last_learning_status = self.status;
-            if native_label.is_some() {
-                self.last_learning_label = native_label;
-            }
-        }
-    }
-
-    pub(super) fn capture_native_learning(
-        &mut self,
-        profile: &str,
-        revision: u64,
-        screen: &vt100::Screen,
-        phase: Option<forge_runtime::program_status::Phase>,
-    ) {
-        if !crate::agent_shadow::learning::enabled() || screen.scrollback() != 0 {
-            return;
-        }
-        let (height, width) = screen.size();
-        let rows: Vec<_> = screen.rows(0, width.get()).collect();
-        let start = rows.len().saturating_sub(16);
-        let text = rows[start..].join("\n");
-        self.capture_learning_frame(profile, revision, text, (height.get(), width.get()), phase);
-    }
-
-    pub(super) fn has_learning_sample(&self) -> bool {
-        self.last_learning_sample.is_some()
-    }
-
-    pub(super) fn label_latest_learning_sample(
-        &self,
-        label: crate::agent_shadow::learning::Label,
-    ) -> bool {
-        self.last_learning_sample
-            .as_deref()
-            .is_some_and(|sample_id| crate::agent_shadow::learning::label_sample(sample_id, label))
     }
 
     /// Native root reports take precedence over screen rules, including
@@ -449,29 +442,34 @@ impl Observation {
     /// unchanged detection rows; the regex itself runs after releasing the lock.
     pub(super) fn screen_evidence(&self, profile: &str, screen: &vt100::Screen) -> ScreenEvidence {
         let start = sample_start(profile, screen);
-        let height = screen.size().0.get();
         let width = screen.size().1.get();
         let stamps = || screen.visible_rows().skip(start).map(|row| row.stamp());
+        // Existing display detectors only need the caret row. Grok's
+        // positive empty-composer evidence also needs the actual column and
+        // alternate-screen mode, including on cache hits.
+        let grok = profile == "agent:grok";
+        let grok_alternate = grok && screen.alternate_screen();
         let caret = if screen.hide_cursor() {
             None
         } else {
-            let (row, _) = screen.cursor_position();
-            (row as usize).checked_sub(start).map(|row| (row, 0))
+            let (row, col) = screen.cursor_position();
+            (row as usize).checked_sub(start).map(|row| (row, if grok { col as usize } else { 0 }))
         };
         if let Some(cache) = &self.screen_cache {
             if cache.profile == profile
                 && cache.width == width
                 && cache.caret == caret
+                && cache.grok_alternate == grok_alternate
                 && stamps().eq(cache.stamps.iter().copied())
             {
                 return ScreenEvidence::Cached(cache.detection);
             }
         }
         ScreenEvidence::Changed {
-            height,
             width,
             stamps: stamps().collect(),
             caret,
+            grok_alternate,
             text: screen_text(screen, start, width),
         }
     }
@@ -483,34 +481,39 @@ impl Observation {
         evidence: ScreenEvidence,
         visible: bool,
     ) {
-        let mut learning_frame = None;
         let detection = match evidence {
             ScreenEvidence::Cached(detection) => detection,
             ScreenEvidence::Changed {
-                height,
                 width,
                 stamps,
                 caret,
+                grok_alternate,
                 text,
             } => {
-                let detection = detect_frame(profile, &text, caret);
-                if crate::agent_shadow::learning::enabled() {
-                    learning_frame = Some((height, width, text));
+                let mut detection = detect_frame(profile, &text, caret);
+                // Native OSC was checked by the terminal owner before this
+                // fallback. Do not reinterpret existing busy/blocked/error
+                // evidence; only fill Grok's Unknown with an advisory Idle.
+                if profile == "agent:grok" && detection.0 == Status::Unknown && grok_alternate {
+                    if let Some(caret) = caret {
+                        let rows: Vec<String> = text.split('\n').map(str::to_owned).collect();
+                        if grok_group_wake_prompt(&rows, caret, grok_alternate) {
+                            detection = (Status::Idle, Some("grok_empty_composer"));
+                        }
+                    }
                 }
                 self.screen_cache = Some(ScreenCache {
                     profile: profile.to_owned(),
                     width,
                     stamps,
                     caret,
+                    grok_alternate,
                     detection,
                 });
                 detection
             }
         };
         self.sample_detected(profile, revision, detection, visible);
-        if let Some((height, width, text)) = learning_frame {
-            self.capture_learning_frame(profile, revision, text, (height, width), None);
-        }
     }
 
     pub(super) fn sample(&mut self, profile: &str, revision: u64, screen: &str, visible: bool) {
@@ -583,49 +586,87 @@ impl Observation {
 mod tests {
     use super::*;
     #[test]
-    fn native_capture_primary_rule_replay() {
-        let Some(path) = std::env::var_os("FORGE_SHADOW_FIXTURE_FRAMES") else {
-            return;
-        };
-        let report: Vec<serde_json::Value> =
-            serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
-        let mut checked = 0;
-        for v in report {
-            let profile = v["profile"].as_str().unwrap();
-            let expected = match v["label"].as_str().unwrap() {
-                "approval" | "question" => Status::Blocked,
-                "working" => Status::Working,
-                _ => continue,
-            };
-            let frame = &v["frame"];
-            let rows = frame["lines"]
-                .as_array()
-                .unwrap()
-                .iter()
-                .map(|r| r.as_str().unwrap())
-                .collect::<Vec<_>>();
-            let start = if matches!(profile, "agent:agy" | "agent:droid") {
-                0
-            } else {
-                rows.len().saturating_sub(24)
-            };
-            let terminal = &frame["terminal"];
-            let caret = terminal["cursor_hidden"]
-                .as_bool()
-                .filter(|hidden| !*hidden)
-                .and_then(|_| {
-                    let row = (terminal["cursor"][0].as_u64()? as usize).checked_sub(start)?;
-                    Some((row, terminal["cursor"][1].as_u64()? as usize))
-                });
-            assert_eq!(
-                detect_frame(profile, &rows[start..].join("\n"), caret).0,
-                expected,
-                "primary screen rule {profile}: {}",
-                v["label"]
-            );
-            checked += 1;
+    fn group_grok_box_is_positive_evidence_only() {
+        fn frame(version: &str, mode: &str, input: &str) -> Vec<String> {
+            let mut rows = vec![String::new();43];
+            rows[37] = format!("  ╭{}╮","─".repeat(138));
+            rows[38] = format!("  │ ❯ {input:<135}│");
+            let label = format!(" Grok {version} · {mode} ─");
+            rows[39] = format!("  ╰{}{label}╯","─".repeat(138-label.chars().count()));
+            rows
         }
-        assert!(checked > 0);
+        let rows = frame("4.6 (high)", "always-approve", "");
+        assert!(grok_group_wake_prompt(&rows,(38,6),true));
+        assert!(grok_group_wake_prompt(&frame("4.7 (low)", "default", ""), (38,6),true));
+        // The generic prompt authorization remains unchanged; the display-only fallback is separate.
+        assert_ne!(prompt_state("agent:grok",&rows,Some((38,6)),true),PromptState::Ready);
+        assert!(!grok_group_wake_prompt(&rows,(38,5),true));
+        assert!(!grok_group_wake_prompt(&rows,(38,6),false));
+        assert!(!grok_group_wake_prompt(&frame("4.6 (high)", "unknown-mode", ""), (38,6),true));
+        assert!(!grok_group_wake_prompt(&frame("4.6 (high)", "always-approve", "typed text"), (38,6),true));
+        for cue in ["⠋ Waiting for response… 0.7s [stop]", "Permission required · Always allow · Reject", "Select a model · Enter select · Esc cancel"] {
+            let mut changed=rows.clone();changed[35]=cue.into();
+            assert!(!grok_group_wake_prompt(&changed,(38,6),true),"{cue}");
+        }
+        let mut changed=rows.clone();changed[40]="Enter confirm".into();
+        assert!(!grok_group_wake_prompt(&changed,(38,6),true));
+        let mut changed=rows.clone();changed[37].pop();
+        assert!(!grok_group_wake_prompt(&changed,(38,6),true));
+    }
+
+    #[test]
+    fn grok_real_terminal_shape_display_idle_working_and_unknown_without_native_spoof() {
+        fn boxed(input: &str, cue: &str, caret_col: u16) -> String {
+            let footer = " Grok 4.6 (high) · always-approve ─";
+            format!("\x1b[?1049h\x1b[2J\x1b[35;1H{cue}\x1b[38;1H  ╭{}╮\x1b[39;1H  │ ❯ {input:<135}│\x1b[40;1H  ╰{}{footer}╯\x1b[39;{caret_col}H\x1b[?25h",
+                "─".repeat(138),"─".repeat(138-footer.chars().count()))
+        }
+        let mut p = parser(43,144);
+        let mut o = Observation::default();
+        p.process(boxed("","",7).as_bytes());
+        let evidence = o.screen_evidence("agent:grok",p.screen());
+        o.sample_screen("agent:grok",1,evidence,true);
+        assert_eq!(o.status(true),Status::Idle);
+        assert_eq!(o.details().0,"Screen inference");
+        // A moved caret with identical rows must invalidate the prior cache.
+        p.process(b"\x1b[39;6H");
+        let evidence = o.screen_evidence("agent:grok",p.screen());
+        assert!(matches!(evidence,ScreenEvidence::Changed{..}));
+        o.sample_screen("agent:grok",2,evidence,true);
+        assert_eq!(o.status(true),Status::Unknown);
+        p.process(boxed("","⠋ Waiting for response… 0.7s [stop]",7).as_bytes());
+        let evidence = o.screen_evidence("agent:grok",p.screen());
+        o.sample_screen("agent:grok",3,evidence,true);
+        assert_eq!(o.status(true),Status::Working);
+        for (revision,input,cue) in [
+            (4,"half typed draft",""),
+            (5,"","Permission required · allow once · always allow · reject"),
+            (6,"","Select a model · Enter select · Esc cancel")
+        ] {
+            p.process(boxed(input,cue,7).as_bytes());
+            let evidence = o.screen_evidence("agent:grok",p.screen());
+            o.sample_screen("agent:grok",revision,evidence,true);
+            assert_eq!(o.status(true),Status::Unknown,"{input} {cue}");
+        }
+        p.process(boxed("","",7).as_bytes());
+        p.process(b"\x1b[?25l");
+        let evidence = o.screen_evidence("agent:grok",p.screen());
+        o.sample_screen("agent:grok",7,evidence,true);
+        assert_eq!(o.status(true),Status::Unknown);
+        p.process(b"\x1b[?25h");
+        let evidence = o.screen_evidence("agent:grok",p.screen());
+        o.sample_screen("agent:grok",8,evidence,true);
+        assert_eq!(o.status(true),Status::Idle);
+        // The terminal owner samples native status first and short-circuits
+        // this fallback when a current native report exists.
+        let mut native = forge_runtime::program_status::ProgramStatus::default();
+        native.osc(&[b"7501",b"state=working"]);
+        assert!(o.sample_native(native,9,true));
+        assert_eq!(o.status(true),Status::Working);
+        assert_eq!(o.details().0,"Native OSC");
+        native.osc(&[b"7501",b"state=blocked"]);
+        assert!(o.sample_native(native,10,true));
+        assert_eq!(o.status(true),Status::Blocked);
     }
 
     #[test]
@@ -1075,5 +1116,68 @@ mod tests {
         o.observe(7, Status::Idle, true);
         assert_eq!(o.status(false), Status::Idle);
         assert!(!o.needs_sample(7));
+    }
+
+    #[test]
+    fn codex_two_line_footer_is_ready_and_protects_drafts() {
+        let rows = |lines: &[&str]| lines.iter().map(|s| (*s).to_owned()).collect::<Vec<_>>();
+        let two_line = rows(&[
+            "• 已将修复任务 #7 派发给 AGY。",
+            "",
+            "› Ask Codex to do anything",
+            "",
+            "  GPT-6.3-Astra medium · Context 85% left · ~/tools/forge · 5h 66% left · weekly 71% left",
+            "  ← for agents · ? for shortcuts                                                                ⚠ 5 warnings · f2 to view",
+        ]);
+        assert_eq!(
+            prompt_state("agent:codex", &two_line, Some((2, 2)), true),
+            PromptState::Ready
+        );
+        // Existing single-line footers remain Ready.
+        let single_context = rows(&["Codex", "› Ask Codex to do anything", "  95% context left"]);
+        assert_eq!(
+            prompt_state("agent:codex", &single_context, Some((1, 2)), false),
+            PromptState::Ready
+        );
+        // Single-line draft must not be Ready.
+        let draft = rows(&[
+            "Codex",
+            "› half typed draft",
+            "",
+            "  GPT-6.3-Astra medium · Context 85% left · ~/tools/forge",
+            "  ← for agents · ? for shortcuts",
+        ]);
+        assert_eq!(
+            prompt_state("agent:codex", &draft, Some((1, 2)), true),
+            PromptState::Waiting
+        );
+        // Multi-line draft with an empty first line must not match the footer below it.
+        let multiline_draft = rows(&[
+            "Codex",
+            "› ",
+            "  second line of draft",
+            "  GPT-6.3-Astra medium · Context 85% left · ~/tools/forge",
+            "  ← for agents · ? for shortcuts",
+        ]);
+        assert_eq!(
+            prompt_state("agent:codex", &multiline_draft, Some((1, 2)), true),
+            PromptState::Waiting
+        );
+        // Running turn or hidden cursor stays Waiting.
+        let running = rows(&[
+            "• Working (2s • esc to interrupt)",
+            "› Ask Codex to do anything",
+            "",
+            "  GPT-6.3-Astra medium · Context 85% left · ~/tools/forge",
+            "  ← for agents · ? for shortcuts",
+        ]);
+        assert_eq!(
+            prompt_state("agent:codex", &running, Some((1, 2)), true),
+            PromptState::Waiting
+        );
+        assert_eq!(
+            prompt_state("agent:codex", &two_line, None, true),
+            PromptState::Waiting
+        );
     }
 }

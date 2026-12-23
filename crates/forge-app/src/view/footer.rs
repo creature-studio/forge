@@ -43,7 +43,8 @@ impl FooterContext {
             input_router::KeyOwner::Tools => return Self::Tools,
             input_router::KeyOwner::Menu => return Self::ContextMenu,
             input_router::KeyOwner::Find => return Self::Find,
-            input_router::KeyOwner::Terminal => return Self::Terminal,
+            // Agent desktop renders its own Group-chat footer.
+            input_router::KeyOwner::Terminal | input_router::KeyOwner::GroupChat => return Self::Terminal,
             input_router::KeyOwner::Workspace => {}
         }
         match (
@@ -167,7 +168,6 @@ impl FooterModel {
                 .or_else(|| {
                     error_status(&model.session.status).then_some(model.session.status.as_str())
                 })
-                .or_else(|| model.training.notice())
         };
         let notice = model.session.persistence_error.as_deref().or(notice);
         let is_error =

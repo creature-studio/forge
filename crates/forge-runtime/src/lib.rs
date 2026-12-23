@@ -16,8 +16,13 @@ use std::{
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
+pub mod agent_name;
 mod display;
 mod group_input;
+pub mod image_attachment;
+pub mod image_composer;
+pub mod image_retention;
+pub mod launch_env;
 #[cfg(target_os = "linux")]
 mod process_cleanup;
 pub mod program_status;
@@ -75,6 +80,12 @@ pub struct Launch {
     pub profile_id: Option<String>,
     #[serde(default)]
     pub name: Option<String>,
+    /// Stable human-friendly Agent name (separate from CLI/profile name and dynamic OSC title).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent_name: Option<String>,
+    /// True when `agent_name` was explicitly chosen (`--name` or rename), not auto-assigned.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub agent_name_custom: bool,
     #[serde(default)]
     pub is_agent: bool,
     pub coordination: Option<Coordination>,
@@ -92,6 +103,12 @@ pub struct SessionInfo {
     pub profile_id: Option<String>,
     #[serde(default)]
     pub name: Option<String>,
+    /// Stable human-friendly Agent name (separate from CLI/profile name and dynamic OSC title).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent_name: Option<String>,
+    /// True when `agent_name` was explicitly chosen (`--name` or rename), not auto-assigned.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub agent_name_custom: bool,
     #[serde(default)]
     pub is_agent: bool,
     pub coordination: Option<Coordination>,
@@ -110,6 +127,14 @@ pub struct SessionInfo {
 }
 
 impl SessionInfo {
+    /// Stable recognizable Agent name if assigned.
+    pub fn display_name(&self) -> Option<&str> {
+        self.agent_name
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+    }
+
     /// EOF and the leader's exit can arrive in either order. The runtime
     /// releases a live slot only when both have been observed.
     pub fn archived(&self) -> bool {
@@ -184,7 +209,16 @@ impl Process {
 }
 pub(crate) enum InputPacket {
     Bytes(Vec<u8>),
-    Mouse { bytes: Vec<u8>, owner: i32 },
+    Mouse {
+        bytes: Vec<u8>,
+        owner: i32,
+    },
+    ImagePath {
+        owner: image_attachment::ImageOwner,
+        path: PathBuf,
+        deadline: std::time::Instant,
+        ack: SyncSender<bool>,
+    },
     Shutdown,
 }
 fn foreground(master: &(dyn MasterPty + Send)) -> Option<i32> {
@@ -222,6 +256,7 @@ impl Drop for ActiveParser {
 
 struct Session {
     launch: Launch,
+    agent_name: Mutex<(Option<String>, bool)>,
     pid: Option<u32>,
     master: Arc<Mutex<Option<Box<dyn MasterPty + Send>>>>,
     io_closed: Arc<AtomicBool>,
@@ -232,6 +267,20 @@ struct Session {
     stream: Arc<raw::Stream>,
     producer: Arc<Mutex<raw::Producer>>,
     size: Mutex<(u16, u16)>,
+}
+
+/// Presentation fallback for children of an ordinary Agent. The frontend
+/// prefers the parent tab's sidebar group; this label is only used when the
+/// parent tab is unknown to it.
+fn ordinary_group_label(name: Option<&str>) -> String {
+    let label: String = name
+        .unwrap_or_default()
+        .chars()
+        .filter(|c| !c.is_control())
+        .take(80)
+        .collect();
+    let label = label.trim();
+    if label.is_empty() { "Agent" } else { label }.to_owned()
 }
 
 fn size(rows: u16, cols: u16) -> Result<PtySize> {
@@ -308,6 +357,12 @@ impl Session {
             }
             None => {}
         }
+        launch_env::isolate_opencode_tabs(
+            &mut command,
+            launch.profile_id.as_deref(),
+            launch.is_agent,
+        )?;
+        launch_env::normalize_grok_terminal(&mut command, launch.profile_id.as_deref(), launch.is_agent);
         let child = pair.slave.spawn_command(command)?;
         drop(pair.slave);
         let pid = child.process_id();
@@ -337,7 +392,10 @@ impl Session {
         let write_master = Arc::downgrade(&master);
         let write_output = Arc::downgrade(&output);
         let write_closed = io_closed.clone();
+        let image_profile = launch.profile_id.clone();
+        let image_cwd = launch.cwd.clone();
         thread::spawn(move || {
+            let mut images = image_retention::RetainedImages::default();
             while let Ok(packet) = pending.recv() {
                 if write_closed.load(Ordering::Acquire) {
                     break;
@@ -345,6 +403,48 @@ impl Session {
                 let bytes = match packet {
                     InputPacket::Shutdown => break,
                     InputPacket::Bytes(bytes) => bytes,
+                    InputPacket::ImagePath {
+                        owner,
+                        path,
+                        deadline,
+                        ack,
+                    } => {
+                        // No command is synthesized, and image paths never use plain input.
+                        // Recheck after queued input has drained, on the actual PTY writer.
+                        let allowed = std::time::Instant::now() < deadline
+                            && images.available()
+                            && image_attachment::current_codex(image_profile.as_deref(), pid)
+                                == Some(owner)
+                            && write_master
+                                .upgrade()
+                                .and_then(|m| m.lock().ok()?.as_deref().and_then(foreground))
+                                == i32::try_from(owner.pid).ok()
+                            && write_output.upgrade().is_some_and(|o| {
+                                o.0.lock().is_ok_and(|b| {
+                                    b.terminal
+                                        .as_ref()
+                                        .is_some_and(|t| t.image_paste_mode(&image_cwd))
+                                })
+                            });
+                        let bytes = allowed
+                            .then(|| image_attachment::bracketed_path(owner, &path).ok())
+                            .flatten();
+                        if let Some(bytes) = bytes {
+                            if writer
+                                .write_all(&bytes)
+                                .and_then(|_| writer.flush())
+                                .is_err()
+                            {
+                                let _ = ack.send(false);
+                                break;
+                            }
+                            images.retain(owner, path);
+                            let _ = ack.send(true);
+                        } else {
+                            let _ = ack.send(false);
+                        }
+                        continue;
+                    }
                     InputPacket::Mouse { bytes, owner } => {
                         let (Some(write_master), Some(write_output)) =
                             (write_master.upgrade(), write_output.upgrade())
@@ -492,8 +592,10 @@ impl Session {
             }
         });
         let dims = (launch.rows, launch.cols);
+        let initial_agent_name = (launch.agent_name.clone(), launch.agent_name_custom);
         Ok(Self {
             launch,
+            agent_name: Mutex::new(initial_agent_name),
             pid,
             master,
             io_closed,
@@ -509,6 +611,7 @@ impl Session {
 
     fn info(&self, id: String) -> SessionInfo {
         let (rows, cols) = *self.size.lock().unwrap();
+        let (agent_name, agent_name_custom) = self.agent_name.lock().unwrap().clone();
         let buffer = self.output.0.lock().unwrap();
         let sizes = buffer.archive.as_ref().map(|a| a.sizes());
         SessionInfo {
@@ -516,6 +619,8 @@ impl Session {
             workspace: self.launch.workspace.clone(),
             profile_id: self.launch.profile_id.clone(),
             name: self.launch.name.clone(),
+            agent_name,
+            agent_name_custom,
             is_agent: self.launch.is_agent,
             coordination: self.launch.coordination.clone(),
             pid: self.pid,
@@ -595,6 +700,8 @@ pub struct HostInfo {
     pub agent_wake: bool,
     #[serde(default)]
     pub guarded_input: bool,
+    #[serde(default)]
+    pub session_rename: bool,
 }
 struct Registry {
     shutting_down: bool,
@@ -677,6 +784,7 @@ impl Host {
             raw_protocol: 1,
             agent_wake: self.agent_wake.load(Ordering::Acquire),
             guarded_input: true,
+            session_rename: true,
         }
     }
     pub fn request_shutdown(&self) -> Result<()> {
@@ -717,7 +825,10 @@ impl Host {
             })
             .count();
         ensure!(live < limit, "runtime live session limit reached ({limit})");
-        ensure!(reg.sessions.len() < MAX_RETAINED_SESSIONS, "runtime retained session limit reached (80); close exited session archives to free space");
+        ensure!(
+            reg.sessions.len() < MAX_RETAINED_SESSIONS,
+            "runtime retained session limit reached (80); close exited session archives to free space"
+        );
         if let Some(coordination) = &mut launch.coordination {
             ensure!(
                 launch.is_agent && launch.workspace.is_some(),
@@ -760,10 +871,39 @@ impl Host {
                             *controller = root.clone();
                             *group = name.clone();
                         }
-                        None => anyhow::bail!("parent is not an orchestrator session"),
+                        // An ordinary Agent becomes the root of its own tree only through
+                        // its children. Its launch metadata, identity and environment
+                        // stay unchanged (no Controller role is granted).
+                        None => {
+                            *controller = parent.clone();
+                            *group = ordinary_group_label(owner.launch.name.as_deref());
+                        }
                     }
                 }
             }
+        }
+        if launch.is_agent {
+            if let Some(raw) = launch.agent_name.take() {
+                let valid = agent_name::validate(&raw).map_err(anyhow::Error::msg)?;
+                launch.agent_name = Some(valid);
+            } else {
+                let used: Vec<String> = reg
+                    .sessions
+                    .values()
+                    .filter(|s| {
+                        s.launch.is_agent
+                            && s.launch.workspace == launch.workspace
+                            && s.output.0.lock().unwrap().exit_code.is_none()
+                    })
+                    .filter_map(|s| s.agent_name.lock().unwrap().0.clone())
+                    .collect();
+                let allocated = agent_name::allocate(used.iter().map(String::as_str));
+                launch.agent_name = Some(allocated);
+                launch.agent_name_custom = false;
+            }
+        } else if let Some(raw) = launch.agent_name.take() {
+            let valid = agent_name::validate(&raw).map_err(anyhow::Error::msg)?;
+            launch.agent_name = Some(valid);
         }
         let next = reg.next + 1;
         let id = format!("{}-{}", self.generation, next);
@@ -821,6 +961,26 @@ impl Host {
         }
     }
 
+    pub fn rename(&self, id: &str, name: Option<String>, custom: bool) -> Result<()> {
+        let validated = match name {
+            Some(raw) => Some(agent_name::validate(&raw).map_err(anyhow::Error::msg)?),
+            None => None,
+        };
+        let mut reg = self.registry.lock().unwrap();
+        let session = reg
+            .sessions
+            .get(id)
+            .ok_or_else(|| anyhow!("unknown session"))?;
+        let mut guard = session.agent_name.lock().unwrap();
+        if *guard != (validated.clone(), custom) {
+            *guard = (validated, custom);
+            drop(guard);
+            reg.revision += 1;
+            self.registry_changed.notify_all();
+        }
+        Ok(())
+    }
+
     pub fn list(&self) -> Vec<SessionInfo> {
         let sessions: Vec<_> = self
             .registry
@@ -863,7 +1023,8 @@ impl Host {
             && buffer.exit_code.is_none()
             && buffer.terminal.as_ref().is_some_and(|t| {
                 let (status, working) = t.wake_status();
-                t.revision() == revision && current.permits(placeholder, revision, status, working)
+                t.revision() == revision
+                    && current.permits(placeholder, revision, status, working, t.wake_scope())
             }))
     }
 
@@ -925,6 +1086,40 @@ impl Host {
         epoch.mark = mark;
         Ok(())
     }
+    pub fn image_path(
+        &self,
+        id: &str,
+        owner: image_attachment::ImageOwner,
+        path: PathBuf,
+    ) -> Result<bool> {
+        let session = self.session(id)?;
+        if session.io_closed.load(Ordering::Acquire)
+            || !session.launch.is_agent
+            || image_attachment::current_codex(session.launch.profile_id.as_deref(), session.pid)
+                != Some(owner)
+            || !image_attachment::validate_staged(owner, &path)
+        {
+            return Ok(false);
+        }
+        let mut epoch = session.input_epoch.lock().unwrap();
+        let (ack, rx) = mpsc::sync_channel(1);
+        let deadline = std::time::Instant::now() + Duration::from_millis(700);
+        session
+            .writer
+            .try_send(InputPacket::ImagePath {
+                owner,
+                path,
+                deadline,
+                ack,
+            })
+            .map_err(|e| anyhow!("PTY attachment queue: {e}"))?;
+        let ok = rx.recv_timeout(Duration::from_millis(950)).unwrap_or(false);
+        if ok {
+            epoch.epoch += 1;
+            epoch.mark = None;
+        }
+        Ok(ok)
+    }
     pub fn mouse_input(&self, id: &str, owner: i32, data: &[u8]) -> Result<()> {
         ensure!(data.len() <= MAX_DATA, "input too large");
         let session = self.session(id)?;
@@ -975,11 +1170,12 @@ impl Host {
             drop(buffer);
             return Ok((archive.info.clone(), archive.decode()?));
         }
-        let (info, snapshot) = buffer
+        let (mut info, snapshot) = buffer
             .terminal
             .as_ref()
             .ok_or_else(|| anyhow!("terminal state unavailable"))?
             .capture_checkpoint(buffer.parsed, buffer.eof);
+        info.program_status = info.program_status.at_end(buffer.exit_code.is_some());
         drop(buffer);
         Ok((info, snapshot.encode()?))
     }
@@ -1072,6 +1268,8 @@ mod cleanup_tests {
                 workspace: None,
                 profile_id: None,
                 name: None,
+                agent_name: None,
+                agent_name_custom: false,
                 is_agent: false,
                 coordination: None,
                 cwd: std::env::temp_dir(),

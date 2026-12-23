@@ -25,6 +25,14 @@ pub(super) fn terminate_retained(id: &str) -> Result<()> {
     SessionClient::connect(&endpoint()?.socket(), id)?.terminate()
 }
 
+pub(super) fn rename(id: &str, name: Option<String>, custom: bool) -> Result<()> {
+    let endpoint = endpoint()?;
+    if endpoint.connect_existing()?.is_none() {
+        return Ok(());
+    }
+    SessionClient::rename(&endpoint.socket(), id, name, custom)
+}
+
 #[derive(Clone)]
 pub(super) struct Handle {
     shared: Arc<Shared>,
@@ -41,13 +49,21 @@ struct Shared {
 enum Control {
     Input(Vec<u8>),
     Mouse(i32, Vec<u8>),
+    Image {
+        owner: forge_runtime::image_attachment::ImageOwner,
+        staged: forge_runtime::image_attachment::StagedImage,
+        focus: Arc<AtomicU64>,
+        epoch: u64,
+        deadline: std::time::Instant,
+        ack: std::sync::mpsc::SyncSender<std::io::Result<()>>,
+    },
     Resize(u16, u16),
 }
 impl Control {
     fn bytes(&self) -> usize {
         match self {
             Self::Input(b) | Self::Mouse(_, b) => b.len(),
-            Self::Resize(..) => 0,
+            Self::Resize(..) | Self::Image { .. } => 0,
         }
     }
 }
@@ -105,6 +121,30 @@ impl Handle {
     }
     pub fn input(&self, data: &[u8]) -> std::io::Result<()> {
         self.enqueue(Control::Input(data.to_vec()))
+    }
+    pub fn image(
+        &self,
+        owner: forge_runtime::image_attachment::ImageOwner,
+        staged: forge_runtime::image_attachment::StagedImage,
+        focus: Arc<AtomicU64>,
+        epoch: u64,
+    ) -> std::io::Result<()> {
+        let (ack, rx) = std::sync::mpsc::sync_channel(1);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_millis(700);
+        self.enqueue(Control::Image {
+            owner,
+            staged,
+            focus,
+            epoch,
+            deadline,
+            ack,
+        })?;
+        rx.recv_timeout(std::time::Duration::from_secs(2))
+            .map_err(|_| {
+                std::io::Error::other(
+                    "Attachment acknowledgement unavailable; do not retry automatically",
+                )
+            })?
     }
     pub fn mouse(&self, owner: i32, data: &[u8]) -> std::io::Result<()> {
         self.enqueue(Control::Mouse(owner, data.to_vec()))
@@ -180,11 +220,15 @@ pub(super) fn start(
     notify: Arc<tokio::sync::Notify>,
     profile: Option<&shell::ShellProfile>,
     workspace: &Path,
+    agent_name: Option<String>,
+    agent_name_custom: bool,
 ) -> Result<EmbeddedTerminal> {
     let endpoint = endpoint()?;
     let mut connection = endpoint.connect_or_start(&std::env::current_exe()?)?;
-    anyhow::ensure!(forge_runtime::launcher::ping(&mut connection)?.raw_protocol==1,
-        "running Forge runtime does not support raw checkpoints; stop it when its sessions are closed");
+    anyhow::ensure!(
+        forge_runtime::launcher::ping(&mut connection)?.raw_protocol == 1,
+        "running Forge runtime does not support raw checkpoints; stop it when its sessions are closed"
+    );
     drop(connection);
     let socket = endpoint.socket();
     let mut cmd = if let Some(profile) = profile {
@@ -237,6 +281,8 @@ pub(super) fn start(
             workspace: Some(workspace.to_path_buf()),
             profile_id: profile.map(|p| p.id.clone()),
             name: Some(name),
+            agent_name,
+            agent_name_custom,
             is_agent: profile.is_some_and(|p| p.is_agent),
             coordination: profile
                 .and_then(|p| p.env.get("FORGE_GROUP_NAME"))
@@ -316,30 +362,61 @@ fn attach_at(
     let ctl_notify = notify.clone();
     std::thread::Builder::new()
         .name("forge-runtime-control".into())
-        .spawn(move || loop {
-            let event = {
-                let (lock, ready) = &ctl.shared.control;
-                let queue = lock.lock().unwrap();
-                let mut queue = ready
-                    .wait_while(queue, |q| {
-                        q.events.is_empty() && !ctl.shared.stopped.load(Ordering::Acquire)
-                    })
-                    .unwrap();
-                if ctl.shared.stopped.load(Ordering::Acquire) {
+        .spawn(move || {
+            loop {
+                let event = {
+                    let (lock, ready) = &ctl.shared.control;
+                    let queue = lock.lock().unwrap();
+                    let mut queue = ready
+                        .wait_while(queue, |q| {
+                            q.events.is_empty() && !ctl.shared.stopped.load(Ordering::Acquire)
+                        })
+                        .unwrap();
+                    if ctl.shared.stopped.load(Ordering::Acquire) {
+                        break;
+                    }
+                    let event = queue.events.pop_front().unwrap();
+                    queue.bytes -= event.bytes();
+                    event
+                };
+                let result = match event {
+                    Control::Image {
+                        owner,
+                        staged,
+                        focus,
+                        epoch,
+                        deadline,
+                        ack,
+                    } => {
+                        let result = if std::time::Instant::now() >= deadline
+                            || focus.load(Ordering::Acquire) != epoch
+                        {
+                            Err(std::io::Error::other("Attachment target changed"))
+                        } else {
+                            // A dedicated connection lets an older daemon reject this optional
+                            // operation without disconnecting the ordinary keyboard stream.
+                            let delivered = SessionClient::connect(&ctl.shared.socket, ctl.id())
+                                .and_then(|mut c| c.image_path(owner, staged.path()));
+                            if matches!(delivered, Ok(true)) {
+                                let _ = staged.keep();
+                                Ok(())
+                            } else {
+                                Err(std::io::Error::other(
+                                    "Active runtime did not accept the image path",
+                                ))
+                            }
+                        };
+                        let _ = ack.send(result);
+                        continue;
+                    }
+                    Control::Input(bytes) => client.input(&bytes),
+                    Control::Mouse(owner, bytes) => client.mouse_input(owner, &bytes),
+                    Control::Resize(rows, cols) => client.resize(rows, cols),
+                };
+                if result.is_err() {
+                    mark_disconnected(&ctl, &ctl_revision, &ctl_notify);
                     break;
                 }
-                let event = queue.events.pop_front().unwrap();
-                queue.bytes -= event.bytes();
-                event
-            };
-            let result = match event {
-                Control::Input(bytes) => client.input(&bytes),
-                Control::Mouse(owner, bytes) => client.mouse_input(owner, &bytes),
-                Control::Resize(rows, cols) => client.resize(rows, cols),
-            };
-            if result.is_err() {
-                mark_disconnected(&ctl, &ctl_revision, &ctl_notify);
-                break;
             }
         })?;
     let read_parser = parser.clone();
@@ -484,6 +561,7 @@ fn attach_at(
                             resized = Some((cols, rows));
                         }
                         StreamKind::Eof => {
+                            parser.callbacks_mut().program_status.end_activity();
                             eof = true;
                             sync.gate = FrameGate::default();
                         }
@@ -538,11 +616,13 @@ fn attach_at(
             read_revision.fetch_add(1, Ordering::Release);
             read_notify.notify_one();
         })?;
-    Ok(EmbeddedTerminal {
+    let mut term = EmbeddedTerminal {
         trace,
         id: NEXT_TERMINAL_ID.fetch_add(1, Ordering::Relaxed),
         visible: true,
         focused: true,
+        image_focus_epoch: Arc::new(AtomicU64::new(1)),
+        native_images: Default::default(),
         maximized: false,
         revision,
         drawn_revision: 0,
@@ -580,13 +660,16 @@ fn attach_at(
         sidebar_group: None,
         context_binding: crate::group_context::Binding::Unbound,
         session_alias: None,
+        agent_name: None,
         is_controller: matches!(
             info.coordination,
             Some(forge_runtime::Coordination::Controller { .. })
         ),
         is_agent: info.is_agent,
         agent_observation: Mutex::default(),
-    })
+    };
+    term.adopt_runtime_name(info.agent_name.as_deref(), info.agent_name_custom);
+    Ok(term)
 }
 
 #[cfg(test)]
@@ -688,6 +771,8 @@ os.read(0,1)
                 workspace: Some(dir.path().to_path_buf()),
                 profile_id: Some("agent:droid".into()),
                 name: Some("clipboard fixture".into()),
+                agent_name: None,
+                agent_name_custom: false,
                 is_agent: true,
                 coordination: None,
             },
@@ -770,6 +855,8 @@ os.read(0,1)
                 workspace: Some(dir.path().to_path_buf()),
                 profile_id: Some("agent:agy".into()),
                 name: Some("raw fixture".into()),
+                agent_name: None,
+                agent_name_custom: false,
                 is_agent: true,
                 coordination: None,
             },
@@ -885,6 +972,65 @@ os.read(0,1)
         wait(|| term.ended.load(Ordering::Acquire));
         term.terminate_persistent().unwrap();
         drop(term);
+        drop(fixture);
+    }
+
+    #[test]
+    fn runtime_rename_replaces_stale_alias_on_attach_and_live_sync() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+        let socket = dir.path().join("runtime.sock");
+        let listener = unix::bind(&socket).unwrap();
+        let host = Arc::new(Host::default());
+        let h = host.clone();
+        let thread = std::thread::spawn(move || unix::serve(listener, h).unwrap());
+        let info = SessionClient::create(
+            &socket,
+            Launch {
+                program: "sleep".into(),
+                args: vec!["30".into()],
+                cwd: dir.path().to_path_buf(),
+                rows: 12,
+                cols: 40,
+                env: None,
+                workspace: Some(dir.path().to_path_buf()),
+                profile_id: Some("agent:codex".into()),
+                name: Some("Codex".into()),
+                agent_name: Some("Atlas".into()),
+                agent_name_custom: false,
+                is_agent: true,
+                coordination: None,
+            },
+        )
+        .unwrap();
+        let fixture = Fixture {
+            host: host.clone(),
+            socket: socket.clone(),
+            id: info.id.clone(),
+            thread: Some(thread),
+        };
+        let notify = Arc::new(tokio::sync::Notify::new());
+
+        // The CLI renamed the session while the sidebar was closed; the tab
+        // snapshot still carries the old alias and the original assigned name.
+        host.rename(&info.id, Some("Beacon".into()), true).unwrap();
+        let current = host.list().into_iter().find(|s| s.id == info.id).unwrap();
+        let mut term = attach_at(&socket, current, notify.clone()).unwrap();
+        term.restore_saved_names(Some("Old alias"), Some("Atlas"));
+        assert_eq!(term.display_title(), "Beacon");
+        assert_eq!(term.effective_agent_name(), Some("Beacon"));
+        assert_eq!(term.agent_name.as_deref(), Some("Atlas"));
+
+        // A rename made while the tab is open reaches it through the registry.
+        let mut sessions = crate::terminal_sessions::TerminalSessions::default();
+        sessions.install(term);
+        host.rename(&info.id, Some("Cinder".into()), true).unwrap();
+        assert!(sessions.sync_runtime_names(&host.list()));
+        let term = sessions.active.as_ref().unwrap();
+        assert_eq!(term.display_title(), "Cinder");
+        assert_eq!(term.agent_name.as_deref(), Some("Atlas"));
+        assert!(!sessions.sync_runtime_names(&host.list()), "idempotent");
         drop(fixture);
     }
 }

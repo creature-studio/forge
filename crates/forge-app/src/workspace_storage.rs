@@ -196,6 +196,10 @@ impl Store {
         Ok(())
     }
 
+    pub(super) fn terminal_snapshot_path(&self, root: &Path) -> Result<PathBuf> {
+        Ok(self.identity(root)?.1.with_file_name("terminals.json"))
+    }
+
     pub(super) fn load_tabs(&self, root: &Path) -> Result<terminal_sessions::RestorableGroup> {
         let (identity, path) = self.identity(root)?;
         let Some(state): Option<TerminalSnapshot> =
@@ -252,6 +256,25 @@ fn write_bytes(path: &Path, bytes: &[u8]) -> Result<()> {
 }
 
 impl App {
+    /// Atomically replace one offline launch record on disk. Do not mutate
+    /// the in-memory old descriptor until this exact workspace save succeeds.
+    pub(super) fn persist_offline_replacement(
+        &mut self, root: &Path, old_id: &str, new_id: &str,
+    ) -> anyhow::Result<()> {
+        let store = self.workspace_storage.as_mut()
+            .ok_or_else(|| anyhow::anyhow!("Workspace persistence unavailable"))?;
+        let mut groups = self.terminals.snapshot_groups(self.config.terminal_history);
+        let mut group = groups.remove(root)
+            .ok_or_else(|| anyhow::anyhow!("Workspace terminal snapshot unavailable"))?;
+        anyhow::ensure!(group.tabs.iter().filter(|t| t.runtime_id.as_deref() == Some(old_id)).count() == 1
+            && group.tabs.iter().filter(|t| t.runtime_id.as_deref() == Some(new_id)).count() == 1,
+            "Offline replacement snapshot identity mismatch");
+        group.tabs.retain(|tab| tab.runtime_id.as_deref() != Some(old_id));
+        group.manually_detached.remove(old_id);
+        store.claim(root)?;
+        store.save_tabs(root, group)
+    }
+
     pub(super) fn save_workspace_state(&mut self) {
         let Some(store) = &mut self.workspace_storage else {
             return;
@@ -635,6 +658,7 @@ mod tests {
                 sidebar_rank: Some(i * 2),
                 sidebar_group: None,
                 session_alias: None,
+                agent_name: None,
                 label: format!("shell-{i}"),
                 initial_cwd: root.clone(),
                 reported_cwd: None,
@@ -743,6 +767,59 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn offline_replacement_save_is_exact_and_keeps_old_memory_on_failure() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("repo");
+        std::fs::create_dir(&root).unwrap();
+        let root = root.canonicalize().unwrap();
+        let mut app = create_workspace_at(ColorMode::Ansi16, root.clone());
+        let tab = |id: &str, rank: u64| embedded_terminal::RestorableTab {
+            context_binding: crate::group_context::Binding::Bound(1),
+            runtime_id: Some(id.into()),
+            profile_id: Some("agent:codex".into()),
+            sidebar_rank: Some(rank),
+            sidebar_group: Some("Team".into()),
+            session_alias: None,
+            agent_name: Some(format!("Agent{rank}")),
+            label: "Codex".into(),
+            initial_cwd: root.clone(),
+            reported_cwd: None,
+            process_cwd: None,
+            history: None,
+        };
+        let old = tab("old", 1);
+        let other = tab("other", 2);
+        let new = tab("new", 1);
+        let mut store = Store::new(temp.path().join("state"));
+        store.claim(&root).unwrap();
+        store.save_tabs(&root, terminal_sessions::RestorableGroup {
+            tabs: vec![old.clone(), other.clone()],
+            ..Default::default()
+        }).unwrap();
+        app.workspace_storage = Some(store);
+        app.terminals.put_saved_back(&root, 0, old.clone());
+        app.terminals.put_saved_back(&root, 1, other.clone());
+        // Before a unique new ID exists, reject and preserve both slots.
+        assert!(app.persist_offline_replacement(&root, "old", "new").is_err());
+        assert_eq!(app.terminals.saved_tabs(&root).len(), 2);
+        app.terminals.put_saved_back(&root, 2, new.clone());
+        // Simulate an actual competing workspace writer veto.
+        let mut read_only = Store::new(temp.path().join("state"));
+        assert!(read_only.claim(&root).is_err());
+        let writer = app.workspace_storage.replace(read_only).unwrap();
+        assert!(app.persist_offline_replacement(&root, "old", "new").is_err());
+        assert!(app.terminals.saved_tabs(&root).contains(&old));
+        assert!(writer.load_tabs(&root).unwrap().tabs.iter().any(|t| t.runtime_id.as_deref()==Some("old")));
+        app.workspace_storage = Some(writer);
+        app.persist_offline_replacement(&root, "old", "new").unwrap();
+        let saved = app.workspace_storage.as_ref().unwrap().load_tabs(&root).unwrap();
+        assert_eq!(saved.tabs.len(), 2);
+        assert!(saved.tabs.iter().any(|t| t.runtime_id.as_deref()==Some("new")));
+        assert!(saved.tabs.iter().any(|t| t.runtime_id.as_deref()==Some("other")));
+        assert!(app.terminals.saved_tabs(&root).contains(&old), "commit helper must not remove in-memory record");
+    }
+
+    #[tokio::test]
     async fn unavailable_saved_profile_or_directory_does_not_launch() {
         let temp = tempfile::tempdir().unwrap();
         let root = temp.path().join("repo");
@@ -755,6 +832,7 @@ mod tests {
             sidebar_rank: None,
             sidebar_group: None,
             session_alias: None,
+            agent_name: None,
             label: "missing profile".into(),
             initial_cwd: root.clone(),
             reported_cwd: None,
@@ -768,6 +846,7 @@ mod tests {
             sidebar_rank: None,
             sidebar_group: None,
             session_alias: None,
+            agent_name: None,
             label: "missing cwd".into(),
             initial_cwd: root.join("missing"),
             reported_cwd: None,

@@ -12,7 +12,7 @@ impl App {
             let kind = self
                 .terminals
                 .dormant_kind(&TerminalSessions::root_key(&root), tab);
-            if kind == DormantKind::Stale {
+            if matches!(kind, DormantKind::Stale | DormantKind::Offline) {
                 return;
             }
             let items = [
@@ -40,7 +40,7 @@ impl App {
                         DormantKind::Unverified => "Try to reconnect",
                         DormantKind::Archive => "View read-only output",
                         DormantKind::Launch => "Launch again (new process)",
-                        DormantKind::Stale => unreachable!(),
+                        DormantKind::Stale | DormantKind::Offline => unreachable!(),
                     }
                     .into(),
                 );
@@ -89,6 +89,7 @@ impl App {
                                             DormantKind::Background
                                                 | DormantKind::Finishing
                                                 | DormantKind::Unverified
+                                                | DormantKind::Offline
                                         )
                                     })
                                 }
@@ -119,7 +120,7 @@ impl App {
             }
             return;
         }
-        let (id, mut actions, group) = match action {
+        let (id, actions, group) = match action {
             AgentAction::Select(id) | AgentAction::Menu(id, false) => (
                 id,
                 vec![
@@ -145,19 +146,11 @@ impl App {
         else {
             return;
         };
-        if term.is_agent() {
-            actions.push(ContextAction::AgentLearningToggle);
-            actions.push(ContextAction::AgentLearningFeedback);
-            if term.learning_profile().is_some() {
-                actions.push(ContextAction::AgentTraining);
-            }
-        }
         let items = actions
             .into_iter()
             .map(|action| ContextMenuItem {
                 action,
                 enabled: match action {
-                    ContextAction::AgentLearningFeedback => term.has_learning_sample(),
                     ContextAction::ReconnectSession => term.disconnected(),
                     ContextAction::UngroupSession => term.sidebar_group.is_some(),
                     ContextAction::ResetSessionTitle => term.session_alias.is_some(),
@@ -176,52 +169,6 @@ impl App {
             row,
             ContextTarget::AgentSession { id, group },
         );
-        if let Some(menu) = &mut self.session.context_menu {
-            menu.labels.insert(
-                ContextAction::AgentLearningToggle,
-                if crate::agent_shadow::learning::enabled() {
-                    "Pause local learning".into()
-                } else {
-                    "Enable local learning".into()
-                },
-            );
-        }
-    }
-
-    fn open_agent_learning_feedback(&mut self, id: u64) {
-        use forge_ui::{ContextAction, ContextMenu, ContextMenuItem, ContextTarget};
-        let root = terminal_sessions::TerminalSessions::root_key(self.files.root());
-        let available = self.terminals.get(id).is_some_and(|term| {
-            term.workspace_origin() == Some(root.as_path())
-                && term.is_agent()
-                && term.has_learning_sample()
-        });
-        if !available {
-            self.session.status =
-                "No recent learning sample; enable local learning and wait for a screen update"
-                    .into();
-            return;
-        }
-        let items = (0..5)
-            .map(|index| ContextMenuItem {
-                action: ContextAction::AgentLearningLabel(index),
-                enabled: true,
-            })
-            .collect();
-        let window = self.layout_state.geometry.window;
-        let Some(mut menu) = ContextMenu::new(
-            items,
-            window.x + window.width / 3,
-            window.y + window.height / 3,
-            ContextTarget::AgentSession { id, group: false },
-        ) else {
-            return;
-        };
-        for index in 0..5 {
-            let action = ContextAction::AgentLearningLabel(index);
-            menu.labels.insert(action, action.label().into());
-        }
-        self.session.context_menu = Some(menu);
     }
 
     pub(crate) fn apply_agent_context(
@@ -232,64 +179,6 @@ impl App {
     ) {
         use forge_ui::ContextAction;
         let root = terminal_sessions::TerminalSessions::root_key(self.files.root());
-        if !group {
-            let is_agent = self.terminals.get(id).is_some_and(|term| {
-                term.workspace_origin() == Some(root.as_path()) && term.is_agent()
-            });
-            if is_agent {
-                match action {
-                    ContextAction::AgentTraining
-                    | ContextAction::TrainingRefresh
-                    | ContextAction::TrainingReminders
-                    | ContextAction::TrainCandidate => {
-                        self.training_action(id, action);
-                        return;
-                    }
-                    ContextAction::AgentLearningToggle => {
-                        let enabled = !crate::agent_shadow::learning::enabled();
-                        match crate::agent_shadow::learning::set_enabled(enabled) {
-                            Ok(()) => {
-                                self.session.status = if enabled {
-                                    "Local learning enabled; primary Agent status is unchanged"
-                                        .into()
-                                } else {
-                                    "Local learning paused".into()
-                                };
-                            }
-                            Err(error) => {
-                                self.session.status =
-                                    format!("Could not change local learning: {error}");
-                            }
-                        }
-                        return;
-                    }
-                    ContextAction::AgentLearningFeedback => {
-                        self.open_agent_learning_feedback(id);
-                        return;
-                    }
-                    ContextAction::AgentLearningLabel(index) => {
-                        let Some(label) = crate::agent_shadow::learning::Label::from_index(index)
-                        else {
-                            return;
-                        };
-                        let saved = self
-                            .terminals
-                            .get(id)
-                            .is_some_and(|term| term.record_learning_feedback(label));
-                        self.session.status = if saved {
-                            format!(
-                                "Saved learning correction: {}",
-                                ContextAction::AgentLearningLabel(index).label()
-                            )
-                        } else {
-                            "Could not save correction; no recent sample or sidecar queue unavailable".into()
-                        };
-                        return;
-                    }
-                    _ => {}
-                }
-            }
-        }
         let Some(term) = self
             .terminals
             .get(id)
@@ -303,8 +192,13 @@ impl App {
                 "Rename session",
                 term.session_alias
                     .clone()
+                    .or_else(|| term.agent_name.clone())
                     .unwrap_or_else(|| term.display_title()),
-                "Enter a custom title; empty restores the automatic Agent title.",
+                if term.is_agent() {
+                    "Enter a custom name; empty restores the assigned Agent name."
+                } else {
+                    "Enter a custom title; empty restores the automatic Agent title."
+                },
             ),
             (false, ContextAction::ResetSessionTitle) => {
                 self.rename_agent_session(id, "");
@@ -354,8 +248,14 @@ impl App {
         } else {
             "Shell"
         };
-        let lines = [
-            format!("Title: {}", term.display_title()),
+        let mut lines = vec![format!("Name: {}", term.display_title())];
+        if term.is_agent() {
+            lines.push(format!("CLI: {}", term.name));
+            if let Some(task_title) = term.dynamic_task_title() {
+                lines.push(format!("Task title: {task_title}"));
+            }
+        }
+        lines.extend([
             format!(
                 "Profile: {}",
                 tab.profile_id.as_deref().unwrap_or("Default shell")
@@ -384,7 +284,7 @@ impl App {
             format!("Source: {source}"),
             format!("Observed status for: {}", duration(since)),
             format!("Last sampled: {}", duration(last)),
-        ];
+        ]);
         let mut labels = HashMap::new();
         let items = lines
             .into_iter()
@@ -472,6 +372,97 @@ impl App {
 
     pub(crate) fn rename_agent_session(&mut self, id: u64, value: &str) -> bool {
         let root = terminal_sessions::TerminalSessions::root_key(self.files.root());
+        let Some((is_agent, group, persistent)) = self
+            .terminals
+            .get(id)
+            .filter(|t| t.workspace_origin() == Some(root.as_path()))
+            .map(|t| {
+                (
+                    t.is_agent(),
+                    t.sidebar_group.clone(),
+                    t.persistent_id().is_some(),
+                )
+            })
+        else {
+            return false;
+        };
+        let trimmed = value.trim();
+        if trimmed.chars().any(char::is_control) || trimmed.chars().count() > 80 {
+            return false;
+        }
+        if !is_agent {
+            let Some(term) = self
+                .terminals
+                .get_mut(id)
+                .filter(|t| t.workspace_origin() == Some(root.as_path()))
+            else {
+                return false;
+            };
+            if !term.set_session_alias(value) {
+                return false;
+            }
+            self.save_workspace_state();
+            return true;
+        }
+        // Check and apply under one lock, against names the runtime holds now,
+        // so a concurrent CLI rename or create cannot pick the same name.
+        // A tab without a runtime session shares its name with nobody.
+        let _names = if persistent {
+            match forge_config::user_directory()
+                .context("Forge home unavailable")
+                .and_then(|home| forge_runtime::agent_name::NameLock::acquire(&home))
+            {
+                Ok(lock) => Some(lock),
+                Err(error) => {
+                    self.session.status = format!("Rename not applied: {error}");
+                    return false;
+                }
+            }
+        } else {
+            None
+        };
+        #[cfg(unix)]
+        if persistent {
+            match embedded_terminal::EmbeddedTerminal::persistent_sessions() {
+                Ok(sessions) => {
+                    self.terminals.sync_runtime_names(&sessions);
+                }
+                Err(error) => {
+                    self.session.status = format!("Rename not applied: {error}");
+                    return false;
+                }
+            }
+        }
+        let used = self
+            .terminals
+            .used_agent_names(&root, group.as_deref(), Some(id));
+        // Clearing restores the assigned name unless a peer has since taken
+        // it; then the first free name is assigned instead.
+        let (name, custom, assigned) = if trimmed.is_empty() {
+            let assigned = self
+                .terminals
+                .get(id)
+                .and_then(|t| t.agent_name.clone())
+                .filter(|n| {
+                    forge_runtime::agent_name::resolve_requested(n, used.iter().map(String::as_str))
+                        .is_ok()
+                })
+                .unwrap_or_else(|| {
+                    forge_runtime::agent_name::allocate(used.iter().map(String::as_str))
+                });
+            (assigned.clone(), false, Some(assigned))
+        } else {
+            match forge_runtime::agent_name::resolve_requested(
+                trimmed,
+                used.iter().map(String::as_str),
+            ) {
+                Ok(name) => (name, true, None),
+                Err(err) => {
+                    self.session.status = err;
+                    return false;
+                }
+            }
+        };
         let Some(term) = self
             .terminals
             .get_mut(id)
@@ -479,8 +470,18 @@ impl App {
         else {
             return false;
         };
-        if !term.set_session_alias(value) {
+        // The runtime owns the name that CLI, group and reports see. If it
+        // cannot be updated, keep the old name everywhere rather than show a
+        // name nobody else resolves.
+        if let Err(error) = term.rename_persistent(Some(name.clone()), custom) {
+            self.session.status = format!("Rename not applied: {error}");
             return false;
+        }
+        if custom {
+            term.set_session_alias(&name);
+        } else {
+            term.set_session_alias("");
+            term.set_agent_name(assigned);
         }
         self.save_workspace_state();
         true

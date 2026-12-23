@@ -49,6 +49,8 @@ fn shared_context_cli_tracks_fixed_binding_and_changes() {
             workspace: Some(root.clone()),
             profile_id: Some("agent:fixture".into()),
             name: None,
+            agent_name: None,
+            agent_name_custom: false,
             is_agent: true,
             coordination: None,
             cwd: root.clone(),

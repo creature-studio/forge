@@ -1,6 +1,7 @@
 use clap::{Parser, Subcommand};
 
 mod agent;
+mod executable;
 mod group;
 #[cfg(unix)]
 mod group_wake;

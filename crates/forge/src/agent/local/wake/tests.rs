@@ -6,7 +6,7 @@ fn launch(host: &Host, root: &Path, profile: &str, screen: &str) -> SessionInfo 
         program:"/bin/sh".into(),
         args:vec!["-c".into(),format!(r#"stty -echo; printf '{screen}'; while IFS= read -r line; do printf '%s\n' "$line" >> {profile}.log; done"#)],
         env:None, workspace:Some(root.into()), profile_id:Some(format!("agent:{profile}")),
-        name:None,is_agent:true,coordination:None,cwd:root.into(),rows:8,cols:80,
+        name:None,agent_name:None,agent_name_custom:false,is_agent:true,coordination:None,cwd:root.into(),rows:8,cols:80,
     }).unwrap()
 }
 

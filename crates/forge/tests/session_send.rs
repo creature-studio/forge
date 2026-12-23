@@ -28,7 +28,7 @@ fn launch(host: &Host, cwd: &Path, record: &Path, native_id: &str) -> SessionInf
             ("FIXTURE_PATH".into(), record.to_str().unwrap().into()),
         ])),
         workspace: Some(cwd.into()), profile_id: Some("agent:claude".into()),
-        name: Some("Fixture Claude".into()), is_agent: true,
+        name: Some("Fixture Claude".into()), agent_name: None, agent_name_custom: false, is_agent: true,
         coordination: None,
         cwd: cwd.into(), rows: 24, cols: 80,
     }).unwrap()

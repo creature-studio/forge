@@ -39,7 +39,7 @@ if os.environ.get("FORGE_ROLE") == "orchestrator":
     job = subprocess.Popen(["sleep", "180"]) if kind == "agy" else None
     record.write_text(json.dumps({"args": sys.argv[1:], "cwd": os.getcwd(), "job": job.pid if job else None}))
     print("ORCHESTRATOR_FIXTURE_READY_" + kind, flush=True)
-    native_smoke = os.environ.get("FORGE_SHADOW_NATIVE_SMOKE")
+    native_smoke = os.environ.get("FORGE_NATIVE_STATUS_SMOKE")
     if kind == "codex" and not native_smoke:
         import time
         while not record.with_suffix(".idle").exists():
@@ -137,7 +137,7 @@ for line in sys.stdin:
         hit("+ Orch", True)
         wait(lambda s: "Orchestrator · Codex" in s, "orchestrator profile chooser")
         hit("Orchestrator · Codex")
-        native_smoke = os.environ.get("FORGE_SHADOW_NATIVE_SMOKE")
+        native_smoke = os.environ.get("FORGE_NATIVE_STATUS_SMOKE")
         # A Working badge in the compact viewport can abbreviate the group
         # row's count. The separately tested group assertions stay exact.
         screen = wait(lambda s: "ORCHESTRATOR_FIXTURE_READY" in s and
@@ -145,25 +145,10 @@ for line in sys.stdin:
              any("Orchestrator" in r[:24] and "▾" in r[:24] for r in s.splitlines())),
             "grouped native controller")
         if native_smoke:
-            expected = "Waiting" if native_smoke=="waiting" else "Working"
-            screen = wait(lambda s: any(expected in r[:24] for r in s.splitlines())
-                and (native_smoke != "draft" or os.environ.get("FORGE_AGENT_SHADOW")=="compare"
-                     or any("Draft" in r[:24] for r in s.splitlines())),
-                "native Working primary badge" + (" with draft" if native_smoke=="draft" else ""))
-            if os.environ.get("FORGE_AGENT_SHADOW") == "compare":
-                wait(lambda s: any("Screen ?" in r[:24] for r in s.splitlines()) and
-                    any("Working" in r[:24] for r in s.splitlines()),
-                    "native Working alongside independent screen abstention")
-            else:
-                assert not any("ML " in r[:24] for r in screen.splitlines())
-        elif os.environ.get("FORGE_AGENT_SHADOW") == "compare":
-            wait(lambda s: any("Screen ?" in r[:24] for r in s.splitlines()), "opt-in sidebar comparison")
-        else:
-            assert not any("ML " in r[:24] for r in terminal.capture().splitlines())
-        if os.environ.get("FORGE_SHADOW_SMOKE_ONLY") == "1":
-            print("PASS: optional sidebar comparison with flag=" + os.environ.get("FORGE_AGENT_SHADOW", "unset"))
-            print("\n".join(r[:24] for r in terminal.capture().splitlines()[:10]))
-            raise SystemExit(0)
+            expected = "Waiting" if native_smoke == "waiting" else "Working"
+            wait(lambda s: any(expected in r[:24] for r in s.splitlines())
+                and (native_smoke != "draft" or "scratch draft" in s),
+                "primary terminal state" + (" with draft" if native_smoke == "draft" else ""))
         record = json.loads(bootstrap.with_suffix(".txt.codex").read_text())
         assert record["cwd"] == str(root), record
         wait(lambda s: "role configured; no prompt sent" in s, "native role launch notice")
@@ -290,7 +275,7 @@ for line in sys.stdin:
         submission = json.loads(cli("agent", "results").stdout)[0]
         assert submission["findings"] == receipt["findings_file"]
         wait(lambda s: "1 pending" in s and "Review ·" in s, "unreviewed report in sidebar")
-        if not env.get("FORGE_SHADOW_NATIVE_SMOKE"):
+        if not env.get("FORGE_NATIVE_STATUS_SMOKE"):
             received = bootstrap.with_suffix(".txt.received")
             assert not received.exists()
             bootstrap.with_suffix(".txt.idle").touch()

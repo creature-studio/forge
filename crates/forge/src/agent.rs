@@ -8,6 +8,9 @@ pub struct StartArgs {
     profile: String,
     #[arg(long)]
     model: Option<String>,
+    /// Optional stable name for the new Worker (must be unique in its group).
+    #[arg(long)]
+    name: Option<String>,
     /// Maximum seconds to wait for an empty prompt.
     #[arg(long, default_value_t=30, value_parser=clap::value_parser!(u64).range(1..=600))]
     seconds: u64,
@@ -201,7 +204,11 @@ mod local {
     struct Task {
         id: String,
         controller: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        controller_name: Option<String>,
         worker: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        worker_name: Option<String>,
         workspace: PathBuf,
         prompt: String,
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
@@ -236,6 +243,8 @@ mod local {
     struct UnreadReport {
         task_id: String,
         worker: String,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        worker_name: Option<String>,
         attempt: u64,
         sequence: usize,
         // A runtime event is never a fabricated Worker report.
@@ -963,6 +972,7 @@ mod local {
                     task: task.id,
                     controller: task.controller,
                     worker: task.worker,
+                    worker_name: task.worker_name,
                     label: match event.report.as_ref().map(|r| r.status) {
                         Some(Outcome::ReadyForReview) => "Review",
                         Some(Outcome::Failed) => "Failed",
@@ -1011,6 +1021,11 @@ mod local {
                         reports.push(UnreadReport {
                             task_id: task.id.clone(),
                             worker: task.worker.clone(),
+                            worker_name: session_name(
+                                sessions,
+                                &task.worker,
+                                task.worker_name.as_deref(),
+                            ),
                             attempt: event.attempt,
                             sequence: event.sequence,
                             report: event.report.clone(),
@@ -1052,8 +1067,18 @@ mod local {
             Ok(())
         }
 
-        fn task_view(&self, task: Task, sessions: &[SessionInfo]) -> Result<TaskView> {
+        fn task_view(&self, mut task: Task, sessions: &[SessionInfo]) -> Result<TaskView> {
             let _guard = self.journal()?;
+            task.controller_name = session_name(
+                Some(sessions),
+                &task.controller,
+                task.controller_name.as_deref(),
+            );
+            task.worker_name = session_name(
+                Some(sessions),
+                &task.worker,
+                task.worker_name.as_deref(),
+            );
             if !task.tracked {
                 let report = read_record(&self.report_path(&task.id)?)?;
                 return Ok(TaskView {
@@ -1085,7 +1110,7 @@ mod local {
             self.task_view(self.controlled(id, controller)?, sessions)
         }
 
-        fn inbox(&self, worker: &SessionInfo) -> Result<Vec<InboxTask>> {
+        fn inbox(&self, worker: &SessionInfo, sessions: &[SessionInfo]) -> Result<Vec<InboxTask>> {
             let root = workspace(worker)?;
             let mut tasks = Vec::new();
             for entry in fs::read_dir(&self.directory)? {
@@ -1094,10 +1119,20 @@ mod local {
                 let Some(id) = name.to_str().and_then(|n| n.strip_suffix(".task.json")) else {
                     continue;
                 };
-                let task = self.task(id)?;
+                let mut task = self.task(id)?;
                 if task.worker != worker.id || task.workspace != root {
                     continue;
                 }
+                task.controller_name = session_name(
+                    Some(sessions),
+                    &task.controller,
+                    task.controller_name.as_deref(),
+                );
+                task.worker_name = session_name(
+                    Some(sessions),
+                    &task.worker,
+                    task.worker_name.as_deref(),
+                );
                 let mut decision = None;
                 let attempt_id = if task.tracked {
                     let state = self.state(&task)?;
@@ -1317,6 +1352,22 @@ mod local {
             .context("run inside a live persistent Forge Agent")
     }
 
+    fn session_name(
+        sessions: Option<&[SessionInfo]>,
+        id: &str,
+        fallback: Option<&str>,
+    ) -> Option<String> {
+        sessions
+            .and_then(|list| list.iter().find(|s| s.id == id))
+            .and_then(|s| s.display_name().map(str::to_owned))
+            .or_else(|| {
+                fallback
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_owned)
+            })
+    }
+
     fn make_task(
         me: &SessionInfo,
         worker: &SessionInfo,
@@ -1331,7 +1382,9 @@ mod local {
         Ok(Task {
             id,
             controller: me.id.clone(),
+            controller_name: me.display_name().map(str::to_owned),
             worker: worker.id.clone(),
+            worker_name: worker.display_name().map(str::to_owned),
             workspace: root,
             prompt,
             tracked: false,
@@ -1372,7 +1425,8 @@ mod local {
     fn tracked_receipt(task: &Task, state: &Ledger, replayed: bool) -> serde_json::Value {
         let id = &task.id;
         serde_json::json!({
-            "task_id": id, "wake": task.wake, "attempt_id": state.attempt, "task": "published",
+            "task_id": id, "worker": task.worker, "worker_name": task.worker_name,
+            "wake": task.wake, "attempt_id": state.attempt, "task": "published",
             "input": match state.phase {
                 Phase::Queued => "queued",
                 Phase::Submitting | Phase::DeliveryUnknown => "unknown",
@@ -1617,7 +1671,7 @@ mod local {
                     state: Some(state),
                 })
             }
-            AgentCommand::Inbox => json(&store.inbox(me)?),
+            AgentCommand::Inbox => json(&store.inbox(me, &sessions)?),
             AgentCommand::Reply {
                 id,
                 sequence,
@@ -1783,6 +1837,8 @@ mod local {
                 workspace: Some(dir.into()),
                 profile_id: None,
                 name: None,
+                agent_name: None,
+                agent_name_custom: false,
                 is_agent: true,
                 coordination: None,
                 pid: Some(1),
@@ -1836,7 +1892,9 @@ mod local {
             let task = Task {
                 id: "task-1".into(),
                 controller: controller.id.clone(),
+                controller_name: None,
                 worker: worker.id.clone(),
+                worker_name: None,
                 workspace: workspace(&controller).unwrap(),
                 prompt: "Review documentation".into(),
                 tracked: false,
@@ -1853,8 +1911,8 @@ mod local {
                 .report
                 .is_none());
             assert!(store.view(&task.id, &other, &[]).is_err());
-            assert_eq!(store.inbox(&worker).unwrap().len(), 1);
-            assert!(store.inbox(&other).unwrap().is_empty());
+            assert_eq!(store.inbox(&worker, &[]).unwrap().len(), 1);
+            assert!(store.inbox(&other, &[]).unwrap().is_empty());
             let report = Report {
                 status: Outcome::ReadyForReview,
                 summary: "Reviewed".into(),
@@ -1862,7 +1920,7 @@ mod local {
             assert!(store.report(&task.id, &other, &report, None).is_err());
             store.report(&task.id, &worker, &report, None).unwrap();
             assert!(store.report(&task.id, &worker, &report, None).is_err());
-            assert!(store.inbox(&worker).unwrap().is_empty());
+            assert!(store.inbox(&worker, &[]).unwrap().is_empty());
             assert_eq!(
                 store
                     .view(&task.id, &controller, &[])
@@ -2299,7 +2357,9 @@ mod local {
             let task = Task {
                 id: "task-2".into(),
                 controller: controller.id.clone(),
+                controller_name: None,
                 worker: worker.id.clone(),
+                worker_name: None,
                 workspace: workspace(&controller).unwrap(),
                 prompt: "Review".into(),
                 tracked: false,
@@ -2309,7 +2369,7 @@ mod local {
                 team: None,
             };
             store.submit(&task).unwrap();
-            assert!(store.inbox(&worker).unwrap().is_empty());
+            assert!(store.inbox(&worker, &[]).unwrap().is_empty());
             assert!(store
                 .report(
                     &task.id,

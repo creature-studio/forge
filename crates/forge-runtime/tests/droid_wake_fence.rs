@@ -17,6 +17,8 @@ fn completed_turn_can_wake_until_the_next_input_even_if_pixels_do_not_change() {
             env: None,
             workspace: None,
             name: None,
+            agent_name: None,
+            agent_name_custom: false,
             is_agent: true,
             coordination: None,
             cwd: workspace.path().into(),

@@ -44,7 +44,10 @@ impl<CB: crate::Callbacks> vte::Perform for crate::screen::WrappedScreen<CB> {
                 b'=' => self.deckpam(),
                 b'>' => self.deckpnm(),
                 b'M' => self.ri(),
-                b'c' => self.ris(),
+                b'c' => {
+                    self.ris();
+                    self.callbacks.full_reset(&mut self.screen);
+                }
                 b'g' => self.callbacks.visual_bell(&mut self.screen),
                 _ => {
                     self.callbacks.unhandled_escape(

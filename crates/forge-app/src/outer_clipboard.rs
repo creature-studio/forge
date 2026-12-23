@@ -15,6 +15,7 @@ pub(super) struct OuterClipboard {
 struct Pending {
     owner: u64,
     expires: Instant,
+    image_target: Option<(u64, forge_runtime::image_attachment::ImageOwner)>,
     phase: Phase,
 }
 enum Phase {
@@ -33,6 +34,7 @@ pub(super) enum Action {
     None,
     Query(String),
     Paste {
+        image_target: Option<(u64, forge_runtime::image_attachment::ImageOwner)>,
         owner: u64,
         mime: &'static str,
         data: Vec<u8>,
@@ -47,7 +49,16 @@ impl OuterClipboard {
             .as_ref()
             .is_some_and(|p| Instant::now() >= p.expires)
     }
+    #[cfg(test)]
     pub(super) fn receive(&mut self, owner: Option<u64>, body: &str) -> Action {
+        self.receive_bound(owner, body, || None)
+    }
+    pub(super) fn receive_bound(
+        &mut self,
+        owner: Option<u64>,
+        body: &str,
+        capture: impl FnOnce() -> Option<(u64, forge_runtime::image_attachment::ImageOwner)>,
+    ) -> Action {
         let Some(owner) = owner else {
             self.cancel();
             return Action::None;
@@ -80,6 +91,7 @@ impl OuterClipboard {
             self.pending = Some(Pending {
                 owner,
                 expires: Instant::now() + TTL,
+                image_target: capture(),
                 phase: Phase::Offer {
                     password: password.to_owned(),
                     listing: Vec::new(),
@@ -115,7 +127,10 @@ impl OuterClipboard {
                             std::process::id(),
                             NEXT.fetch_add(1, Ordering::Relaxed)
                         );
-                        let query = format!("\x1b]5522;type=read:id={id}:pw={password}:name=UGFzdGUgZXZlbnQ=;{}\x1b\\",STANDARD.encode(mime));
+                        let query = format!(
+                            "\x1b]5522;type=read:id={id}:pw={password}:name=UGFzdGUgZXZlbnQ=;{}\x1b\\",
+                            STANDARD.encode(mime)
+                        );
                         pending.phase = Phase::Fetch {
                             id,
                             mime,
@@ -160,6 +175,7 @@ impl OuterClipboard {
                 } else if status == "DONE" && *accepted {
                     if !received.is_empty() {
                         action = Action::Paste {
+                            image_target: pending.image_target,
                             owner,
                             mime,
                             data: std::mem::take(received),
@@ -199,8 +215,9 @@ mod tests {
             Some(7),
             &format!("type=read:status=DATA:id={id}:mime=aW1hZ2UvcG5n;AQID"),
         );
-        let Action::Paste { owner, mime, data } =
-            r.receive(Some(7), &format!("type=read:status=DONE:id={id}"))
+        let Action::Paste {
+            owner, mime, data, ..
+        } = r.receive(Some(7), &format!("type=read:status=DONE:id={id}"))
         else {
             panic!("paste")
         };

@@ -57,6 +57,7 @@ pub(super) enum DormantKind {
     Archive,
     Launch,
     Stale,
+    Offline,
 }
 
 #[derive(Default)]
@@ -180,6 +181,117 @@ impl TerminalSessions {
             .map_or(&[], |group| group.tabs.as_slice())
     }
 
+    /// Collect recognizable names already in use by Agents in the same workspace & group.
+    pub(super) fn used_agent_names(
+        &self,
+        root: &Path,
+        group: Option<&str>,
+        exclude_id: Option<u64>,
+    ) -> Vec<String> {
+        let root = Self::root_key(root);
+        let mut names = Vec::new();
+        for term in self.inactive.iter().chain(self.active.iter()) {
+            if Some(term.id) == exclude_id
+                || term.workspace_origin() != Some(root.as_path())
+                || !term.is_agent()
+                || term.sidebar_group.as_deref() != group
+            {
+                continue;
+            }
+            if let Some(name) = term.effective_agent_name() {
+                names.push(name.to_owned());
+            }
+        }
+        for tab in self.saved_tabs(&root) {
+            if tab.sidebar_group.as_deref() != group {
+                continue;
+            }
+            let is_agent = tab
+                .profile_id
+                .as_deref()
+                .is_some_and(|p| p.starts_with("agent:"))
+                || tab.agent_name.is_some();
+            if !is_agent {
+                continue;
+            }
+            if let Some(alias) = tab.session_alias.as_deref().filter(|s| !s.trim().is_empty()) {
+                names.push(alias.to_owned());
+            } else if let Some(name) = tab.agent_name.as_deref().filter(|s| !s.trim().is_empty()) {
+                names.push(name.to_owned());
+            }
+        }
+        names
+    }
+
+    /// Adopt names the runtime changed behind the sidebar's back (for example
+    /// `forge session rename`). Returns true when any open tab changed.
+    #[cfg(unix)]
+    pub(super) fn sync_runtime_names(&mut self, sessions: &[forge_runtime::SessionInfo]) -> bool {
+        let mut changed = false;
+        for term in self.inactive.iter_mut().chain(self.active.iter_mut()) {
+            if !term.is_agent() {
+                continue;
+            }
+            let Some(info) = term
+                .persistent_id()
+                .and_then(|id| sessions.iter().find(|s| s.id == id))
+            else {
+                continue;
+            };
+            changed |= term.adopt_runtime_name(info.agent_name.as_deref(), info.agent_name_custom);
+        }
+        changed
+    }
+
+    /// Names of live runtime Agents this frontend has not attached yet (for
+    /// example a Worker just created by the CLI) that belong to `group`.
+    #[cfg(unix)]
+    pub(super) fn unattached_runtime_names(
+        &self,
+        root: &Path,
+        group: Option<&str>,
+        sessions: &[forge_runtime::SessionInfo],
+    ) -> Vec<String> {
+        let root = Self::root_key(root);
+        let known: std::collections::BTreeSet<&str> = self
+            .inactive
+            .iter()
+            .chain(self.active.iter())
+            .filter_map(|t| t.persistent_id())
+            .chain(
+                self.saved_tabs(&root)
+                    .iter()
+                    .filter_map(|t| t.runtime_id.as_deref()),
+            )
+            .collect();
+        sessions
+            .iter()
+            .filter(|s| {
+                s.is_agent
+                    && s.exit_code.is_none()
+                    && s.workspace.as_deref() == Some(root.as_path())
+                    && !known.contains(s.id.as_str())
+                    && s.coordination
+                        .as_ref()
+                        .and_then(|c| self.coordination_group(&root, c))
+                        .as_deref()
+                        == group
+            })
+            .filter_map(|s| s.display_name().map(str::to_owned))
+            .collect()
+    }
+
+    pub(super) fn allocate_agent_name(
+        &self,
+        root: &Path,
+        group: Option<&str>,
+        extra_used: &[String],
+    ) -> String {
+        let mut used = self.used_agent_names(root, group, None);
+        used.extend(extra_used.iter().cloned());
+        forge_runtime::agent_name::allocate(used.iter().map(String::as_str))
+    }
+
     #[cfg(unix)]
     pub(super) fn coordination_group(
         &self,
@@ -283,6 +395,7 @@ impl TerminalSessions {
                     sidebar_rank: Some(rank),
                     sidebar_group: group,
                     session_alias: None,
+                    agent_name: session.agent_name,
                     label: session.name.unwrap_or_else(|| "Shell".into()),
                     initial_cwd: session.cwd,
                     reported_cwd: None,
@@ -338,6 +451,7 @@ impl TerminalSessions {
         };
         match listing.get(id) {
             Some((workspace, kind)) if workspace == root => *kind,
+            None if tab.offline_group_agent() => DormantKind::Offline,
             _ => DormantKind::Stale,
         }
     }
@@ -638,7 +752,17 @@ impl TerminalSessions {
             let rank = self.next_rank(root);
             self.get_mut(id).unwrap().sidebar_rank = Some(rank);
         }
-        self.get_mut(id).unwrap().sidebar_group = name;
+        let context = name.as_deref().and_then(|name| self.group_id(root, name))
+            .and_then(|id| self.group(root, id)).map(|g| g.context_id());
+        let term = self.get_mut(id).unwrap();
+        // Joining an unbound Agent establishes its existing persistent
+        // Context identity once. A visual rearrangement is not a rebind.
+        if term.is_agent() && term.context_binding.id().is_none() {
+            if let Some(context) = context {
+                term.context_binding = crate::group_context::Binding::Bound(context);
+            }
+        }
+        term.sidebar_group = name;
         true
     }
     pub(super) fn expand_group(&mut self, root: &Path, name: &str) {
@@ -1099,6 +1223,8 @@ mod tests {
             workspace: Some(root.clone()),
             profile_id: None,
             name: None,
+            agent_name: None,
+            agent_name_custom: false,
             is_agent: true,
             coordination: Some(forge_runtime::Coordination::Child {
                 parent: "parent".into(),

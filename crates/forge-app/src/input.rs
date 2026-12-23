@@ -55,11 +55,11 @@ impl App {
 
     fn toggle_terminal_panel(&mut self) {
         if self.agent_desktop()
-            && self
+            && (self.active_group_chat().is_some() || self
                 .terminals
                 .active
                 .as_ref()
-                .is_some_and(|t| t.is_visible())
+                .is_some_and(|t| t.is_visible()))
         {
             self.switch_desktop(desktop::Desktop::Files);
             return;
@@ -333,16 +333,19 @@ impl App {
         else {
             return;
         };
-        let context_binding = match self.prepare_group_context_profile(&root, context_id, &mut profile) {
+        let (context_binding, native_rules) = match self.prepare_group_context_profile(&root, context_id, &mut profile) {
             Ok(link) => link,
             Err(error) => {
                 self.session.status = format!("Group context: {error:#}");
                 return;
             }
         };
-        if self.open_terminal_at(Some(&profile), None) {
+        if self.open_terminal_with_options(Some(&profile), None, None, Some(&name), None) {
             if let Some(term) = self.terminals.active.as_mut() {
                 term.context_binding = context_binding;
+                if native_rules {
+                    Self::record_native_group_rules(&root, context_id, term.persistent_id());
+                }
                 let id = term.id;
                 self.set_session_group(id, &name);
             }
@@ -359,18 +362,34 @@ impl App {
         root: &Path,
         id: u64,
         profile: &mut embedded_terminal::shell::ShellProfile,
-    ) -> anyhow::Result<crate::group_context::Binding> {
+    ) -> anyhow::Result<(crate::group_context::Binding, bool)> {
         use crate::group_context::Binding;
-        if !profile.is_agent { return Ok(Binding::Unbound); }
+        if !profile.is_agent { return Ok((Binding::Unbound, false)); }
         let path = crate::group_context::ensure_file(root, id)?;
-        if let Err(error) = crate::group_context_launch::configure(profile, root, id, &path) {
-            self.notify(forge_ui::ToastLevel::Warning, "Shared context not auto-injected", error.to_string());
-        }
+        let native_rules = match crate::group_context_launch::configure(profile, root, id, &path) {
+            Ok(()) => true,
+            Err(error) => {
+                self.notify(forge_ui::ToastLevel::Warning, "Shared context not auto-injected", error.to_string());
+                false
+            }
+        };
         // The binding is independent of provider-native discovery.
         if let Some(path) = path.to_str() {
             profile.env.insert("FORGE_CONTEXT_FILE".into(), path.into());
         }
-        Ok(Binding::Bound(id))
+        Ok((Binding::Bound(id), native_rules))
+    }
+
+    // Called before the new binding is saved. A native carrier already supplies
+    // the rules, so the runtime must not inject a second startup turn.
+    fn record_native_group_rules(root: &Path, group: u64, runtime: Option<&str>) {
+        let Some(id) = runtime else { return; };
+        if let Ok(space) = crate::group_space::Space::open(root, group) {
+            if let Ok(mut state) = space.load_wake(id) {
+                state.rules_version = crate::group_context::GROUP_RULES_VERSION;
+                let _ = space.store_wake(id, &state);
+            }
+        }
     }
 
     fn open_profiles(&mut self, set_default: bool, agent_only: bool) {
@@ -865,7 +884,10 @@ impl App {
                     term.sidebar_rank = tab.sidebar_rank;
                     term.sidebar_group = tab.sidebar_group.or(group);
                     term.context_binding = tab.context_binding;
-                    term.set_session_alias(tab.session_alias.as_deref().unwrap_or(""));
+                    term.restore_saved_names(
+                        tab.session_alias.as_deref(),
+                        tab.agent_name.as_deref(),
+                    );
                     self.terminals.install(term);
                     attached = true;
                 }
@@ -932,7 +954,10 @@ impl App {
                     term.sidebar_rank = tab.sidebar_rank;
                     term.sidebar_group = tab.sidebar_group;
                     term.context_binding = tab.context_binding;
-                    term.set_session_alias(tab.session_alias.as_deref().unwrap_or(""));
+                    term.restore_saved_names(
+                        tab.session_alias.as_deref(),
+                        tab.agent_name.as_deref(),
+                    );
                     self.terminals.install(term);
                     attached += 1;
                 }
@@ -985,7 +1010,7 @@ impl App {
         let mut labels = std::collections::HashMap::new();
         let key = terminal_sessions::TerminalSessions::root_key(&root);
         for (index, tab) in self.terminals.saved_tabs(&root).iter().enumerate() {
-            if self.terminals.dormant_kind(&key, tab) == terminal_sessions::DormantKind::Stale {
+            if matches!(self.terminals.dormant_kind(&key, tab), terminal_sessions::DormantKind::Stale | terminal_sessions::DormantKind::Offline) {
                 continue;
             }
             let action = ContextAction::RestoreTerminal(index);
@@ -1173,6 +1198,125 @@ impl App {
         }
     }
 
+    #[cfg(unix)]
+    fn offline_agent_error(&mut self, detail: String) {
+        self.session.status = detail.clone();
+        self.notify(forge_ui::ToastLevel::Warning, "Offline Agent", detail);
+    }
+
+    pub(super) fn restart_offline_group_agent(&mut self, hit: u64) {
+        #[cfg(not(unix))]
+        { let _ = hit; }
+        #[cfg(unix)]
+        {
+            let root = terminal_sessions::TerminalSessions::root_key(self.files.root());
+            let mut matched = self.terminals.saved_tabs(&root).iter()
+                .enumerate().filter(|(_, tab)| tab.offline_hit() == Some(hit));
+            let Some((index, old)) = matched.next() else { return; };
+            if matched.next().is_some() { return; }
+            let old = old.clone();
+            let old_id = old.runtime_id.as_deref().expect("offline runtime identity");
+            // Serialize against normal CLI and UI Agent naming operations.
+            let _name_lock = match forge_config::user_directory()
+                .ok_or_else(|| anyhow::anyhow!("Forge home unavailable"))
+                .and_then(|home| forge_runtime::agent_name::NameLock::acquire(&home)) {
+                Ok(lock) => lock,
+                Err(error) => {
+                    self.offline_agent_error(format!("Cannot start offline Agent: {error}"));
+                    return;
+                }
+            };
+            // A cached listing is presentation evidence only. Before launch,
+            // confirm the old identity is absent in a fresh complete list.
+            let runtime = match embedded_terminal::EmbeddedTerminal::persistent_sessions() {
+                Ok(runtime) => runtime,
+                Err(error) => {
+                    self.offline_agent_error(format!("Cannot verify offline Agent: {error}"));
+                    return;
+                }
+            };
+            self.terminals.set_runtime_listing(Some(&runtime));
+            if runtime.iter().any(|session| session.id == old_id) {
+                self.offline_agent_error("Original Agent is still retained; reconnect instead".into());
+                return;
+            }
+            if !embedded_terminal::EmbeddedTerminal::persistent_enabled(
+                self.config.terminal_persistence, true,
+            ) {
+                self.offline_agent_error("Enable persistent Agent sessions to start this offline member".into());
+                return;
+            }
+            let group = old.sidebar_group.as_deref();
+            let name = old.display_name();
+            let conflict = self.terminals.saved_tabs(&root).iter().enumerate().any(|(i, tab)|
+                i != index && tab.sidebar_group.as_deref() == group &&
+                tab.display_name().eq_ignore_ascii_case(name))
+                || self.terminals.agent_ids(&root).into_iter().any(|id| self.terminals.get(id).is_some_and(|term|
+                    term.sidebar_group.as_deref() == group && term.effective_agent_name().is_some_and(|n| n.eq_ignore_ascii_case(name))))
+                || self.terminals.unattached_runtime_names(&root, group, &runtime).iter().any(|n| n.eq_ignore_ascii_case(name))
+                // A launch may succeed on the daemon but fail while attaching.
+                // A same-name unbound/unknown process is not proof of identity;
+                // refuse another launch rather than guess or duplicate it.
+                || runtime.iter().any(|session|
+                    session.workspace.as_deref() == Some(root.as_path())
+                    && session.is_agent && session.exit_code.is_none()
+                    && session.agent_name.as_deref().is_some_and(|a|
+                        a.eq_ignore_ascii_case(name) ||
+                        old.agent_name.as_deref().is_some_and(|b| a.eq_ignore_ascii_case(b)))
+                    && !self.terminals.saved_tabs(&root).iter().any(|tab|
+                        tab.runtime_id.as_deref() == Some(session.id.as_str()) &&
+                        tab.context_binding.id().is_some() && tab.sidebar_group.as_deref() != group)
+                    && !self.terminals.agent_ids(&root).into_iter().any(|id|
+                        self.terminals.get(id).is_some_and(|term|
+                            term.persistent_id() == Some(session.id.as_str()) &&
+                            term.context_binding.id().is_some() && term.sidebar_group.as_deref() != group)));
+            if conflict {
+                self.offline_agent_error("Cannot start offline Agent: name is already in use".into());
+                return;
+            }
+            let mut replacement = old.clone();
+            replacement.runtime_id = None;
+            replacement.history = None;
+            // Keep the old descriptor until a successful, distinct persistent
+            // process exists. Never reuse the old message delivery identity.
+            if let Err(error) = self.restore_terminal_descriptor(&replacement, true) {
+                self.offline_agent_error(format!("Cannot start offline Agent: {error}"));
+                return;
+            }
+            let new_id = self.terminals.active.as_ref().filter(|term|
+                term.is_agent() && term.context_binding == old.context_binding &&
+                term.sidebar_rank == old.sidebar_rank && term.sidebar_group == old.sidebar_group &&
+                term.effective_agent_name() == Some(old.display_name()) &&
+                !term.disconnected() && !term.ended.load(std::sync::atomic::Ordering::Acquire))
+                .and_then(|term| term.persistent_id()).filter(|id| *id != old_id).map(str::to_owned);
+            let Some(new_id) = new_id else {
+                self.offline_agent_error("New Agent identity unverified; offline record retained".into());
+                return;
+            };
+            match embedded_terminal::EmbeddedTerminal::persistent_sessions() {
+                Ok(sessions) if sessions.iter().any(|session| session.id == new_id &&
+                    session.workspace.as_deref() == Some(root.as_path()) &&
+                    session.profile_id == old.profile_id && session.is_agent &&
+                    session.pid.is_some() && session.exit_code.is_none() && session.eof != Some(true)) => {}
+                _ => {
+                    self.offline_agent_error("New Agent is not confirmed running; offline record retained".into());
+                    return;
+                }
+            }
+            if let Err(error) = self.persist_offline_replacement(&root, old_id, &new_id) {
+                self.offline_agent_error(format!("Agent started, but offline replacement was not saved: {error}"));
+                self.session.persistence_error = Some(self.session.status.clone());
+                return;
+            }
+            if let Some(index) = self.terminals.saved_tabs(&root).iter().position(|tab| tab == &old) {
+                self.terminals.take_saved(&root, index);
+                self.terminals.mark_reattached(&root, old_id);
+            }
+            self.desktop.agent_reveal_selection = true;
+            self.session.status = "Started Agent (new native conversation)".into();
+        }
+    }
+
     pub(super) fn reconnect_agent_session(&mut self, id: u64) {
         let root = terminal_sessions::TerminalSessions::root_key(self.files.root());
         let Some(runtime_id) = self
@@ -1218,6 +1362,7 @@ impl App {
         tab.runtime_id = None;
         if !restart {
             tab.session_alias = None;
+            tab.agent_name = None;
         }
         if let Err(error) = self.restore_terminal_descriptor(&tab, true) {
             self.session.status = format!("Cannot launch replacement: {error}");
@@ -1304,7 +1449,7 @@ impl App {
                 next.sidebar_rank = tab.sidebar_rank;
                 next.sidebar_group = tab.sidebar_group.clone();
                 next.context_binding = tab.context_binding;
-                next.set_session_alias(tab.session_alias.as_deref().unwrap_or(""));
+                next.restore_saved_names(tab.session_alias.as_deref(), tab.agent_name.as_deref());
                 self.terminals.install(next);
                 self.reconcile_terminal_focus();
                 self.session.status = if self
@@ -1343,6 +1488,7 @@ impl App {
             let mut profile = embedded_terminal::shell::resolve_default(&config, &profiles)?
                 .ok_or_else(|| anyhow::anyhow!("Saved profile is unavailable"))?;
             anyhow::ensure!(&profile.id == id, "Saved profile is unavailable");
+            anyhow::ensure!(tab.context_binding.id().is_none() || profile.is_agent, "Saved Group Agent profile is unavailable");
             profile.cwd = Some(directory.to_path_buf());
             Some(profile)
         } else {
@@ -1352,20 +1498,28 @@ impl App {
             explicit || profile.as_ref().is_none_or(|p| !p.is_agent),
             "Agent profiles require explicit launch"
         );
+        let root = terminal_sessions::TerminalSessions::root_key(self.files.root());
         let mut context_binding = crate::group_context::Binding::Unbound;
+        let mut native_rules = false;
         if let (Some(id), Some(profile)) = (tab.context_binding.id(), profile.as_mut()) {
-            let root = terminal_sessions::TerminalSessions::root_key(self.files.root());
-            context_binding = self.prepare_group_context_profile(&root, id, profile)?;
+            (context_binding, native_rules) = self.prepare_group_context_profile(&root, id, profile)?;
         }
+        let explicit_name = tab
+            .agent_name
+            .as_ref()
+            .filter(|n| !n.trim().is_empty())
+            .map(|n| (n.clone(), false));
         anyhow::ensure!(
-            self.open_terminal_with_history(
+            self.open_terminal_with_options(
                 profile.as_ref(),
                 Some(directory),
                 if self.config.terminal_history {
                     tab.history.as_ref()
                 } else {
                     None
-                }
+                },
+                tab.sidebar_group.as_deref(),
+                explicit_name,
             ),
             "{}",
             self.session.status
@@ -1376,7 +1530,17 @@ impl App {
             }
             term.sidebar_group = tab.sidebar_group.clone();
             term.context_binding = context_binding;
+            if native_rules {
+                if let Some(group) = context_binding.id() {
+                    Self::record_native_group_rules(&root, group, term.persistent_id());
+                }
+            }
             term.set_session_alias(tab.session_alias.as_deref().unwrap_or(""));
+            if term.is_agent() {
+                if let Some(alias) = term.session_alias.clone() {
+                    let _ = term.rename_persistent(Some(alias), true);
+                }
+            }
         }
         self.session.status = "Restored terminal (new shell session)".into();
         Ok(())
@@ -1396,11 +1560,45 @@ impl App {
         directory: Option<&Path>,
         history: Option<&embedded_terminal::HistorySnapshot>,
     ) -> bool {
+        self.open_terminal_with_options(profile, directory, history, None, None)
+    }
+
+    fn open_terminal_with_options(
+        &mut self,
+        profile: Option<&embedded_terminal::shell::ShellProfile>,
+        directory: Option<&Path>,
+        history: Option<&embedded_terminal::HistorySnapshot>,
+        target_group: Option<&str>,
+        explicit_agent_name: Option<(String, bool)>,
+    ) -> bool {
         // A reattachment does not create a process. For new launches use
         // authoritative retained processes plus locally owned native PTYs.
+        let root = terminal_sessions::TerminalSessions::root_key(self.files.root());
+        // Choose and register the name as one step against the runtime's
+        // current names, so a concurrent CLI create cannot take the same one.
+        let _name_lock = if profile.is_some_and(|p| p.is_agent)
+            && explicit_agent_name.is_none()
+            && !cfg!(test)
+            && embedded_terminal::EmbeddedTerminal::persistent_enabled(
+                self.config.terminal_persistence,
+                true,
+            ) {
+            match forge_config::user_directory()
+                .ok_or_else(|| anyhow::anyhow!("Forge home unavailable"))
+                .and_then(|home| forge_runtime::agent_name::NameLock::acquire(&home))
+            {
+                Ok(lock) => Some(lock),
+                Err(error) => {
+                    self.session.status = format!("Cannot name new Agent: {error}");
+                    return false;
+                }
+            }
+        } else {
+            None
+        };
         #[cfg(unix)]
-        let live_count = match embedded_terminal::EmbeddedTerminal::persistent_sessions() {
-            Ok(runtime) => self.terminals.live_process_count(&runtime),
+        let (live_count, runtime_sessions) = match embedded_terminal::EmbeddedTerminal::persistent_sessions() {
+            Ok(runtime) => (self.terminals.live_process_count(&runtime), runtime),
             Err(error) => {
                 self.session.status = format!("Cannot discover runtime capacity: {error}");
                 return false;
@@ -1415,11 +1613,44 @@ impl App {
             );
             return false;
         }
+        let is_agent = profile.is_some_and(|p| p.is_agent);
+        let (agent_name, agent_name_custom) = if is_agent {
+            if let Some((name, custom)) = explicit_agent_name {
+                (Some(name), custom)
+            } else {
+                #[cfg(unix)]
+                let extra_used: Vec<String> = if target_group.is_none() {
+                    runtime_sessions
+                        .iter()
+                        .filter(|s| {
+                            s.is_agent
+                                && s.workspace.as_deref() == Some(root.as_path())
+                                && s.exit_code.is_none()
+                        })
+                        .filter_map(|s| s.display_name().map(str::to_owned))
+                        .collect()
+                } else {
+                    self.terminals
+                        .unattached_runtime_names(&root, target_group, &runtime_sessions)
+                };
+                #[cfg(not(unix))]
+                let extra_used: Vec<String> = Vec::new();
+                (
+                    Some(
+                        self.terminals
+                            .allocate_agent_name(&root, target_group, &extra_used),
+                    ),
+                    false,
+                )
+            }
+        } else {
+            (None, false)
+        };
         let cwd = directory.unwrap_or_else(|| self.files.root());
         let notify = self.terminal_notify.clone();
         let next = if embedded_terminal::EmbeddedTerminal::persistent_enabled(
             self.config.terminal_persistence,
-            profile.is_some_and(|p| p.is_agent),
+            is_agent,
         ) {
             embedded_terminal::EmbeddedTerminal::start_persistent(
                 cwd,
@@ -1427,7 +1658,9 @@ impl App {
                 12,
                 notify,
                 profile,
-                &terminal_sessions::TerminalSessions::root_key(self.files.root()),
+                &root,
+                agent_name.clone(),
+                agent_name_custom,
             )
         } else {
             match (profile, history) {
@@ -1451,9 +1684,13 @@ impl App {
         };
         match next {
             Ok(mut next) => {
-                next.assign_workspace(terminal_sessions::TerminalSessions::root_key(
-                    self.files.root(),
-                ));
+                if is_agent && next.agent_name.is_none() {
+                    next.set_agent_name(agent_name);
+                }
+                next.assign_workspace(root);
+                // An explicit user launch selects the new session. Registry
+                // attach paths do not use this explicit transition.
+                self.close_group_chat();
                 self.terminals.install(next);
                 self.desktop.agent_reveal_selection = true;
                 self.reconcile_terminal_focus();
@@ -1501,6 +1738,7 @@ impl App {
                 return;
             }
         }
+        self.close_group_chat();
         self.terminals.activate(id);
         self.desktop.agent_reveal_selection = true;
         self.reconcile_terminal_focus();
@@ -1866,6 +2104,10 @@ impl App {
                 } else {
                     self.handle_file_find_key(key);
                 }
+                return;
+            }
+            input_router::KeyOwner::GroupChat => {
+                self.group_chat_key_input(key);
                 return;
             }
             input_router::KeyOwner::Terminal | input_router::KeyOwner::Workspace => {}
@@ -3013,6 +3255,9 @@ impl App {
                 return;
             }
             if self.agent_desktop() {
+                if self.group_chat_mouse(mouse) {
+                    return;
+                }
                 if self.desktop.agent_list_area.contains(point) {
                     match mouse.kind {
                         MouseEventKind::ScrollUp => {
@@ -3037,6 +3282,10 @@ impl App {
                             self.begin_tab_drag(tab_group::TabKey::Terminal(id), mouse);
                         }
                     } else if matches!(mouse.kind, MouseEventKind::Down(MouseButton::Right)) {
+                        let action = match action {
+                            desktop::AgentAction::ToggleGroup(id) => desktop::AgentAction::Group(id),
+                            other => other,
+                        };
                         self.open_agent_context(action, mouse.column, mouse.row);
                     } else if let (
                         MouseEventKind::Down(MouseButton::Middle),

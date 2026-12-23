@@ -60,6 +60,7 @@ fn consume(s: &Space, id: &str, seq: u64) {
             claimed: seq,
             sent_ms: vec![space::now_ms()],
             suppressed: 0,
+            ..Default::default()
         },
     )
     .unwrap();
@@ -204,4 +205,23 @@ fn an_existing_normal_marker_does_not_override_a_corrupt_claim_or_cursor() {
         Err(Step::Busy)
     ));
     assert!(s.get(seq).unwrap().is_some());
+}
+
+
+#[test]
+fn rules_claim_survives_worker_recreation_and_departure() {
+    let (_t, runtime, root, s) = fixture();
+    let mut state = space::WakeState::default();
+    state.rules_version = GROUP_RULES_VERSION;
+    s.store_wake("configured", &state).unwrap();
+    let members = || bindings(&s, &root, &["configured","new"]);
+    let mut first = GroupWake::new(&runtime);
+    first.set_bindings(&runtime, members());
+    assert_eq!(first.onboarding, BTreeSet::from(["new".to_owned()]));
+    first.set_bindings(&runtime, Bindings::new());
+    assert!(first.onboarding.is_empty());
+    drop(first);
+    let mut restored = GroupWake::new(&runtime);
+    restored.set_bindings(&runtime, members());
+    assert_eq!(restored.onboarding, BTreeSet::from(["new".to_owned()]));
 }

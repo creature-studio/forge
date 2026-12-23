@@ -66,6 +66,8 @@ fn compatible_runtime_is_retained_and_restart_requires_consent() {
                 workspace: Some(home.path().to_owned()),
                 profile_id: None,
                 name: None,
+                agent_name: None,
+                agent_name_custom: false,
                 is_agent: false,
                 coordination: None,
                 cwd: home.path().to_owned(),

@@ -13,6 +13,7 @@ pub(super) enum Desktop {
 pub(super) enum AgentAction {
     Select(u64),
     Group(u64),
+    ToggleGroup(u64),
     Menu(u64, bool),
     Close(u64),
     NewAgent,
@@ -22,6 +23,7 @@ pub(super) enum AgentAction {
     Goto,
     SavedHeader,
     Saved(usize),
+    Offline(u64),
     Review,
 }
 
@@ -56,6 +58,7 @@ pub(super) struct DesktopState {
     agent_badges: HashMap<u64, (bool, bool, crate::agent_awareness::Status, bool)>,
     pub(super) agent_titles: HashMap<u64, String>,
     pub(super) reports: Vec<ReportNotice>,
+    pub(super) group_chat: crate::group_chat::State,
 }
 
 impl App {
@@ -103,7 +106,6 @@ impl App {
             .filter(|t| t.workspace_origin() == Some(root))
             .any(|t| {
                 self.desktop.agent_badges.get(&t.id).copied() != Some(Self::agent_session_badge(t))
-                    || t.neural_hint_stale()
                     || self.desktop.agent_titles.get(&t.id) != Some(&t.display_title())
                     || t.tab_title_changed()
             })
@@ -141,6 +143,7 @@ impl App {
     }
 
     pub(super) fn select_agent_session(&mut self) {
+        if self.active_group_chat().is_some() { self.park_group_chat_terminal(); return; }
         let root = terminal_sessions::TerminalSessions::root_key(self.files.root());
         let ids = self.agent_session_ids();
         let current = self
@@ -177,21 +180,12 @@ impl App {
         match action {
             AgentAction::Select(id) => self.activate_terminal_tab(id),
             AgentAction::Close(id) => self.close_terminal_tab_by_id(id),
-            AgentAction::Group(id) => {
+            AgentAction::Group(id) => self.open_group_chat(id),
+            AgentAction::ToggleGroup(id) => {
                 let root = terminal_sessions::TerminalSessions::root_key(self.files.root());
-                if self.terminals.group_members(&root, id).is_empty() {
-                    let anchor = self
-                        .agent_hits
-                        .iter()
-                        .find(|(_, a)| *a == action)
-                        .map(|(r, _)| (r.x, r.y))
-                        .unwrap_or((1, 3));
-                    self.open_agent_context(action, anchor.0, anchor.1);
-                } else {
-                    self.terminals.toggle_group(&root, id);
-                    self.desktop.agent_reveal_selection = false;
-                    self.save_workspace_state();
-                }
+                self.terminals.toggle_group(&root, id);
+                self.desktop.agent_reveal_selection = false;
+                self.save_workspace_state();
             }
             AgentAction::Menu(id, group) => {
                 let anchor = self
@@ -224,7 +218,9 @@ impl App {
             AgentAction::SavedHeader => {
                 self.desktop.saved_collapsed = !self.desktop.saved_collapsed
             }
+            AgentAction::Offline(hit) => self.restart_offline_group_agent(hit),
             AgentAction::Saved(index) => {
+                self.close_group_chat();
                 let root = self.files.root().to_path_buf();
                 self.apply_saved_terminal_action(
                     root,
@@ -262,6 +258,7 @@ impl App {
             self.remember_workspace_tab();
             self.park_inline_editor();
         }
+        self.close_group_chat();
         self.cancel_pointer_capture();
         self.cancel_tab_drag();
         let window = self.layout_state.geometry.window;
@@ -342,6 +339,7 @@ mod tests {
                 sidebar_rank: None,
                 sidebar_group: None,
                 session_alias: None,
+                agent_name: None,
                 label: "saved shell".into(),
                 initial_cwd: dir.path().to_path_buf(),
                 reported_cwd: None,

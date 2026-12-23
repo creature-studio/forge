@@ -1408,7 +1408,7 @@ async fn agent_manual_order_and_groups_survive_explicit_restore() {
         },
         "Work".into(),
     );
-    app.handle_agent_action(AgentAction::Group(review));
+    app.handle_agent_action(AgentAction::ToggleGroup(review));
     paint(&mut terminal, &mut app);
     assert!(app.terminals.collapsed(&root, "Work"));
     assert!(!app
@@ -3470,6 +3470,7 @@ async fn agent_sidebar_separates_history_unknown_and_confirmed_stale_records() {
         sidebar_rank: None,
         sidebar_group: None,
         session_alias: None,
+        agent_name: None,
         label: label.into(),
         initial_cwd: dir.path().to_path_buf(),
         reported_cwd: None,
@@ -3507,6 +3508,8 @@ async fn agent_sidebar_separates_history_unknown_and_confirmed_stale_records() {
         workspace: Some(root.clone()),
         profile_id: None,
         name: None,
+        agent_name: None,
+        agent_name_custom: false,
         is_agent: true,
         coordination: None,
         pid: None,
@@ -3700,6 +3703,8 @@ async fn agent_empty_group_profile_launch_drag_and_persistence() {
         row: anchor.y,
         modifiers: KeyModifiers::NONE,
     });
+    assert_eq!(app.active_group_chat(), Some(empty));
+    app.open_agent_context(AgentAction::Group(empty), anchor.x + 3, anchor.y);
     assert!(
         matches!(app.session.context_menu.as_ref().unwrap().target,forge_ui::ContextTarget::NamedAgentGroup{id,..} if id==empty)
     );
@@ -3752,18 +3757,13 @@ async fn agent_empty_group_profile_launch_drag_and_persistence() {
     assert_eq!(app.agent_session_ids(), [third, first, second]);
     assert!(!app.terminals.collapsed(&root, "Empty"));
     paint(&mut term, &mut app);
-    let r = at(&app, AgentAction::Group(empty));
-    for kind in [
-        MouseEventKind::Down(MouseButton::Left),
-        MouseEventKind::Up(MouseButton::Left),
-    ] {
-        app.handle_mouse(MouseEvent {
-            kind,
-            column: r.x + 3,
-            row: r.y,
-            modifiers: KeyModifiers::NONE,
-        });
-    }
+    let r = at(&app, AgentAction::ToggleGroup(empty));
+    app.handle_mouse(MouseEvent {
+        kind: MouseEventKind::Down(MouseButton::Left),
+        column: r.x + 1,
+        row: r.y,
+        modifiers: KeyModifiers::NONE,
+    });
     assert!(app.terminals.collapsed(&root, "Empty"));
     app.open_agent_context(AgentAction::Select(first), 3, 3);
     app.apply_context_action(ContextAction::SessionDetails);
@@ -3787,6 +3787,7 @@ async fn agent_saved_record_search_and_forget_are_explicit() {
         sidebar_rank: Some(0),
         sidebar_group: None,
         session_alias: None,
+        agent_name: None,
         label: "Unattached fixture".into(),
         initial_cwd: root.clone(),
         reported_cwd: None,
@@ -3922,4 +3923,240 @@ async fn agent_group_identity_and_placement_survive_member_removal_and_legacy_mi
     let id = migrated.group_id(&root, "Legacy").unwrap();
     assert!(migrated.group(&root, id).unwrap().collapsed);
     assert_eq!(migrated.group_names(&root), ["Legacy", "Old empty"]);
+}
+
+#[tokio::test]
+async fn agent_names_separate_identity_cli_and_dynamic_title_across_same_profile_sessions() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = terminal_sessions::TerminalSessions::root_key(dir.path());
+    let mut app = fixture(&root);
+    app.workspace_storage = None;
+    app.config.terminal_persistence = forge_config::TerminalPersistence::Off;
+    app.switch_desktop(desktop::Desktop::Agent);
+    assert!(app.create_agent_group("Team"));
+    let gid = app.terminals.group_id(&root, "Team").unwrap();
+
+    let profile = embedded_terminal::shell::ShellProfile {
+        id: "agent:codex".into(),
+        name: "Codex".into(),
+        is_agent: true,
+        command: std::path::PathBuf::from("/bin/sh"),
+        args: vec![
+            "-c".into(),
+            "printf '\\033]2;Refactor auth flow\\007'; sleep 30".into(),
+        ],
+        env: Default::default(),
+        cwd: None,
+    };
+    app.shell_profiles = Some(vec![profile]);
+    app.choose_group_agent_profile(root.clone(), gid, 0);
+    let first = app.terminals.active.as_ref().unwrap().id;
+    app.choose_group_agent_profile(root.clone(), gid, 0);
+    let second = app.terminals.active.as_ref().unwrap().id;
+    assert_ne!(first, second);
+
+    let first_name = app.terminals.get(first).unwrap().display_title();
+    let second_name = app.terminals.get(second).unwrap().display_title();
+    assert_eq!(first_name, "Atlas");
+    assert_eq!(second_name, "Nova");
+    assert_eq!(app.terminals.get(first).unwrap().name, "Codex");
+    assert_eq!(app.terminals.get(second).unwrap().name, "Codex");
+
+    // Wait for the dynamic OSC title on the first Agent.
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(4);
+    while app.terminals.get(first).unwrap().dynamic_task_title().is_none() {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "timed out waiting for OSC task title"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    assert_eq!(
+        app.terminals.get(first).unwrap().display_title(),
+        "Atlas",
+        "dynamic OSC title must not overwrite stable Agent name"
+    );
+    assert_eq!(
+        app.terminals.get(first).unwrap().dynamic_task_title().as_deref(),
+        Some("Refactor auth flow")
+    );
+
+    // Duplicate rename in the same group is rejected; unique rename and reset work.
+    assert!(!app.rename_agent_session(second, "atlas"));
+    assert_eq!(app.terminals.get(second).unwrap().display_title(), "Nova");
+    assert!(app.rename_agent_session(second, "Reviewer"));
+    assert_eq!(app.terminals.get(second).unwrap().display_title(), "Reviewer");
+    assert!(app.rename_agent_session(second, ""));
+    assert_eq!(app.terminals.get(second).unwrap().display_title(), "Nova");
+
+    // Sidebar separates stable name, CLI type, and dynamic task title.
+    let mut output = ratatui::Terminal::new(ratatui::backend::TestBackend::new(42, 20)).unwrap();
+    output
+        .draw(|f| draw_agent_sidebar(f, Rect::new(0, 0, 42, 20), &mut app, workspace_palette()))
+        .unwrap();
+    let buf = output.backend().buffer();
+    let screen = (0..20)
+        .map(|y| (0..42).map(|x| buf[(x, y)].symbol()).collect::<String>())
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(screen.contains("Atlas"), "{screen}");
+    assert!(screen.contains("Nova"), "{screen}");
+    assert!(screen.contains("Codex · Refactor auth"), "{screen}");
+
+    // Session finder exposes stable name, CLI type, and dynamic task title.
+    app.open_tools(tools::PanelKind::Sessions);
+    let labels: Vec<&str> = app
+        .tools
+        .panel
+        .as_ref()
+        .unwrap()
+        .rows
+        .iter()
+        .map(|r| r.label.as_str())
+        .collect();
+    assert!(
+        labels
+            .iter()
+            .any(|l| l.contains("Atlas") && l.contains("Codex") && l.contains("Refactor auth flow")),
+        "{labels:?}"
+    );
+    assert!(
+        labels
+            .iter()
+            .any(|l| l.contains("Nova") && l.contains("Codex")),
+        "{labels:?}"
+    );
+}
+
+#[tokio::test]
+async fn agent_name_restore_and_legacy_alias_compatibility() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = terminal_sessions::TerminalSessions::root_key(dir.path());
+    // Legacy snapshot JSON without agent_name preserves existing session_alias.
+    let legacy_json = serde_json::json!({
+        "tabs": [
+            {
+                "runtime_id": null,
+                "context_binding": "unbound",
+                "profile_id": "agent:codex",
+                "sidebar_rank": 0,
+                "sidebar_group": "Work",
+                "session_alias": "Legacy Bot",
+                "label": "Codex",
+                "initial_cwd": root,
+                "reported_cwd": null
+            },
+            {
+                "runtime_id": null,
+                "context_binding": "unbound",
+                "profile_id": "agent:codex",
+                "sidebar_rank": 1,
+                "sidebar_group": "Work",
+                "label": "Codex",
+                "initial_cwd": root,
+                "reported_cwd": null
+            }
+        ],
+        "groups": [{"id": 1, "name": "Work", "rank": 0, "collapsed": false}],
+        "next_group_id": 2
+    });
+    let restored: terminal_sessions::RestorableGroup =
+        serde_json::from_value(legacy_json).unwrap();
+    assert_eq!(restored.tabs[0].display_name(), "Legacy Bot");
+    assert_eq!(restored.tabs[0].agent_name, None);
+    assert_eq!(restored.tabs[1].display_name(), "Codex");
+
+    // New snapshot preserves agent_name alongside optional user alias across round-trip.
+    let mut app = fixture(&root);
+    app.workspace_storage = None;
+    app.config.terminal_persistence = forge_config::TerminalPersistence::Off;
+    assert!(app.create_agent_group("Work"));
+    let gid = app.terminals.group_id(&root, "Work").unwrap();
+    let profile = embedded_terminal::shell::ShellProfile {
+        id: "agent:codex".into(),
+        name: "Codex".into(),
+        is_agent: true,
+        command: std::path::PathBuf::from("/bin/sh"),
+        args: vec!["-c".into(), "sleep 30".into()],
+        env: Default::default(),
+        cwd: None,
+    };
+    app.shell_profiles = Some(vec![profile]);
+    app.choose_group_agent_profile(root.clone(), gid, 0);
+    let first = app.terminals.active.as_ref().unwrap().id;
+    assert_eq!(app.terminals.get(first).unwrap().display_title(), "Atlas");
+
+    // Duplicate allocates a fresh unique name; restart keeps the original name.
+    app.apply_agent_context(first, false, ContextAction::DuplicateSession);
+    let duplicate = app.terminals.active.as_ref().unwrap().id;
+    assert_eq!(app.terminals.get(duplicate).unwrap().display_title(), "Nova");
+
+    let snap = app.terminals.snapshot_groups(false).remove(&root).unwrap();
+    let roundtrip: terminal_sessions::RestorableGroup =
+        serde_json::from_str(&serde_json::to_string(&snap).unwrap()).unwrap();
+    let names: Vec<_> = roundtrip.tabs.iter().map(|t| t.display_name()).collect();
+    assert!(names.contains(&"Atlas") && names.contains(&"Nova"), "{names:?}");
+}
+
+#[tokio::test]
+async fn agent_rename_keeps_names_unique_per_group_and_clear_restores_assigned_name() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = terminal_sessions::TerminalSessions::root_key(dir.path());
+    let mut app = fixture(&root);
+    app.workspace_storage = None;
+    app.config.terminal_persistence = forge_config::TerminalPersistence::Off;
+    app.shell_profiles = Some(vec![embedded_terminal::shell::ShellProfile {
+        id: "agent:codex".into(),
+        name: "Codex".into(),
+        is_agent: true,
+        command: std::path::PathBuf::from("/bin/sh"),
+        args: vec!["-c".into(), "sleep 30".into()],
+        env: Default::default(),
+        cwd: None,
+    }]);
+    assert!(app.create_agent_group("Work"));
+    assert!(app.create_agent_group("Other"));
+    let work = app.terminals.group_id(&root, "Work").unwrap();
+    let other = app.terminals.group_id(&root, "Other").unwrap();
+    let launch = |app: &mut App, group| {
+        app.choose_group_agent_profile(root.clone(), group, 0);
+        app.terminals.active.as_ref().unwrap().id
+    };
+    let first = launch(&mut app, work);
+    let second = launch(&mut app, work);
+    let title = |app: &App, id| app.terminals.get(id).unwrap().display_title();
+    assert_eq!(
+        (title(&app, first).as_str(), title(&app, second).as_str()),
+        ("Atlas", "Nova")
+    );
+
+    // Case and slug variants of a peer's name are duplicates; another Group may reuse it.
+    assert!(!app.rename_agent_session(second, "atlas"));
+    assert!(!app.rename_agent_session(second, "ATLAS"));
+    let elsewhere = launch(&mut app, other);
+    assert_eq!(title(&app, elsewhere), "Atlas");
+    assert!(app.rename_agent_session(elsewhere, "Nova"));
+
+    // The assigned name is free again while the first Agent carries an alias.
+    assert!(app.rename_agent_session(first, "Vega"));
+    assert_eq!(title(&app, first), "Vega");
+    let third = launch(&mut app, work);
+    assert_eq!(title(&app, third), "Atlas");
+
+    // Clearing must not recreate a duplicate of the Agent that took "Atlas".
+    assert!(app.rename_agent_session(first, ""));
+    let restored = title(&app, first);
+    assert_ne!(restored, "Atlas");
+    assert!(app.terminals.get(first).unwrap().session_alias.is_none());
+    let names: Vec<_> = [first, second, third]
+        .iter()
+        .map(|id| title(&app, *id).to_lowercase())
+        .collect();
+    let unique: std::collections::BTreeSet<_> = names.iter().collect();
+    assert_eq!(unique.len(), 3, "{names:?}");
+
+    // With nobody else holding it, clearing returns to the original assigned name.
+    assert!(app.rename_agent_session(third, "Rowan"));
+    assert!(app.rename_agent_session(third, ""));
+    assert_eq!(title(&app, third), "Atlas");
 }

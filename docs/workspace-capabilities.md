@@ -148,6 +148,15 @@ Session context menu: Rename session (up to 80 characters), Use automatic title,
 
 Antigravity CLI (AGY): Forge handles the OSC 7501 root status record and capability query, including Working, Blocked, Done, Idle, and Failed. The daemon owns query replies for persistent PTYs and checkpoints carry status across reattachment. Native reports take priority over screen rules. The AGY sign-in screen is a conservative fallback; unknown screens stay Unknown. Child records and optional message/progress metadata are not yet exposed. An old runtime daemon may require a restart after its live sessions have ended to negotiate the new protocol. No existing sessions are terminated automatically.
 
+Grok (1.0.116 verified): the same native OSC 7501 support query and root report
+are used. New native Grok Agent children drop inherited Windows Terminal
+WT_SESSION from the outer host because Forge is their actual PTY.
+Grok's configuration, authorization and terminal identity are otherwise
+unchanged. Existing processes retain their old launch environment.
+An actual isolated Grok Host startup negotiated a root authentication-blocked
+report; the authenticated model turn lifecycle was not tested. Screen inference
+remains conservative when native status is unavailable.
+
 ### Agent 会话生命周期
 
 Agent 侧栏在已有会话下方显示可折叠的 SAVED 区域。Reattach 尝试连接原 Runtime PTY；Relaunch 明确启动新进程，不代表恢复模型上下文。有 Runtime ID 不保证进程仍存活，连接失败保留记录并在底栏显示错误。关闭会话或标签页会结束对应任务；无法确认清理时保留记录并报告错误。退出 Forge 是独立动作：持久会话继续运行，普通本地会话停止；重开后按恢复设置自动连接或手动 Reattach。Forget saved launch records 仅清除无 Runtime ID 的历史启动记录，不删除持久化会话引用。
@@ -182,4 +191,8 @@ Agent 分组现在具有独立的持久化 ID、排序位置、名称与折叠�
 
 ### Outer clipboard relay
 
-With focused Agent input, Forge enables DEC private mode 5522. An outer terminal may send a MIME paste offer with a one-time password. Forge requests the chosen PNG/JPEG or text MIME with a unique id, validates the response, binds it to the original active session, and either uses normal text paste or grants one image read through the inner clipboard bridge. No image file or session checkpoint is created. Focus changes, other input, stale IDs, and an 8-second deadline invalidate the operation. Maximum payload is 4 MiB, individual decoded data chunks at most 4096 bytes. Native terminals lacking paste events retain ordinary bracketed paste. The read-only subset does not advertise complete rich clipboard write support. Current integration requires an outer terminal implementing MIME paste offers and an inner Agent that uses OSC 5522 for image reads; OS-only clipboard clients still need a separate compatibility provider.
+With focused Agent input, Forge negotiates DEC private mode 5522 with a compatible outer terminal. An explicit paste offer binds the requested PNG/JPEG or text to the original session; responses require a matching ID, expire after eight seconds, and are limited to 4 MiB (4 KiB decoded chunks). Text follows the normal paste path. An OSC 5522-aware inner Agent receives one image read, not access to the host clipboard. With one tmux layer, the outer mode changes and image request use tmux passthrough only when the active local pane's tty and administrator's passthrough setting are verified. No tmux configuration is changed.
+
+In a dedicated Linux Codex Agent session, Forge can instead stage that image in a private directory and paste only its safe filename into the verified composer. Forge never presses Enter. This path requires the same local filesystem, the actual directly launched Codex executable in the foreground, the original focus and process identity, and a recognized live composer; an approval dialog, unresolved wrapper, older persistent runtime or target change must not be treated as an attachment. Other Agent profiles retain the one-read OSC bridge. Staged files use mode 0600 below a 0700 directory; retention is bounded (16 per live session) and normal shutdown removes them. The 24-hour acceptance limit is not a guarantee of timed deletion after an abnormal process exit.
+
+Native Agent status, OSC 7501, Group wake decisions and the operating-system clipboard are not used as attachment authorization.

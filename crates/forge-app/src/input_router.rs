@@ -15,6 +15,7 @@ pub(super) enum KeyOwner {
     Menu,
     Find,
     Terminal,
+    GroupChat,
     Workspace,
 }
 
@@ -194,11 +195,17 @@ impl App {
     }
 
     pub(super) fn key_owner(&self, key: KeyEvent) -> KeyOwner {
+        if self.modal_owner().is_none() && self.active_group_chat().is_some() {
+            return KeyOwner::GroupChat;
+        }
         self.input_context().owner(key)
     }
 
     /// Text/paste/cursor use the same owner without inventing a key event.
     pub(super) fn typing_owner(&self) -> KeyOwner {
+        if self.modal_owner().is_none() && self.active_group_chat().is_some() {
+            return KeyOwner::GroupChat;
+        }
         self.input_context().typing_owner()
     }
 
@@ -236,6 +243,7 @@ impl App {
     }
 
     pub(super) fn focus_terminal_input(&mut self) {
+        if self.active_group_chat().is_some() { self.park_group_chat_terminal(); return; }
         self.transfer_input(KeyOwner::Terminal);
     }
 
@@ -265,6 +273,9 @@ impl App {
     /// Session activation is owned by TerminalSessions; reconcile its
     /// successful activation through the same exclusive handoff.
     pub(super) fn reconcile_terminal_focus(&mut self) {
+        // A registry update may install or reactivate a runtime child. It
+        // must never transfer an in-progress chat draft to that PTY.
+        if self.active_group_chat().is_some() { self.park_group_chat_terminal(); return; }
         self.record_main_terminal_selection();
         if self
             .terminals
@@ -289,6 +300,7 @@ impl App {
                 }
             }
             KeyOwner::Find => self.handle_file_find_paste(text),
+            KeyOwner::GroupChat => return self.group_chat_paste(text),
             KeyOwner::Terminal => {
                 if let Some(term) = &mut self.terminals.active {
                     if let Err(error) = term.paste(text) {

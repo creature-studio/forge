@@ -36,6 +36,23 @@ impl SessionClient {
         }
     }
 
+    pub fn rename(socket: &Path, id: &str, name: Option<String>, custom: bool) -> Result<()> {
+        match Client::connect(socket)?
+            .call(
+                Request::Rename {
+                    id: id.to_owned(),
+                    name,
+                    custom,
+                },
+                &[],
+            )?
+            .0
+        {
+            Response::Ok => Ok(()),
+            _ => bail!("invalid rename response"),
+        }
+    }
+
     pub fn checkpoint(&mut self) -> Result<(crate::CheckpointInfo, Vec<u8>)> {
         match self.connection.call(
             Request::Checkpoint {
@@ -85,6 +102,28 @@ impl SessionClient {
             }
         }
         Ok(())
+    }
+
+    pub fn image_path(
+        &mut self,
+        owner: crate::image_attachment::ImageOwner,
+        path: &Path,
+    ) -> Result<bool> {
+        match self
+            .connection
+            .call(
+                Request::ImagePath {
+                    id: self.id.clone(),
+                    owner,
+                    path: path.to_path_buf(),
+                },
+                &[],
+            )?
+            .0
+        {
+            Response::InputQueued(ok) => Ok(ok),
+            _ => bail!("runtime does not support guarded image attachments"),
+        }
     }
 
     pub fn mouse_input(&mut self, owner: i32, data: &[u8]) -> Result<()> {
