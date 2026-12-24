@@ -437,3 +437,20 @@ Offline members are not live mention or Goal recipients. Historical message
 targets remain the original runtime IDs; they are never automatically rewritten
 or replayed as tasks to the replacement. Group chat reports connected and
 offline counts separately.
+
+
+### Goal delivery visibility
+
+The latest human Goal card displays recipient-specific evidence from the original
+runtime-ID snapshot. `reminder queued` means Forge successfully queued a safe
+terminal input, not that the model saw it. `fetched` means the exact addressed Goal was in a flushed catchup output and
+its verified cursor recorded the Goal identity; `reply` means a recorded reply explicitly linked
+to the Goal. Not connected (which can include exit or moving groups) or unknown availability is shown independently. A gate
+can report native working/blocked/error, hidden cursor, unverified composer,
+settling, or rate-limited reminders; it never infers account or trust status.
+Only one latest Goal map with at most 64 recipient observations is retained;
+transient readiness changes are throttled, while queue outcomes are immediate.
+The stored exact Goal sequence and timestamp avoid confusing new Goals with
+old cursor offsets after normal archival; old cursors lacking that evidence
+are conservatively unknown. No polling tools or additional model
+instructions are needed; diagnostics do not change wake authorization.

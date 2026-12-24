@@ -24,6 +24,7 @@ pub(super) struct State {
 pub(super) struct Chat {
     pub(super) draft: Input,
     pub(super) messages: Vec<Message>,
+    pub(super) goal_receipts: Option<(u64, u64, Vec<String>)>,
     pub(super) error: Option<String>,
     pub(super) history: Rect,
     pub(super) composer: Rect,
@@ -54,6 +55,7 @@ impl Default for Chat {
         Self {
             draft: Input::default(),
             messages: vec![],
+            goal_receipts: None,
             error: None,
             history: Rect::default(),
             composer: Rect::default(),
@@ -913,6 +915,25 @@ impl App {
             .is_none_or(|at| at.elapsed() >= Duration::from_secs(2))
         {
             Self::cache_members(chat, Self::read_group_chat_members(&key));
+            chat.goal_receipts = (|| {
+                let goal = chat.messages.iter().rev().find(|m| m.is_user_goal())?;
+                let space = Space::open(&key.root, key.context).ok()?;
+                let labels = goal.to.iter().map(|target| {
+                    let live = chat.members.iter().any(|m| m.target.id == target.id);
+                    let replied = chat.messages.iter().any(|m| m.from == target.id && m.re == Some(goal.seq));
+                    let fetched = space.goal_fetched(&target.id, crate::group_space::GoalIdentity { seq: goal.seq, at: goal.at }).unwrap_or(false);
+                    let observation = space.goal_wake_observation(&target.id).ok().flatten()
+                        .filter(|o| o.seq == goal.seq && o.at == goal.at);
+                    let claim = space.load_wake(&target.id).ok().is_some_and(|s| s.claimed >= goal.seq);
+                    let label = if replied { "reply" } else if fetched { "fetched" }
+                        else if let Some(o) = observation { o.status.label() }
+                        else if claim { "receipt unknown" } else { "pending" };
+                    let availability = if chat.member_error.is_some() { "availability unknown / " }
+                        else if !live { "not connected / " } else { "" };
+                    format!("{}: {availability}{label}", target.name)
+                }).collect();
+                Some((goal.seq, goal.at, labels))
+            })();
         }
         (chat.members.clone(), chat.member_error.clone())
     }

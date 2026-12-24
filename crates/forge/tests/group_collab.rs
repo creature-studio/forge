@@ -45,6 +45,7 @@ agy_old() {
 : > "$DIR/$NAME.ready"
 case "$MODE" in
   draft) ready "half typed text" ;;
+  obs_hidden) ready ""; printf '\033[?25l' ;;
   codex2_draft) ready_codex2 "half typed text" ;;
   codex2) ready_codex2 "Ask Codex to do anything" ;;
   codex2_busy) busy; while [ ! -e "$DIR/$NAME.go" ]; do sleep 0.1; done; ready_codex2 "Ask Codex to do anything" ;;
@@ -2257,4 +2258,37 @@ fn send_receipt_offers_only_single_safe_complete_related_preview_without_reading
     let fresh = env.json(&clara, &["group", "send", "--reply", "1", "No old preview", "--json"]);
     assert!(fresh["preview"].is_null());
     assert_eq!(space.load_cursor(&clara).unwrap(), None);
+}
+
+#[test]
+fn goal_receipt_separates_queued_hidden_native_working_fetch_and_exit() {
+    use forge_app::group_space::{GoalIdentity, GoalWakeStatus, Target};
+    let mut env = Env::start();
+    let queued = env.agent("queued", "agent:codex", "inert");
+    let hidden = env.agent("hidden", "agent:codex", "obs_hidden");
+    let working = env.agent("working", "agent:agy", "agy_busy");
+    env.bind(&[(&queued,"queued","agent:codex"), (&hidden,"hidden","agent:codex"), (&working,"working","agent:agy")]);
+    let space = env.space();
+    let goal = space.append_user_message("one shared goal".into(), [
+        (&queued,"queued"),(&hidden,"hidden"),(&working,"working")
+    ].into_iter().map(|(id,name)|Target{id:id.clone(),name:name.into()}).collect(), true, Some("receipt-goal".into())).unwrap().entry;
+    let observed = |id:&str, status| space.goal_wake_observation(id).unwrap().is_some_and(|o|o.seq==goal.seq && o.at==goal.at && o.status==status);
+    env.wait(|| observed(&queued,GoalWakeStatus::Queued), "actual host queue outcome");
+    env.wait(|| observed(&hidden,GoalWakeStatus::CursorHidden), "hidden cursor gate");
+    env.wait(|| observed(&working,GoalWakeStatus::NativeWorking), "native working gate");
+    assert_eq!(env.received("hidden"),0);
+    assert_eq!(env.received("working"),0);
+    let identity = GoalIdentity { seq: goal.seq, at: goal.at };
+    assert!(!space.goal_fetched(&queued,identity).unwrap(), "queued is not fetched");
+    let read = env.json(&queued,&["group","catchup","--json"]);
+    assert!(read["entries"].as_array().unwrap().iter().any(|e|e["seq"]==goal.seq));
+    assert!(space.goal_fetched(&queued,identity).unwrap());
+    assert!(!space.goal_fetched(&queued,GoalIdentity { seq: goal.seq, at: goal.at + 1 }).unwrap());
+    assert!(!space.goal_fetched(&hidden,identity).unwrap());
+    let seq = goal.seq.to_string();
+    env.ok(&queued,&["group","send","--reply",&seq,"actual reply"]);
+    assert!(space.all().unwrap().iter().any(|e|e.from==queued && e.re==Some(goal.seq)));
+    assert!(env.cli(None,&["runtime","terminate",&queued]).status.success());
+    assert!(observed(&queued,GoalWakeStatus::Queued), "exit preserves historical evidence");
+    assert!(space.goal_fetched(&queued,identity).unwrap());
 }

@@ -670,3 +670,44 @@ fn repeated_original_address_normalizes_before_dedup_and_return_budget() {
     assert!(pending.iter().any(|o| o.ask.seq == outsider.seq));
     assert!(pending.iter().any(|o| o.ask.seq == multi.seq));
 }
+
+#[test]
+fn goal_receipt_identity_survives_same_offset_archive_and_is_bounded() {
+    let (_dir, s) = space();
+    let target = Target { id: "original".into(), name: "Atlas".into() };
+    let goal = s.append_user_message("objective".into(), vec![target], true, Some("goal-test".into())).unwrap().entry;
+    let identity = GoalIdentity { seq: goal.seq, at: goal.at };
+    let cursor = s.end().unwrap();
+    s.store_cursor("original",cursor).unwrap();
+    assert!(!s.goal_fetched("original",identity).unwrap(), "bare cursor is not exact receipt");
+    s.store_cursor_with_goal("original",cursor,Some(identity)).unwrap();
+    assert!(s.goal_fetched("original",identity).unwrap());
+    assert!(!s.goal_fetched("same-name-new-runtime",identity).unwrap());
+    let observe = |id:&str, status| s.observe_goal_wake(id, GoalWakeObservation {
+        seq: identity.seq, at: identity.at, status,
+    }).unwrap();
+    observe("original", GoalWakeStatus::CursorHidden);
+    let unchanged = std::fs::read(s.goal_wake_path()).unwrap();
+    observe("original", GoalWakeStatus::CursorHidden);
+    assert_eq!(std::fs::read(s.goal_wake_path()).unwrap(), unchanged);
+    observe("original", GoalWakeStatus::Queued);
+    assert_eq!(s.goal_wake_observation("original").unwrap().unwrap().status,GoalWakeStatus::Queued);
+    for id in 0..70 { observe(&format!("other-{id}"),GoalWakeStatus::Settling); }
+    let map = read_json::<GoalWakeMap>(&s.goal_wake_path()).unwrap().unwrap();
+    assert_eq!(map.members.len(),64);
+    // Deliberately reproduce a manual archival collision: identical byte
+    // length and seq, but a different Goal timestamp.
+    let mut new_goal = goal.clone();
+    new_goal.at += 1;
+    let mut bytes = serde_json::to_vec(&new_goal).unwrap();
+    bytes.push(b'\n');
+    assert_eq!(bytes.len() as u64,cursor.offset);
+    std::fs::rename(s.log(),s.directory().join("archive.jsonl")).unwrap();
+    std::fs::write(s.log(), bytes).unwrap();
+    assert!(s.checkpoint_matches(cursor).unwrap());
+    let new_identity = GoalIdentity { seq:new_goal.seq,at:new_goal.at };
+    assert!(!s.goal_fetched("original",new_identity).unwrap(), "old cursor can't prove new goal");
+    s.observe_goal_wake("original",GoalWakeObservation {seq:new_identity.seq,at:new_identity.at,status:GoalWakeStatus::Settling}).unwrap();
+    assert_eq!(s.goal_wake_observation("original").unwrap().unwrap().at,new_identity.at);
+    assert!(s.goal_wake_observation("other-0").unwrap().is_none(),"old map reclaimed");
+}

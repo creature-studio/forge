@@ -68,6 +68,12 @@ struct Marker {
     group: u64,
 }
 
+enum Readiness {
+    Settling,
+    Blocked(space::GoalWakeStatus),
+    Ready(u64, u64, bool),
+}
+
 enum Step {
     /// Nothing more to do for this marker.
     Done,
@@ -511,6 +517,15 @@ impl GroupWake {
         // Already read through catchup: no reminder needed.
         let pending: Vec<_> = pending.into_iter().filter(|e| e.seq > seen).collect();
         let newest = pending.last().map(|e| e.seq);
+        let goal = pending.iter().rev().find(|e| e.is_user_goal());
+        let observe = |status| {
+            if let Some(goal) = goal {
+                let _ = space.observe_goal_wake(name, space::GoalWakeObservation {
+                    seq: goal.seq, at: goal.at, status,
+                });
+            }
+        };
+        use space::GoalWakeStatus as Status;
         if !onboarding && newest.is_none() {
             return Step::Done;
         }
@@ -522,13 +537,23 @@ impl GroupWake {
         if rate_limited && !onboarding {
             next.claimed = newest.unwrap_or(state.claimed);
             next.suppressed += pending.len() as u64;
-            let _ = space.store_wake(name, &next);
+            if space.store_wake(name, &next).is_ok() { observe(Status::Suppressed); }
             return Step::Done;
         }
         let (epoch, revision, bracketed) = match self.ready(host, me) {
-            Ok(Some(v)) => v,
-            Ok(None) => return Step::Settling,
-            Err(_) => return Step::Busy,
+            Ok(Readiness::Ready(epoch, revision, bracketed)) => (epoch, revision, bracketed),
+            Ok(Readiness::Settling) => {
+                observe(Status::Settling);
+                return Step::Settling;
+            }
+            Ok(Readiness::Blocked(reason)) => {
+                observe(reason);
+                return Step::Busy;
+            }
+            Err(_) => {
+                observe(Status::ObservationUnavailable);
+                return Step::Busy;
+            }
         };
         let who: Vec<String> = {
             let mut v: Vec<String> = pending.iter().map(|e| e.name.clone()).collect();
@@ -574,11 +599,18 @@ impl GroupWake {
             self.samples.remove(name);
             return Step::Busy;
         }
+        // A claim is not delivery. A crash here leaves an explicitly unknown attempt.
+        observe(Status::AttemptUnknown);
         match host.input_if_unchanged(name, epoch, revision, &packet) {
-            Ok(true) | Err(_) => Step::Done,
+            Ok(true) => {
+                observe(Status::Queued);
+                Step::Done
+            }
+            Err(_) => Step::Done,
             // Proven not queued (typing or output changed first): release the claim.
             Ok(false) => {
                 let _ = space.store_wake(name, &state);
+                observe(Status::Settling);
                 self.samples.remove(name);
                 Step::Busy
             }
@@ -590,7 +622,7 @@ impl GroupWake {
         &mut self,
         host: &Host,
         me: &forge_runtime::SessionInfo,
-    ) -> anyhow::Result<Option<(u64, u64, bool)>> {
+    ) -> anyhow::Result<Readiness> {
         let id = &me.id;
         let epoch = host.input_epoch(id)?;
         let (frame, bytes) = host.frame(
@@ -610,7 +642,7 @@ impl GroupWake {
         // make a now-stale composer eligible for automatic input.
         if frame.program_status.cleared_native_record() {
             self.samples.remove(id);
-            anyhow::bail!("native readiness was cleared");
+            return Ok(Readiness::Blocked(space::GoalWakeStatus::NativeCleared));
         }
         let screen = crate::agent::composer_state(me, &frame, &bytes)?;
         let ready = if me.profile_id.as_deref() == Some("agent:droid") {
@@ -665,11 +697,20 @@ impl GroupWake {
         };
         if !ready {
             self.samples.remove(id);
-            anyhow::bail!("composer not ready");
+            use forge_runtime::program_status::Phase;
+            use space::GoalWakeStatus as Status;
+            let reason = match frame.program_status.phase {
+                Some(Phase::Working) => Status::NativeWorking,
+                Some(Phase::Blocked) => Status::NativeBlocked,
+                Some(Phase::Error) => Status::NativeError,
+                _ if view.hide_cursor => Status::CursorHidden,
+                _ => Status::ComposerUnverified,
+            };
+            return Ok(Readiness::Blocked(reason));
         }
         let stamp = (epoch, view.revision);
         let stable = self.samples.insert(id.clone(), stamp) == Some(stamp);
-        Ok(stable.then_some((epoch, view.revision, view.bracketed_paste)))
+        Ok(if stable { Readiness::Ready(epoch, view.revision, view.bracketed_paste) } else { Readiness::Settling })
     }
 }
 

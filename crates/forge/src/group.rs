@@ -1190,7 +1190,10 @@ mod local {
         let finish = || -> Result<()> {
             std::io::Write::flush(&mut std::io::stdout())?;
             if !peek {
-                s.store_cursor(&r.me.id, next)?;
+                let fetched_goal = shown.iter().rev()
+                    .find(|e| e.is_user_goal() && mine(e))
+                    .map(|e| space::GoalIdentity { seq: e.seq, at: e.at });
+                s.store_cursor_with_goal(&r.me.id, next, fetched_goal)?;
             }
             Ok(())
         };

@@ -669,3 +669,16 @@ Details, CLI and evidence: [group-collaboration.md](group-collaboration.md).
   `remote::tests::runtime_rename_replaces_stale_alias_on_attach_and_live_sync`,
   `executable::tests`, `agent_name::tests::name_lock_is_exclusive_until_dropped`,
   and `agent_handoff::agent_naming_in_dispatch_reports_and_rename_preserves_task_ownership`.
+
+
+### Group Goal delivery evidence
+
+FR: distinguish a requested target, a safe reminder queued, a Goal fetched by
+catchup, and a linked reply without making delivery evidence a scheduling input.
+DP: existing exact runtime target snapshot, host wake decision, existing cursor
+write after successful output (with exact Goal identity), and shared log.
+The latest Goal receipt map is bounded and transient gate observations are
+throttled. UI projects these records independently of the composer and does not
+grant wake permission or infer model understanding. Any missing/mismatched
+evidence remains unknown; existing manual archival and wake recovery semantics
+are unchanged.
