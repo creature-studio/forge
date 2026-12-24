@@ -174,6 +174,7 @@ fn message_rows(
     preview: usize,
     expanded: bool,
     p: Palette,
+    receipts: Option<&[String]>,
 ) -> Vec<ChatRow> {
     let normal = Style::default().fg(p.fg).bg(p.bg);
     let dim = normal.fg(p.fg_dim);
@@ -268,6 +269,12 @@ fn message_rows(
             Line::from(Span::styled(clip(&recipient, width as usize), dim)),
             normal,
         ));
+    }
+    if let Some(receipts) = receipts {
+        // Keep the composer anchored; receipt text is part of the goal card.
+        for line in wrapped(&receipts.join(" · "), width.saturating_sub(2) as usize) {
+            rows.push(ChatRow::new(x, width, Line::from(Span::styled(line, dim)), normal));
+        }
     }
     let card_bg = if goal {
         super::mix_surface(p.bg, p.accent, 23)
@@ -594,6 +601,7 @@ pub(super) fn draw(frame: &mut Frame<'_>, area: Rect, model: &mut App, p: Palett
             preview,
             chat.expanded_messages.contains(&message.seq),
             p,
+            chat.goal_receipts.as_ref().filter(|(seq, at, _)| *seq == message.seq && *at == message.at).map(|(_, _, labels)| labels.as_slice()),
         ));
     }
     chat.total_rows = rows.len();
@@ -775,6 +783,18 @@ mod tests {
         }
     }
     #[test]
+    fn goal_receipts_stay_in_card_and_wrap_at_available_width() {
+        let mut m = agent("shared objective".into());
+        m.from = "@user".into();
+        m.tag = Some("goal".into());
+        let p = workspace_palette();
+        let labels = vec!["Atlas: reminder queued".into(), "Nova: cursor hidden".into(), "Orion: offline / fetched".into()];
+        let rows = message_rows(&m, 45, 7, false, p, Some(&labels));
+        let rendered = rows.iter().flat_map(|r| r.content.spans.iter()).map(|s|s.content.as_ref()).collect::<String>();
+        assert!(rendered.contains("reminder queued") && rendered.contains("cursor hidden"), "{rendered}");
+        assert!(rows.iter().all(|r|r.x+r.width<=45));
+    }
+    #[test]
     fn long_agent_output_folds_and_all_rows_reappear_when_expanded() {
         let original = (0..40)
             .map(|i| format!("line {i:02} 你好"))
@@ -782,8 +802,8 @@ mod tests {
             .join("\n");
         let m = agent(original.clone());
         let p = workspace_palette();
-        let collapsed = message_rows(&m, 108, 7, false, p);
-        let expanded = message_rows(&m, 108, 7, true, p);
+        let collapsed = message_rows(&m, 108, 7, false, p, None);
+        let expanded = message_rows(&m, 108, 7, true, p, None);
         assert!(collapsed.len() < 12);
         assert!(collapsed.iter().any(|row| row.action == Some(m.seq)));
         assert!(expanded.len() > 40);
@@ -811,8 +831,8 @@ mod tests {
         let text = "中文 diagnostic result ".repeat(16);
         let m = agent(text);
         let p = workspace_palette();
-        let narrow = message_rows(&m, 52, 7, true, p);
-        let wide = message_rows(&m, 172, 7, true, p);
+        let narrow = message_rows(&m, 52, 7, true, p, None);
+        let wide = message_rows(&m, 172, 7, true, p, None);
         assert!(wide.len() < narrow.len());
         assert_eq!(wide[0].width, 172);
         assert_eq!(narrow[0].width, 52);
@@ -820,7 +840,7 @@ mod tests {
             assert!(row.x + row.width <= 172);
             assert!(row.content.width() <= row.width as usize);
         }
-        let short = message_rows(&agent("OK".into()), 172, 7, false, p);
+        let short = message_rows(&agent("OK".into()), 172, 7, false, p, None);
         assert!(short[0].width < 40);
         assert_eq!(short[0].x, 0);
     }

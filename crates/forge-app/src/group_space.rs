@@ -119,6 +119,20 @@ pub struct Cursor {
     pub seq: u64,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GoalIdentity {
+    pub seq: u64,
+    pub at: u64,
+}
+
+#[derive(Serialize, Deserialize)]
+struct StoredCursor {
+    #[serde(flatten)]
+    cursor: Cursor,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    fetched_goal: Option<GoalIdentity>,
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct WakeState {
     /// Highest sequence for which a reminder was attempted. Never resent.
@@ -130,6 +144,51 @@ pub struct WakeState {
     pub rules_version: u32,
 }
 
+/// Diagnostic only; it never grants readiness, advances a cursor or retries input.
+/// The exact goal sequence and timestamp bind this observation to one recipient.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum GoalWakeStatus {
+    Settling, NativeWorking, NativeBlocked, NativeError, NativeCleared,
+    CursorHidden, ComposerUnverified, ObservationUnavailable, Suppressed,
+    AttemptUnknown, Queued,
+}
+impl GoalWakeStatus {
+    fn is_attempt(self) -> bool {
+        matches!(self, Self::Suppressed | Self::AttemptUnknown | Self::Queued)
+    }
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Settling => "settling",
+            Self::NativeWorking => "working",
+            Self::NativeBlocked => "blocked",
+            Self::NativeError => "error",
+            Self::NativeCleared => "native unknown",
+            Self::CursorHidden => "cursor hidden",
+            Self::ComposerUnverified => "not ready",
+            Self::ObservationUnavailable => "readiness unknown",
+            Self::Suppressed => "rate limited",
+            Self::AttemptUnknown => "attempt unknown",
+            Self::Queued => "reminder queued",
+        }
+    }
+}
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GoalWakeObservation {
+    pub seq: u64,
+    pub at: u64,
+    pub status: GoalWakeStatus,
+}
+#[derive(Serialize, Deserialize)]
+struct GoalWakeMap {
+    goal: GoalIdentity,
+    members: std::collections::BTreeMap<String, GoalWakeItem>,
+}
+#[derive(Serialize, Deserialize)]
+struct GoalWakeItem {
+    status: GoalWakeStatus,
+    written_ms: u64,
+}
 pub fn now_ms() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -571,21 +630,29 @@ impl Space {
     }
 
     pub fn store_cursor(&self, session: &str, cursor: Cursor) -> Result<()> {
+        self.store_cursor_with_goal(session, cursor, None)
+    }
+
+    /// The optional identity comes only from an explicitly fetched, addressed
+    /// Goal in the flushed catchup output. It does not change cursor semantics.
+    pub fn store_cursor_with_goal(&self, session: &str, cursor: Cursor, fetched: Option<GoalIdentity>) -> Result<()> {
         let path = self.cursor_path(session)?;
         let _lock = self.lock()?;
         ensure!(self.checkpoint_matches(cursor)?, "Group log no longer matches the requested read position; use 'forge group log' or start a fresh session");
-        if let Some(old) = read_json::<Cursor>(&path)? {
-            if old == cursor {
+        let mut fetched_goal = fetched.filter(|g| g.seq <= cursor.seq);
+        if let Some(old) = read_json::<StoredCursor>(&path)? {
+            if old.cursor.seq > cursor.seq {
+                ensure!(self.checkpoint_matches(old.cursor)?, "saved Group position belongs to an archived or replaced log; use 'forge group log' or start a fresh session");
                 return Ok(());
             }
-            if old.seq > cursor.seq {
-                ensure!(self.checkpoint_matches(old)?, "saved Group position belongs to an archived or replaced log; use 'forge group log' or start a fresh session");
-                // An overlapping catchup may finish after a newer one. Never
-                // trade the newer reader's real byte boundary for the stale one.
+            if fetched_goal.is_none() {
+                fetched_goal = old.fetched_goal;
+            }
+            if old.cursor == cursor && old.fetched_goal == fetched_goal {
                 return Ok(());
             }
         }
-        write_json(&path, &cursor)
+        write_json(&path, &StoredCursor { cursor, fetched_goal })
     }
 
     fn wake_path(&self, session: &str) -> Result<PathBuf> {
@@ -599,6 +666,57 @@ impl Space {
 
     pub fn store_wake(&self, session: &str, state: &WakeState) -> Result<()> {
         write_json(&self.wake_path(session)?, state)
+    }
+
+    fn goal_wake_path(&self) -> PathBuf {
+        self.dir.join("goal-wake.json")
+    }
+    pub fn goal_wake_observation(&self, session: &str) -> Result<Option<GoalWakeObservation>> {
+        ensure!(valid_session(session), "invalid session ID");
+        Ok(read_json::<GoalWakeMap>(&self.goal_wake_path())?.and_then(|map| {
+            map.members.get(session).map(|item| GoalWakeObservation {
+                seq: map.goal.seq, at: map.goal.at, status: item.status,
+            })
+        }))
+    }
+    pub fn observe_goal_wake(&self, session: &str, observation: GoalWakeObservation) -> Result<()> {
+        ensure!(valid_session(session), "invalid session ID");
+        let path = self.goal_wake_path();
+        let goal = GoalIdentity { seq: observation.seq, at: observation.at };
+        let mut map = read_json::<GoalWakeMap>(&path)?.unwrap_or_else(|| GoalWakeMap {
+            goal, members: Default::default(),
+        });
+        if map.goal != goal {
+            // Different Goal or archived log. Do not let an older pending
+            // recipient overwrite the latest observed Goal.
+            if map.goal.seq > goal.seq && (map.goal.at >= goal.at || self.get(map.goal.seq)?.is_some_and(|e| e.is_user_goal() && e.at == map.goal.at)) {
+                return Ok(());
+            }
+            map = GoalWakeMap { goal, members: Default::default() };
+        }
+        let now = now_ms();
+        if let Some(old) = map.members.get(session) {
+            if old.status == observation.status {
+                return Ok(());
+            }
+            // Only transient readiness reasons are throttled. Queue outcomes
+            // (including rollback from an unknown attempt) remain immediate.
+            if !observation.status.is_attempt() && !old.status.is_attempt()
+                && now.saturating_sub(old.written_ms) < 500 {
+                return Ok(());
+            }
+        } else if map.members.len() >= 64 {
+            return Ok(());
+        }
+        map.members.insert(session.to_owned(), GoalWakeItem {
+            status: observation.status, written_ms: now,
+        });
+        write_json(&path, &map)
+    }
+    pub fn goal_fetched(&self, session: &str, goal: GoalIdentity) -> Result<bool> {
+        let Some(record) = read_json::<StoredCursor>(&self.cursor_path(session)?)? else { return Ok(false) };
+        Ok(record.fetched_goal == Some(goal) && record.cursor.seq >= goal.seq
+            && self.checkpoint_matches(record.cursor)?)
     }
 
     /// Entries that should wake 'target' and have not been claimed yet.
