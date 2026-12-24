@@ -256,6 +256,7 @@ impl Drop for ActiveParser {
 
 struct Session {
     launch: Launch,
+    image_executable: Option<image_attachment::CodexExecutable>,
     agent_name: Mutex<(Option<String>, bool)>,
     pid: Option<u32>,
     master: Arc<Mutex<Option<Box<dyn MasterPty + Send>>>>,
@@ -322,6 +323,17 @@ impl Session {
                 .and_then(|env| env.get("COLORFGBG"))
                 .map(String::as_str),
         );
+        // Save only the launched executable identity, not the environment.
+        // The daemon's PATH may be unrelated to the frontend's launch PATH.
+        let launch_path = match launch.env.as_ref() {
+            Some(env) => env.get("PATH").map(std::ffi::OsString::from),
+            None => std::env::var_os("PATH"),
+        };
+        let image_executable = image_attachment::expected_codex(
+            launch.profile_id.as_deref(),
+            &launch.program,
+            launch_path.as_deref(),
+        );
         if let Some(env) = launch.env.take() {
             command.env_clear();
             for (key, value) in env {
@@ -362,7 +374,11 @@ impl Session {
             launch.profile_id.as_deref(),
             launch.is_agent,
         )?;
-        launch_env::normalize_grok_terminal(&mut command, launch.profile_id.as_deref(), launch.is_agent);
+        launch_env::normalize_grok_terminal(
+            &mut command,
+            launch.profile_id.as_deref(),
+            launch.is_agent,
+        );
         let child = pair.slave.spawn_command(command)?;
         drop(pair.slave);
         let pid = child.process_id();
@@ -392,7 +408,6 @@ impl Session {
         let write_master = Arc::downgrade(&master);
         let write_output = Arc::downgrade(&output);
         let write_closed = io_closed.clone();
-        let image_profile = launch.profile_id.clone();
         let image_cwd = launch.cwd.clone();
         thread::spawn(move || {
             let mut images = image_retention::RetainedImages::default();
@@ -413,7 +428,7 @@ impl Session {
                         // Recheck after queued input has drained, on the actual PTY writer.
                         let allowed = std::time::Instant::now() < deadline
                             && images.available()
-                            && image_attachment::current_codex(image_profile.as_deref(), pid)
+                            && image_attachment::current_launched_codex(image_executable, pid)
                                 == Some(owner)
                             && write_master
                                 .upgrade()
@@ -595,6 +610,7 @@ impl Session {
         let initial_agent_name = (launch.agent_name.clone(), launch.agent_name_custom);
         Ok(Self {
             launch,
+            image_executable,
             agent_name: Mutex::new(initial_agent_name),
             pid,
             master,
@@ -1095,7 +1111,7 @@ impl Host {
         let session = self.session(id)?;
         if session.io_closed.load(Ordering::Acquire)
             || !session.launch.is_agent
-            || image_attachment::current_codex(session.launch.profile_id.as_deref(), session.pid)
+            || image_attachment::current_launched_codex(session.image_executable, session.pid)
                 != Some(owner)
             || !image_attachment::validate_staged(owner, &path)
         {

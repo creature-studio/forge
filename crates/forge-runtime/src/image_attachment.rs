@@ -39,11 +39,37 @@ impl Drop for StagedImage {
     }
 }
 
-pub fn current_codex(profile: Option<&str>, direct_child: Option<u32>) -> Option<ImageOwner> {
+/// The expected executable is selected from the launch specification, never
+/// from the process name or a discovered descendant.
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+pub struct CodexExecutable {
+    dev: u64,
+    ino: u64,
+}
+
+pub fn expected_codex(
+    profile: Option<&str>,
+    program: &str,
+    search_path: Option<&std::ffi::OsStr>,
+) -> Option<CodexExecutable> {
     if profile != Some("agent:codex") {
         return None;
     }
-    imp::current(direct_child?)
+    imp::expected(program, search_path)
+}
+
+pub fn current_launched_codex(
+    expected: Option<CodexExecutable>,
+    direct_child: Option<u32>,
+) -> Option<ImageOwner> {
+    imp::current(direct_child?, expected?)
+}
+
+pub fn current_codex(profile: Option<&str>, direct_child: Option<u32>) -> Option<ImageOwner> {
+    current_launched_codex(
+        expected_codex(profile, "codex", std::env::var_os("PATH").as_deref()),
+        direct_child,
+    )
 }
 
 pub fn stage(owner: ImageOwner, mime: &str, bytes: &[u8]) -> io::Result<StagedImage> {
@@ -144,20 +170,139 @@ mod imp {
         Some((start, tty))
     }
 
-    fn path_exe() -> Option<fs::Metadata> {
-        let path = std::env::var_os("PATH")?;
-        // Choose the first executable named codex exactly, as PATH resolution
-        // would. Don't accept mere basename/comm or a shell wrapper.
-        std::env::split_paths(&path)
-            .filter_map(|p| {
-                let exe = p.join("codex");
-                let m = fs::metadata(exe).ok()?;
-                (m.is_file() && m.mode() & 0o111 != 0).then_some(m)
-            })
-            .next()
+    fn executable(path: &Path) -> bool {
+        fs::metadata(path).is_ok_and(|m| m.is_file() && m.mode() & 0o111 != 0)
     }
 
-    pub(super) fn current(pid: u32) -> Option<ImageOwner> {
+    fn elf(path: &Path) -> Option<CodexExecutable> {
+        let mut file = File::open(path).ok()?;
+        let meta = file.metadata().ok()?;
+        let mut magic = [0; 4];
+        file.read_exact(&mut magic).ok()?;
+        if !meta.is_file() || meta.mode() & 0o111 == 0 || magic != *b"\x7fELF" {
+            return None;
+        }
+        Some(CodexExecutable {
+            dev: meta.dev(),
+            ino: meta.ino(),
+        })
+    }
+
+    fn manifest(path: &Path) -> Option<serde_json::Value> {
+        const LIMIT: u64 = 128 * 1024;
+        let file = OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NONBLOCK | libc::O_NOFOLLOW)
+            .open(path)
+            .ok()?;
+        let meta = file.metadata().ok()?;
+        if !meta.is_file() || meta.len() > LIMIT {
+            return None;
+        }
+        let mut bytes = Vec::new();
+        file.take(LIMIT + 1).read_to_end(&mut bytes).ok()?;
+        if bytes.len() as u64 > LIMIT {
+            return None;
+        }
+        serde_json::from_slice(&bytes).ok()
+    }
+
+    // Codex's official npm launcher uses execve on supported Node versions.
+    // Recognize only the canonical package entry and its declared, matching
+    // platform package; arbitrary shell/node wrappers remain unsupported.
+    fn npm_vendor(launcher: &Path) -> Option<CodexExecutable> {
+        let launcher = fs::canonicalize(launcher).ok()?;
+        if launcher.file_name()?.to_str()? != "codex.js" {
+            return None;
+        }
+        let bin = launcher.parent()?;
+        if bin.file_name()?.to_str()? != "bin" {
+            return None;
+        }
+        let pkg = bin.parent()?;
+        if pkg.file_name()?.to_str()? != "codex"
+            || pkg.parent()?.file_name()?.to_str()? != "@openai"
+        {
+            return None;
+        }
+        let root = manifest(&pkg.join("package.json"))?;
+        if root["name"].as_str()? != "@openai/codex"
+            || root["bin"]["codex"].as_str()? != "bin/codex.js"
+        {
+            return None;
+        }
+        let version = root["version"].as_str()?;
+        if version.is_empty()
+            || version.len() > 80
+            || !version
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b".-+".contains(&b))
+        {
+            return None;
+        }
+        let (arch, triple) = match std::env::consts::ARCH {
+            "x86_64" => ("x64", "x86_64-unknown-linux-musl"),
+            "aarch64" => ("arm64", "aarch64-unknown-linux-musl"),
+            _ => return None,
+        };
+        let alias = format!("@openai/codex-linux-{arch}");
+        let platform_version = format!("{version}-linux-{arch}");
+        if root["optionalDependencies"][&alias].as_str()?
+            != format!("npm:@openai/codex@{platform_version}")
+        {
+            return None;
+        }
+        let dep = fs::canonicalize(pkg.join("node_modules").join(&alias)).ok()?;
+        let meta = manifest(&dep.join("package.json"))?;
+        if meta["name"].as_str()? != "@openai/codex"
+            || meta["version"].as_str()? != platform_version
+            || !meta["os"]
+                .as_array()?
+                .iter()
+                .any(|v| v.as_str() == Some("linux"))
+            || !meta["cpu"]
+                .as_array()?
+                .iter()
+                .any(|v| v.as_str() == Some(arch))
+        {
+            return None;
+        }
+        let binary = fs::canonicalize(dep.join("vendor").join(triple).join("bin/codex")).ok()?;
+        if !binary.starts_with(&dep) {
+            return None;
+        }
+        elf(&binary)
+    }
+
+    pub(super) fn expected(program: &str, search_path: Option<&OsStr>) -> Option<CodexExecutable> {
+        let path = Path::new(program);
+        let path = if path.is_absolute() {
+            path.to_owned()
+        } else if program == "codex" {
+            let mut selected = None;
+            for entry in std::env::split_paths(search_path?) {
+                // A relative or empty entry before a match has an unknown
+                // launch-cwd meaning here. Never skip it and bless a later ELF.
+                if !entry.is_absolute() {
+                    return None;
+                }
+                let candidate = entry.join("codex");
+                if executable(&candidate) {
+                    selected = Some(candidate);
+                    break;
+                }
+            }
+            selected?
+        } else {
+            return None;
+        };
+        if !executable(&path) || path.file_name()?.to_str()? != "codex" {
+            return None;
+        }
+        elf(&path).or_else(|| npm_vendor(&path))
+    }
+
+    pub(super) fn current(pid: u32, expected: CodexExecutable) -> Option<ImageOwner> {
         if pid == 0 {
             return None;
         }
@@ -166,9 +311,8 @@ mod imp {
             return None;
         }
         let (start, tty) = stat_identity(pid)?;
-        let expected = path_exe()?;
         let exe = fs::metadata(process.join("exe")).ok()?;
-        if (exe.dev(), exe.ino()) != (expected.dev(), expected.ino()) {
+        if (exe.dev(), exe.ino()) != (expected.dev, expected.ino) {
             return None;
         }
         // A start tick and tty/foreground check reject a changed/reused PID.
@@ -393,7 +537,10 @@ mod imp {
 #[cfg(not(target_os = "linux"))]
 mod imp {
     use super::*;
-    pub(super) fn current(_: u32) -> Option<ImageOwner> {
+    pub(super) fn expected(_: &str, _: Option<&std::ffi::OsStr>) -> Option<CodexExecutable> {
+        None
+    }
+    pub(super) fn current(_: u32, _: CodexExecutable) -> Option<ImageOwner> {
         None
     }
     pub(super) fn stage(_: ImageOwner, _: &str, _: &[u8]) -> io::Result<StagedImage> {
@@ -424,6 +571,84 @@ mod tests {
     fn png() -> Vec<u8> {
         // Synthetic 1x1 RGBA PNG header; downstream image decoding is separate.
         b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR\0\0\0\x01\0\0\0\x01\x08\x06\0\0\0\0\0\0\0".to_vec()
+    }
+    #[test]
+    fn launch_identity_matches_only_direct_elf_or_declared_npm_vendor() {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        let dir = tempfile::tempdir().unwrap();
+        let base = dir.path();
+        let exe = base.join("codex");
+        fs::copy("/bin/true", &exe).unwrap();
+        fs::set_permissions(&exe, fs::Permissions::from_mode(0o700)).unwrap();
+        let direct = expected_codex(Some("agent:codex"), exe.to_str().unwrap(), None).unwrap();
+        let m = fs::metadata(&exe).unwrap();
+        assert_eq!((direct.dev, direct.ino), (m.dev(), m.ino()));
+        assert!(expected_codex(Some("agent:codex"), "codex", None).is_none());
+        for ambiguous in ["", "."] {
+            let path = std::env::join_paths([Path::new(ambiguous), base]).unwrap();
+            assert!(expected_codex(Some("agent:codex"), "codex", Some(&path)).is_none());
+        }
+        let path = std::env::join_paths([base, Path::new(".")]).unwrap();
+        assert_eq!(
+            expected_codex(Some("agent:codex"), "codex", Some(&path)),
+            Some(direct)
+        );
+        assert_eq!(
+            expected_codex(Some("agent:codex"), "codex", Some(base.as_os_str())),
+            Some(direct)
+        );
+        assert!(expected_codex(Some("agent:other"), exe.to_str().unwrap(), None).is_none());
+
+        // A wrapper is never sufficient even when executable and named codex.
+        let wrapper = base.join("wrapper");
+        fs::create_dir(&wrapper).unwrap();
+        let w = wrapper.join("codex");
+        fs::write(&w, "#!/bin/sh\nexit 0\n").unwrap();
+        fs::set_permissions(&w, fs::Permissions::from_mode(0o700)).unwrap();
+        assert!(expected_codex(Some("agent:codex"), w.to_str().unwrap(), None).is_none());
+
+        let (arch, triple) = match std::env::consts::ARCH {
+            "x86_64" => ("x64", "x86_64-unknown-linux-musl"),
+            "aarch64" => ("arm64", "aarch64-unknown-linux-musl"),
+            _ => return,
+        };
+        let pkg = base.join("node_modules/@openai/codex");
+        let alias = format!("@openai/codex-linux-{arch}");
+        let dep = pkg.join("node_modules").join(&alias);
+        let vendor = dep.join("vendor").join(triple).join("bin/codex");
+        fs::create_dir_all(vendor.parent().unwrap()).unwrap();
+        fs::create_dir_all(pkg.join("bin")).unwrap();
+        let launcher = pkg.join("bin/codex.js");
+        fs::write(&launcher, "#!/usr/bin/env node\n").unwrap();
+        fs::set_permissions(&launcher, fs::Permissions::from_mode(0o700)).unwrap();
+        let shim = base.join("npm-bin");
+        fs::create_dir(&shim).unwrap();
+        let command = shim.join("codex");
+        symlink(&launcher, &command).unwrap();
+        fs::copy(&exe, &vendor).unwrap();
+        let root = serde_json::json!({"name":"@openai/codex","version":"0.180.0","bin":{"codex":"bin/codex.js"},"optionalDependencies":{alias:format!("npm:@openai/codex@0.180.0-linux-{arch}")}});
+        let platform = serde_json::json!({"name":"@openai/codex","version":format!("0.180.0-linux-{arch}"),"os":["linux"],"cpu":[arch]});
+        assert!(expected_codex(Some("agent:codex"), command.to_str().unwrap(), None).is_none());
+        fs::write(pkg.join("package.json"), root.to_string()).unwrap();
+        fs::write(dep.join("package.json"), platform.to_string()).unwrap();
+        let expected =
+            expected_codex(Some("agent:codex"), command.to_str().unwrap(), None).unwrap();
+        let m = fs::metadata(&vendor).unwrap();
+        assert_eq!((expected.dev, expected.ino), (m.dev(), m.ino()));
+        assert_ne!(expected, direct);
+        // Same basename and bytes in a different inode are not equivalent.
+        fs::rename(&vendor, vendor.with_extension("old")).unwrap();
+        fs::copy(&exe, &vendor).unwrap();
+        assert_ne!(
+            expected_codex(Some("agent:codex"), command.to_str().unwrap(), None),
+            Some(expected)
+        );
+        fs::write(dep.join("package.json"), "{ }").unwrap();
+        assert!(expected_codex(Some("agent:codex"), command.to_str().unwrap(), None).is_none());
+        fs::write(dep.join("package.json"), platform.to_string()).unwrap();
+        fs::remove_file(&vendor).unwrap();
+        symlink(&exe, &vendor).unwrap();
+        assert!(expected_codex(Some("agent:codex"), command.to_str().unwrap(), None).is_none());
     }
     #[test]
     fn exact_bracketed_paste_and_private_cleanup() {
