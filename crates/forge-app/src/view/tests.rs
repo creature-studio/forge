@@ -4160,3 +4160,150 @@ async fn agent_rename_keeps_names_unique_per_group_and_clear_restores_assigned_n
     assert!(app.rename_agent_session(third, ""));
     assert_eq!(title(&app, third), "Atlas");
 }
+
+
+#[cfg(unix)]
+fn group_codex_fixture(root: &Path, custom: bool) -> (App, u64, PathBuf) {
+    use std::os::unix::fs::PermissionsExt;
+    let mut app = fixture(root);
+    app.workspace_storage = None;
+    app.config.terminal_persistence = forge_config::TerminalPersistence::Off;
+    assert!(app.create_agent_group("Team"));
+    let gid = app.terminals.group_id(root, "Team").unwrap();
+    let mock = root.join("codex");
+    let capture = root.join("launch-args");
+    std::fs::write(&mock, r#"#!/bin/sh
+if [ "$1" = app-server ]; then
+    IFS= read -r req || exit 1
+    sleep 3
+    printf '%s\n' '{"id":1,"result":{}}'
+    IFS= read -r req || exit 1
+    IFS= read -r req || exit 1
+    if [ "$CUSTOM" = yes ]; then
+        printf '%s\n' '{"id":2,"result":{"config":{"developer_instructions":"private existing instructions"}}}'
+    else
+        printf '%s\n' '{"id":2,"result":{"config":{"developer_instructions":null}}}'
+    fi
+    exit 0
+fi
+printf '%s\n' "$@" > "$CAPTURE"
+exec sleep 30
+"#).unwrap();
+    std::fs::set_permissions(&mock, std::fs::Permissions::from_mode(0o700)).unwrap();
+    app.shell_profiles = Some(vec![embedded_terminal::shell::ShellProfile {
+        id: "agent:codex".into(),
+        name: "Codex".into(),
+        is_agent: true,
+        command: mock,
+        args: vec![],
+        env: [
+            ("CAPTURE".into(), capture.to_str().unwrap().into()),
+            ("CUSTOM".into(), if custom { "yes" } else { "no" }.into()),
+        ].into(),
+        cwd: Some(root.to_owned()),
+    }]);
+    (app, gid, capture)
+}
+
+#[cfg(unix)]
+fn await_group_probe(app: &mut App) {
+    let until = std::time::Instant::now() + std::time::Duration::from_secs(8);
+    while !app.group_launch_is_ready() {
+        assert!(std::time::Instant::now() < until, "Group probe did not finish");
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    app.poll_group_launch();
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn grouped_codex_preflight_is_nonblocking_and_passes_rules_only_at_launch() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = terminal_sessions::TerminalSessions::root_key(dir.path());
+    let (mut app, gid, capture) = group_codex_fixture(&root, false);
+    let start = std::time::Instant::now();
+    app.choose_group_agent_profile(root.clone(), gid, 0);
+    assert!(start.elapsed() < std::time::Duration::from_secs(2), "slow app-server blocked UI");
+    assert!(app.group_launch_pending.is_some());
+    assert!(app.terminals.agent_ids(&root).is_empty());
+    assert!(!capture.exists());
+    // Repeated click does not create a second launch.
+    app.choose_group_agent_profile(root.clone(), gid, 0);
+    await_group_probe(&mut app);
+    assert!(app.group_launch_pending.is_none());
+    assert!(app.group_launch_ready.is_none());
+    assert_eq!(app.terminals.agent_ids(&root).len(), 1);
+    let term = app.terminals.active.as_ref().unwrap();
+    assert_eq!(term.context_binding.id(), Some(gid));
+    let until = std::time::Instant::now() + std::time::Duration::from_secs(3);
+    while !capture.exists() {
+        assert!(std::time::Instant::now() < until, "native launch argv not recorded");
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    let args = std::fs::read_to_string(&capture).unwrap();
+    let mut lines = args.lines();
+    assert_eq!(lines.next(), Some("-c"));
+    let value = lines.next().unwrap().strip_prefix("developer_instructions=").unwrap();
+    let instructions: String = serde_json::from_str(value).unwrap();
+    assert!(instructions.contains("group catchup"));
+    assert!(lines.next().is_none(), "must not include a user-message argument");
+    assert!(app.shell_profiles.as_ref().unwrap()[0].args.is_empty(), "saved profile changed");
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn grouped_codex_preflight_never_launches_when_custom_or_original_group_changed() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = terminal_sessions::TerminalSessions::root_key(dir.path());
+    let (mut app, gid, capture) = group_codex_fixture(&root, true);
+    app.choose_group_agent_profile(root.clone(), gid, 0);
+    await_group_probe(&mut app);
+    assert!(app.terminals.agent_ids(&root).is_empty());
+    assert!(!capture.exists());
+    assert!(app.session.status.contains("No Group Agent launched"));
+    assert!(!app.session.status.contains("private existing instructions"));
+
+    // A second successful probe must not launch if its original Group changed.
+    app.shell_profiles.as_mut().unwrap()[0].env.insert("CUSTOM".into(), "no".into());
+    app.choose_group_agent_profile(root.clone(), gid, 0);
+    assert!(app.rename_session_group("Team", "Changed"));
+    await_group_probe(&mut app);
+    assert!(app.terminals.agent_ids(&root).is_empty());
+    assert!(!capture.exists());
+    assert!(app.session.status.contains("canceled"));
+}
+
+
+#[cfg(unix)]
+#[tokio::test]
+async fn grouped_codex_preflight_rejects_profile_replacement_with_other_provider() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = terminal_sessions::TerminalSessions::root_key(dir.path());
+    let (mut app, gid, capture) = group_codex_fixture(&root, false);
+    app.choose_group_agent_profile(root.clone(), gid, 0);
+    // Profile discovery/configuration can be refreshed while the UI is live.
+    let profile = &mut app.shell_profiles.as_mut().unwrap()[0];
+    profile.id = "agent:other".into();
+    profile.command = std::path::PathBuf::from("/bin/sh");
+    profile.args = vec!["-c".into(), "sleep 30".into()];
+    await_group_probe(&mut app);
+    assert!(app.terminals.agent_ids(&root).is_empty());
+    assert!(!capture.exists());
+    assert!(app.session.status.contains("changed"));
+}
+
+
+#[cfg(unix)]
+#[tokio::test]
+async fn grouped_codex_preflight_preserves_new_dialog() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = terminal_sessions::TerminalSessions::root_key(dir.path());
+    let (mut app, gid, capture) = group_codex_fixture(&root, false);
+    app.choose_group_agent_profile(root.clone(), gid, 0);
+    app.session.help_open = true;
+    await_group_probe(&mut app);
+    assert!(app.session.help_open);
+    assert!(app.terminals.agent_ids(&root).is_empty());
+    assert!(!capture.exists());
+    assert!(app.session.status.contains("dialog"));
+}

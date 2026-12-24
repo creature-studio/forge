@@ -426,6 +426,9 @@ pub fn Workspace(props: &mut WorkspaceProps, mut hooks: Hooks) -> impl Into<AnyE
             if profiles_ready {
                 terminal_app.write().poll_shell_discovery();
             }
+            if terminal_app.read().group_launch_is_ready() {
+                terminal_app.write().poll_group_launch();
+            }
             let clipboard_read_ids: Vec<_> = {
                 let model = terminal_app.read();
                 model

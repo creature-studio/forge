@@ -169,7 +169,7 @@ pub(super) fn configure(
             // overrides/profiles may change that result, so do not guess.
             ensure!(next.args.is_empty(), "Codex has custom launch arguments; left unchanged");
             let cwd = next.cwd.as_deref().unwrap_or(root);
-            crate::orchestrator_launch::codex_check_config(&next, cwd)?;
+            crate::orchestrator_launch::codex_check_group_config(&next, cwd)?;
             next.args.extend(crate::orchestrator_launch::codex_arguments(&discovery)?);
         }
         Some("Antigravity") => {

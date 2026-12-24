@@ -275,6 +275,10 @@ struct App {
     shell_discovery: Option<
         std::sync::Arc<std::sync::Mutex<Option<Vec<embedded_terminal::shell::ShellProfile>>>>,
     >,
+    // At most one native grouped Codex launch is being verified. The worker
+    // returns configuration only; the UI owns all terminal and Group changes.
+    group_launch_pending: Option<input::PendingGroupLaunch>,
+    group_launch_ready: Option<input::ReadyGroupLaunch>,
     activity_hits: HoverTargets<ActivityAction>,
     /// Clickable paths in the historical commit details (visible rows only).
     commit_file_links: HoverTargets<usize>,
@@ -652,6 +656,8 @@ fn create_workspace_model(
         terminal_tab_bar: ratatui::layout::Rect::default(),
         shell_profiles: None,
         shell_discovery: None,
+        group_launch_pending: None,
+        group_launch_ready: None,
         activity_hits: HoverTargets::default(),
         commit_file_links: HoverTargets::default(),
         terminal_help_return: false,

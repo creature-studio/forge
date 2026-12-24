@@ -22,6 +22,39 @@ fn orchestrator_profile_supported(
     }
 }
 
+/// A UI action snapshot, not a new task or session. Re-run the existing
+/// continuation only if its original Group and saved/live descriptor survive.
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum GroupLaunchAction {
+    Fresh { group: u64, name: String, index: usize },
+    Saved { index: usize, expected: Box<embedded_terminal::RestorableTab> },
+    Offline { hit: u64, expected: Box<embedded_terminal::RestorableTab> },
+    Relaunch { id: u64, restart: bool, expected: Box<embedded_terminal::RestorableTab> },
+}
+
+#[derive(Clone, PartialEq, Eq)]
+struct GroupLaunchKey {
+    root: PathBuf,
+    context: u64,
+    profile: embedded_terminal::shell::ShellProfile,
+    action: GroupLaunchAction,
+}
+
+pub(super) struct PendingGroupLaunch {
+    key: GroupLaunchKey,
+    result: std::sync::Arc<std::sync::Mutex<Option<anyhow::Result<embedded_terminal::shell::ShellProfile>>>>,
+}
+
+pub(super) struct ReadyGroupLaunch {
+    key: GroupLaunchKey,
+    configured: embedded_terminal::shell::ShellProfile,
+}
+
+fn native_group_codex(profile: &embedded_terminal::shell::ShellProfile) -> bool {
+    cfg!(unix) && profile.is_agent
+        && embedded_terminal::shell::agent_name(&profile.command) == Some("Codex")
+}
+
 impl App {
     fn activity_action(&mut self, action: ActivityAction) {
         match action {
@@ -333,6 +366,11 @@ impl App {
         else {
             return;
         };
+        if self.defer_group_codex(&root, context_id, &profile, GroupLaunchAction::Fresh {
+            group: id, name: name.clone(), index,
+        }) {
+            return;
+        }
         let (context_binding, native_rules) = match self.prepare_group_context_profile(&root, context_id, &mut profile) {
             Ok(link) => link,
             Err(error) => {
@@ -342,10 +380,13 @@ impl App {
         };
         if self.open_terminal_with_options(Some(&profile), None, None, Some(&name), None) {
             if let Some(term) = self.terminals.active.as_mut() {
-                term.context_binding = context_binding;
                 if native_rules {
-                    Self::record_native_group_rules(&root, context_id, term.persistent_id());
+                    if let Err(error) = Self::record_native_group_rules(&root, context_id, term.persistent_id()) {
+                        self.session.status = format!("Agent launched but not joined: cannot record native Group rules: {error:#}");
+                        return;
+                    }
                 }
+                term.context_binding = context_binding;
                 let id = term.id;
                 self.set_session_group(id, &name);
             }
@@ -355,8 +396,140 @@ impl App {
         }
     }
 
+    /// Off-thread native Codex preflight. Other native providers keep their
+    /// existing behavior; a failed Codex probe never falls back to typing
+    /// Group rules into a freshly launched composer.
+    fn defer_group_codex(
+        &mut self,
+        root: &Path,
+        context: u64,
+        profile: &embedded_terminal::shell::ShellProfile,
+        action: GroupLaunchAction,
+    ) -> bool {
+        let key = GroupLaunchKey { root: root.to_path_buf(), context, profile: profile.clone(), action };
+        if let Some(ready) = &self.group_launch_ready {
+            if ready.key == key {
+                return false;
+            }
+            self.session.status = "Group launch changed while checking Codex; retry Add Agent".into();
+            return true;
+        }
+        if !native_group_codex(profile) {
+            return false;
+        }
+        if self.group_launch_pending.is_some() {
+            self.session.status = "Already checking Codex Group launch; please wait".into();
+            return true;
+        }
+        let path = match crate::group_context::ensure_file(root, context) {
+            Ok(path) => path,
+            Err(error) => {
+                self.session.status = format!("Cannot prepare Group context: {error:#}");
+                return true;
+            }
+        };
+        let result = std::sync::Arc::new(std::sync::Mutex::new(None));
+        let worker_result = result.clone();
+        let worker_key = key.clone();
+        let notify = self.terminal_notify.clone();
+        let spawned = std::thread::Builder::new().name("forge-group-launch".into()).spawn(move || {
+            let mut configured = worker_key.profile;
+            let outcome = (|| {
+                crate::group_context_launch::configure(&mut configured, &worker_key.root, worker_key.context, &path)?;
+                Ok(configured)
+            })();
+            if let Ok(mut slot) = worker_result.lock() {
+                *slot = Some(outcome);
+            }
+            notify.notify_one();
+        });
+        if let Err(error) = spawned {
+            self.session.status = format!("Cannot check Codex configuration: {error}; no Agent launched. Retry.");
+            return true;
+        }
+        self.group_launch_pending = Some(PendingGroupLaunch { key, result });
+        self.session.status = "Checking Codex Group configuration (no Agent or model turn launched)…".into();
+        true
+    }
+
+    pub(super) fn group_launch_is_ready(&self) -> bool {
+        self.group_launch_pending.as_ref().is_some_and(|p|
+            p.result.lock().is_ok_and(|slot| slot.is_some()))
+    }
+
+    pub(super) fn poll_group_launch(&mut self) {
+        let result = self.group_launch_pending.as_ref()
+            .and_then(|p| p.result.lock().ok()?.take());
+        let Some(result) = result else { return; };
+        let Some(pending) = self.group_launch_pending.take() else { return; };
+        let key = pending.key;
+        let configured = match result {
+            Ok(profile) => profile,
+            Err(error) => {
+                let detail = format!("No Group Agent launched: {error:#}. Retry after resolving the issue, or open a regular Agent separately.");
+                self.session.status = detail.clone();
+                self.notify(forge_ui::ToastLevel::Warning, "Codex Group launch", detail);
+                return;
+            }
+        };
+        if self.session.should_quit || key.root != terminal_sessions::TerminalSessions::root_key(self.files.root()) {
+            self.session.status = "Group launch canceled: workspace changed or closing".into();
+            return;
+        }
+        if self.modal_open() {
+            self.session.status = "Group launch canceled: another dialog is open; retry".into();
+            return;
+        }
+        let unchanged = match &key.action {
+            GroupLaunchAction::Fresh { group, name, .. } =>
+                self.terminals.group(&key.root, *group).is_some_and(|g|
+                    g.name == *name && g.context_id() == key.context),
+            GroupLaunchAction::Saved { index, expected } =>
+                self.terminals.saved_tabs(&key.root).get(*index) == Some(expected.as_ref()),
+            GroupLaunchAction::Offline { hit, expected } =>
+                self.terminals.saved_tabs(&key.root).iter().any(|tab|
+                    tab.offline_hit() == Some(*hit) && tab == expected.as_ref()),
+            GroupLaunchAction::Relaunch { id, expected, .. } =>
+                self.terminals.get(*id).is_some_and(|tab|
+                    tab.workspace_origin() == Some(key.root.as_path()) && tab.recovery_descriptor(false) == **expected),
+        };
+        if !unchanged {
+            self.session.status = "Group launch canceled: original Group or session changed; retry".into();
+            return;
+        }
+        let root = key.root.clone();
+        let action = key.action.clone();
+        self.group_launch_ready = Some(ReadyGroupLaunch { key, configured });
+        match action {
+            GroupLaunchAction::Fresh { group, index, .. } => self.choose_group_agent_profile(root, group, index),
+            GroupLaunchAction::Saved { index, .. } => self.apply_saved_terminal_action(root, ContextAction::RestoreTerminal(index)),
+            GroupLaunchAction::Offline { hit, .. } => self.restart_offline_group_agent(hit),
+            GroupLaunchAction::Relaunch { id, restart, .. } => self.relaunch_agent_session(id, restart),
+        }
+        // One shot even when the existing continuation rejected a name,
+        // capacity or identity. Do not reuse a configuration check on retry.
+        self.group_launch_ready = None;
+    }
+
+    fn defer_restored_group_codex(
+        &mut self,
+        root: &Path,
+        tab: &embedded_terminal::RestorableTab,
+        action: GroupLaunchAction,
+    ) -> bool {
+        let Some(context) = tab.context_binding.id() else { return false; };
+        if tab.runtime_id.is_some() { return false; }
+        match self.resolve_terminal_descriptor_profile(tab) {
+            Ok(Some(profile)) => self.defer_group_codex(root, context, &profile, action),
+            Ok(None) => false,
+            Err(error) => {
+                self.session.status = format!("Cannot resolve Group Agent: {error:#}");
+                true
+            }
+        }
+    }
+
     /// Prepare a fresh grouped launch without modifying the saved profile.
-    /// Unsupported discovery must not prevent the user's Agent from launching.
     fn prepare_group_context_profile(
         &mut self,
         root: &Path,
@@ -366,13 +539,19 @@ impl App {
         use crate::group_context::Binding;
         if !profile.is_agent { return Ok((Binding::Unbound, false)); }
         let path = crate::group_context::ensure_file(root, id)?;
-        let native_rules = match crate::group_context_launch::configure(profile, root, id, &path) {
+        let native_rules = if native_group_codex(profile) {
+            let ready = self.group_launch_ready.take()
+                .filter(|ready| ready.key.root == root && ready.key.context == id && ready.key.profile == *profile)
+                .ok_or_else(|| anyhow::anyhow!("Codex Group configuration not verified; retry explicit launch"))?;
+            *profile = ready.configured;
+            true
+        } else { match crate::group_context_launch::configure(profile, root, id, &path) {
             Ok(()) => true,
             Err(error) => {
                 self.notify(forge_ui::ToastLevel::Warning, "Shared context not auto-injected", error.to_string());
                 false
             }
-        };
+        }};
         // The binding is independent of provider-native discovery.
         if let Some(path) = path.to_str() {
             profile.env.insert("FORGE_CONTEXT_FILE".into(), path.into());
@@ -382,14 +561,16 @@ impl App {
 
     // Called before the new binding is saved. A native carrier already supplies
     // the rules, so the runtime must not inject a second startup turn.
-    fn record_native_group_rules(root: &Path, group: u64, runtime: Option<&str>) {
-        let Some(id) = runtime else { return; };
-        if let Ok(space) = crate::group_space::Space::open(root, group) {
-            if let Ok(mut state) = space.load_wake(id) {
-                state.rules_version = crate::group_context::GROUP_RULES_VERSION;
-                let _ = space.store_wake(id, &state);
-            }
-        }
+    fn record_native_group_rules(root: &Path, group: u64, runtime: Option<&str>) -> anyhow::Result<()> {
+        // A local, nonpersistent terminal does not participate in the runtime
+        // wake pump. A persistent launch must durably record its native rules
+        // before its binding is published.
+        let Some(id) = runtime else { return Ok(()); };
+        let space = crate::group_space::Space::open(root, group)?;
+        let mut state = space.load_wake(id)?;
+        state.rules_version = crate::group_context::GROUP_RULES_VERSION;
+        space.store_wake(id, &state)?;
+        Ok(())
     }
 
     fn open_profiles(&mut self, set_default: bool, agent_only: bool) {
@@ -1085,6 +1266,11 @@ impl App {
                 }
             }
             ContextAction::RestoreTerminal(index) => {
+                if let Some(tab) = self.terminals.saved_tabs(&root).get(index).cloned() {
+                    if self.defer_restored_group_codex(&root, &tab, GroupLaunchAction::Saved {
+                        index, expected: Box::new(tab.clone()),
+                    }) { return; }
+                }
                 let Some(tab) = self.terminals.take_saved(&root, index) else {
                     return;
                 };
@@ -1215,6 +1401,12 @@ impl App {
             let Some((index, old)) = matched.next() else { return; };
             if matched.next().is_some() { return; }
             let old = old.clone();
+            let mut replacement = old.clone();
+            replacement.runtime_id = None;
+            replacement.history = None;
+            if self.defer_restored_group_codex(&root, &replacement, GroupLaunchAction::Offline {
+                hit, expected: Box::new(old.clone()),
+            }) { return; }
             let old_id = old.runtime_id.as_deref().expect("offline runtime identity");
             // Serialize against normal CLI and UI Agent naming operations.
             let _name_lock = match forge_config::user_directory()
@@ -1274,9 +1466,6 @@ impl App {
                 self.offline_agent_error("Cannot start offline Agent: name is already in use".into());
                 return;
             }
-            let mut replacement = old.clone();
-            replacement.runtime_id = None;
-            replacement.history = None;
             // Keep the old descriptor until a successful, distinct persistent
             // process exists. Never reuse the old message delivery identity.
             if let Err(error) = self.restore_terminal_descriptor(&replacement, true) {
@@ -1357,13 +1546,17 @@ impl App {
         else {
             return;
         };
-        let mut tab = old.recovery_descriptor(false);
+        let expected = old.recovery_descriptor(false);
+        let mut tab = expected.clone();
         tab.sidebar_rank = None;
         tab.runtime_id = None;
         if !restart {
             tab.session_alias = None;
             tab.agent_name = None;
         }
+        if self.defer_restored_group_codex(&root, &tab, GroupLaunchAction::Relaunch {
+            id, restart, expected: Box::new(expected),
+        }) { return; }
         if let Err(error) = self.restore_terminal_descriptor(&tab, true) {
             self.session.status = format!("Cannot launch replacement: {error}");
             return;
@@ -1476,24 +1669,7 @@ impl App {
             directory.is_absolute() && directory.is_dir(),
             "Saved directory is unavailable"
         );
-        // A persisted record never provides executable, arguments, or env.
-        // Resolve the exact profile against current user configuration.
-        let mut profile = if let Some(id) = &tab.profile_id {
-            let mut config = self.config.terminal.clone();
-            config.default_profile = Some(id.clone());
-            let profiles = self
-                .shell_profiles
-                .clone()
-                .unwrap_or_else(|| embedded_terminal::shell::local_profiles(&config));
-            let mut profile = embedded_terminal::shell::resolve_default(&config, &profiles)?
-                .ok_or_else(|| anyhow::anyhow!("Saved profile is unavailable"))?;
-            anyhow::ensure!(&profile.id == id, "Saved profile is unavailable");
-            anyhow::ensure!(tab.context_binding.id().is_none() || profile.is_agent, "Saved Group Agent profile is unavailable");
-            profile.cwd = Some(directory.to_path_buf());
-            Some(profile)
-        } else {
-            None
-        };
+        let mut profile = self.resolve_terminal_descriptor_profile(tab)?;
         anyhow::ensure!(
             explicit || profile.as_ref().is_none_or(|p| !p.is_agent),
             "Agent profiles require explicit launch"
@@ -1525,16 +1701,17 @@ impl App {
             self.session.status
         );
         if let Some(term) = &mut self.terminals.active {
+            if native_rules {
+                if let Some(group) = context_binding.id() {
+                    Self::record_native_group_rules(&root, group, term.persistent_id())
+                        .map_err(|error| anyhow::anyhow!("New Agent retained but not joined: cannot record native Group rules: {error:#}"))?;
+                }
+            }
             if tab.sidebar_rank.is_some() {
                 term.sidebar_rank = tab.sidebar_rank;
             }
             term.sidebar_group = tab.sidebar_group.clone();
             term.context_binding = context_binding;
-            if native_rules {
-                if let Some(group) = context_binding.id() {
-                    Self::record_native_group_rules(&root, group, term.persistent_id());
-                }
-            }
             term.set_session_alias(tab.session_alias.as_deref().unwrap_or(""));
             if term.is_agent() {
                 if let Some(alias) = term.session_alias.clone() {
@@ -1544,6 +1721,30 @@ impl App {
         }
         self.session.status = "Restored terminal (new shell session)".into();
         Ok(())
+    }
+
+    fn resolve_terminal_descriptor_profile(&self, tab: &embedded_terminal::RestorableTab)
+        -> anyhow::Result<Option<embedded_terminal::shell::ShellProfile>>
+    {
+        let directory = tab.directory();
+        // A persisted record never provides executable, arguments, or env.
+        // Resolve the exact profile against current user configuration.
+        Ok(if let Some(id) = &tab.profile_id {
+            let mut config = self.config.terminal.clone();
+            config.default_profile = Some(id.clone());
+            let profiles = self
+                .shell_profiles
+                .clone()
+                .unwrap_or_else(|| embedded_terminal::shell::local_profiles(&config));
+            let mut profile = embedded_terminal::shell::resolve_default(&config, &profiles)?
+                .ok_or_else(|| anyhow::anyhow!("Saved profile is unavailable"))?;
+            anyhow::ensure!(&profile.id == id, "Saved profile is unavailable");
+            anyhow::ensure!(tab.context_binding.id().is_none() || profile.is_agent, "Saved Group Agent profile is unavailable");
+            profile.cwd = Some(directory.to_path_buf());
+            Some(profile)
+        } else {
+            None
+        })
     }
 
     fn open_terminal_at(

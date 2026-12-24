@@ -133,6 +133,17 @@ fn validate_codex_config(result: &Value) -> Result<()> {
 }
 
 pub(super) fn codex_check_config(profile: &ShellProfile, cwd: &Path) -> Result<()> {
+    codex_check_config_with_timeout(profile, cwd, Duration::from_secs(2))
+        .context("Codex controller configuration could not be verified; no controller was launched")
+}
+
+/// Group launches probe off the UI thread. A native app-server cold start can
+/// take several seconds; never turn a slow probe into a user-message turn.
+pub(super) fn codex_check_group_config(profile: &ShellProfile, cwd: &Path) -> Result<()> {
+    codex_check_config_with_timeout(profile, cwd, Duration::from_secs(15))
+}
+
+fn codex_check_config_with_timeout(profile: &ShellProfile, cwd: &Path, timeout: Duration) -> Result<()> {
     let cwd_text = cwd.to_str().context("non-UTF8 Codex workspace")?.to_owned();
     let mut child = Command::new(&profile.command)
         .args(["app-server", "--listen", "stdio://"])
@@ -173,8 +184,8 @@ pub(super) fn codex_check_config(profile: &ShellProfile, cwd: &Path) -> Result<(
             let _ = tx.send(result);
         });
     let outcome = if worker.is_ok() {
-        rx.recv_timeout(Duration::from_secs(2))
-            .context("Codex config read timed out; no controller was launched")
+        rx.recv_timeout(timeout)
+            .context("Codex config read timed out")
             .and_then(|result| result)
     } else {
         worker.map(|_| ()).context("start Codex config reader")

@@ -74,6 +74,13 @@ The latter waits for quiet/empty composer evidence; it does not type over a
 draft, a permission prompt or running work. `rules pending` means not yet
 configured/claimed, not that any other Agent has read the rules. A configured
 native carrier or a wake claim is not proof of actual Agent comprehension.
+For a new grouped Codex launch, Forge checks the effective native config
+off the UI thread (bounded to 15 seconds) before starting the Agent. If
+the check fails, custom launch arguments or developer instructions conflict,
+or the requested Group/profile/session changed while checking, it does not
+launch or send a Group-rules chat message. Retry the explicit Group launch
+after resolving the issue, or open a regular Agent separately. Existing
+running sessions are not restarted or modified by this check.
 
 The per-session, per-Context checkpoint records a rules version; a new
 version may be attempted once again. Rejoining a previously notified
