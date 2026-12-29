@@ -883,27 +883,57 @@ mod tests {
         assert_eq!(sessions.empty_group_names(&root), ["Empty"]);
     }
 
+    const CWD_PROBE_TEST: &str = "workspace_storage::tests::terminal_cwd_probe_child";
+
+    /// Only the explicit child test-harness invocation writes a fixture
+    /// marker; a normal workspace test run does not launch another process.
+    #[test]
+    fn terminal_cwd_probe_child() {
+        let exact = std::env::args_os().any(|arg| arg == "--exact")
+            && std::env::args_os().any(|arg| arg == CWD_PROBE_TEST);
+        if !exact {
+            return;
+        }
+        let Some(root) = std::env::var_os("FORGE_TEST_CWD_PROBE_ROOT") else {
+            eprintln!("child cwd probe environment missing");
+            return;
+        };
+        let root = PathBuf::from(root)
+            .canonicalize()
+            .expect("probe fixture root");
+        assert_eq!(
+            root.parent(),
+            Some(std::env::temp_dir().canonicalize().unwrap().as_path())
+        );
+        assert!(root
+            .file_name()
+            .and_then(|name| name.to_str())
+            .is_some_and(|name| name.starts_with("forge-cwd-probe-")));
+        let phase = std::env::var("FORGE_TEST_CWD_PROBE_PHASE").expect("probe phase");
+        assert!(matches!(
+            phase.as_str(),
+            "initial-cwd.txt" | "restored-cwd.txt"
+        ));
+        let actual = std::env::current_dir().expect("child working directory");
+        eprintln!("fixture started in {actual:?}");
+        let mut marker = OpenOptions::new()
+            .create_new(true)
+            .write(true)
+            .open(root.join(phase))
+            .expect("create child cwd probe");
+        marker
+            .write_all(actual.to_string_lossy().as_bytes())
+            .expect("write child cwd probe");
+        drop(marker);
+        // Keep the native PTY alive across the parent fixture assertions.
+        std::thread::sleep(std::time::Duration::from_secs(30));
+    }
+
     #[tokio::test]
     async fn terminal_metadata_restore_is_explicit_and_preserves_project_identity() {
-        // An isolated shell writes its actual startup directory. Do not rely
-        // on a login shell or an OSC title that a prompt may immediately replace.
+        // A real native PTY runs a helper from this test executable. This
+        // proves the OS child CWD without provider shell startup or quoting.
         fn configure_shell(app: &mut App, probe: &Path) {
-            #[cfg(unix)]
-            let (command, args) = (
-                "/bin/sh",
-                vec!["-c", r#"pwd -P > "$FORGE_TEST_CWD_PROBE"; exec sleep 30"#],
-            );
-            #[cfg(windows)]
-            let (command, args) = (
-                "powershell.exe",
-                vec![
-                    "-NoLogo",
-                    "-NoProfile",
-                    "-NonInteractive",
-                    "-Command",
-                    "[IO.File]::WriteAllText($env:FORGE_TEST_CWD_PROBE, (Get-Location).Path); Start-Sleep -Seconds 30",
-                ],
-            );
             app.config.terminal = forge_config::TerminalConfig::default();
             app.config.terminal.default_profile = Some("fixture-cwd".into());
             app.config.terminal_persistence = forge_config::TerminalPersistence::Off;
@@ -911,12 +941,21 @@ mod tests {
                 id: "fixture-cwd".into(),
                 name: "Fixture shell".into(),
                 is_agent: false,
-                command: PathBuf::from(command),
-                args: args.into_iter().map(str::to_owned).collect(),
-                env: [(
-                    "FORGE_TEST_CWD_PROBE".into(),
-                    probe.to_string_lossy().into_owned(),
-                )]
+                command: std::env::current_exe().unwrap(),
+                args: ["--exact", CWD_PROBE_TEST, "--nocapture"]
+                    .into_iter()
+                    .map(str::to_owned)
+                    .collect(),
+                env: [
+                    (
+                        "FORGE_TEST_CWD_PROBE_ROOT".into(),
+                        probe.parent().unwrap().to_string_lossy().into_owned(),
+                    ),
+                    (
+                        "FORGE_TEST_CWD_PROBE_PHASE".into(),
+                        probe.file_name().unwrap().to_string_lossy().into_owned(),
+                    ),
+                ]
                 .into_iter()
                 .collect(),
                 cwd: None,
@@ -924,8 +963,12 @@ mod tests {
                 wsl: false,
             }]);
         }
-        async fn wait_for_cwd(probe: &Path, expected: &Path) {
-            tokio::time::timeout(std::time::Duration::from_secs(8), async {
+        async fn wait_for_cwd(
+            probe: &Path,
+            expected: &Path,
+            term: &embedded_terminal::EmbeddedTerminal,
+        ) {
+            let result = tokio::time::timeout(std::time::Duration::from_secs(8), async {
                 loop {
                     if std::fs::read_to_string(probe)
                         .ok()
@@ -933,21 +976,38 @@ mod tests {
                         .as_deref()
                         == Some(expected)
                     {
-                        break;
+                        return true;
+                    }
+                    if term.ended.load(std::sync::atomic::Ordering::Acquire) {
+                        return false;
                     }
                     tokio::time::sleep(std::time::Duration::from_millis(20)).await;
                 }
             })
-            .await
-            .unwrap_or_else(|_| {
+            .await;
+            if !matches!(result, Ok(true)) {
+                let output: String = term
+                    .recovery_descriptor(true)
+                    .history
+                    .and_then(|history| history.import_text())
+                    .unwrap_or_default()
+                    .chars()
+                    .take(1600)
+                    .collect();
                 panic!(
-                    "PTY cwd: {:?}; expected {:?}",
+                    "PTY cwd phase {:?}: {:?}; expected {:?}; child exited={}; startup output={:?}",
+                    probe.file_name(),
                     std::fs::read_to_string(probe),
-                    expected
-                )
-            });
+                    expected,
+                    term.ended.load(std::sync::atomic::Ordering::Acquire),
+                    output,
+                );
+            }
         }
-        let temp = tempfile::tempdir().unwrap();
+        let temp = tempfile::Builder::new()
+            .prefix("forge-cwd-probe-")
+            .tempdir()
+            .unwrap();
         let a = temp.path().join("a");
         let b = temp.path().join("b");
         let child = a.join("nested directory");
@@ -964,7 +1024,12 @@ mod tests {
         app.restore_workspace_state();
         app.open_terminal_here(&child);
         assert!(app.terminals.active.is_some(), "{}", app.session.status);
-        wait_for_cwd(&initial_probe, &expected_child).await;
+        wait_for_cwd(
+            &initial_probe,
+            &expected_child,
+            app.terminals.active.as_ref().unwrap(),
+        )
+        .await;
         let id = app.terminals.active.as_ref().unwrap().id;
         assert!(app.rename_agent_session(id, "Nested work"));
         app.save_workspace_state();
@@ -1009,7 +1074,7 @@ mod tests {
         assert_eq!(term.workspace_origin(), Some(expected_a.as_path()));
         assert_eq!(term.display_title(), "Nested work");
         assert!(term.set_session_alias(""));
-        wait_for_cwd(&restored_probe, &expected_child).await;
+        wait_for_cwd(&restored_probe, &expected_child, term).await;
         app.switch_workspace(b.clone());
         app.save_workspace_state();
         let store = app.workspace_storage.as_ref().unwrap();
