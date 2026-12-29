@@ -82,7 +82,7 @@ jobs:
           Write-Host "OK: $version"
 
       - name: Run Windows workspace tests
-        run: cargo test --workspace --locked -- --test-threads=4
+        run: cargo test --workspace --locked --no-fail-fast -- --test-threads=4
 
   site:
     name: Web & SEO checks

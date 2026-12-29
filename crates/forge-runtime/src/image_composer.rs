@@ -92,6 +92,16 @@ pub fn accepts(screen: &vt100::Screen, cwd: &Path) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    const REPO: &str = if cfg!(windows) {
+        "C:/fixture/repo"
+    } else {
+        "/fixture/repo"
+    };
+    const OTHER_REPO: &str = if cfg!(windows) {
+        "C:/other/repo"
+    } else {
+        "/other/repo"
+    };
     fn check(row: u16, col: u16, visible: bool, mode: bool, body: &str) -> bool {
         let mut p = vt100::Parser::default();
         if mode {
@@ -102,15 +112,15 @@ mod tests {
         if !visible {
             p.process(b"\x1b[?25l");
         }
-        accepts(p.screen(), Path::new("/fixture/repo"))
+        accepts(p.screen(), Path::new(REPO))
     }
     #[test]
     fn no_alt_screen_blank_and_existing_draft_are_composers() {
         let blank =
-            "\x1b[8;1H› Ask Codex to do anything\x1b[10;1H  fixture-only default · /fixture/repo";
-        let draft = "\x1b[8;1H› draft-ok\x1b[10;1H  fixture-only default · /fixture/repo";
-        assert!(check(8, 3, true, true, blank));
-        assert!(check(8, 11, true, true, draft));
+            format!("\x1b[8;1H› Ask Codex to do anything\x1b[10;1H  fixture-only default · {REPO}");
+        let draft = format!("\x1b[8;1H› draft-ok\x1b[10;1H  fixture-only default · {REPO}");
+        assert!(check(8, 3, true, true, &blank));
+        assert!(check(8, 11, true, true, &draft));
         assert!(check(
             19,
             4,
@@ -118,15 +128,15 @@ mod tests {
             true,
             "\x1b[19;1H› x\x1b[21;1H? for shortcuts"
         ));
-        assert!(!check(8, 3, false, true, blank));
-        assert!(!check(8, 3, true, false, blank));
-        assert!(!check(7, 3, true, true, blank));
+        assert!(!check(8, 3, false, true, &blank));
+        assert!(!check(8, 3, true, false, &blank));
+        assert!(!check(7, 3, true, true, &blank));
         assert!(!check(
             8,
             3,
             true,
             true,
-            "\x1b[8;1H› x\x1b[10;1Hfixture · /other/repo"
+            &format!("\x1b[8;1H› x\x1b[10;1Hfixture · {OTHER_REPO}")
         ));
         assert!(!check(
             8,
@@ -143,14 +153,14 @@ mod tests {
             4,
             true,
             true,
-            "\x1b[7;1H› /model\x1b[16;1H› /\x1b[18;1Hfixture · /fixture/repo"
+            &format!("\x1b[7;1H› /model\x1b[16;1H› /\x1b[18;1Hfixture · {REPO}")
         ));
         assert!(!check(
             8,
             3,
             true,
             true,
-            "\x1b[8;1H› 1. Yes\x1b[10;1Hfixture · /fixture/repo"
+            &format!("\x1b[8;1H› 1. Yes\x1b[10;1Hfixture · {REPO}")
         ));
         assert!(!check(
             8,
@@ -164,7 +174,7 @@ mod tests {
             3,
             true,
             true,
-            "\x1b[8;1H› x\x1b[10;1Hfixture · /fixture/repo\x1b[11;1HEnter to confirm"
+            &format!("\x1b[8;1H› x\x1b[10;1Hfixture · {REPO}\x1b[11;1HEnter to confirm")
         ));
     }
 }
