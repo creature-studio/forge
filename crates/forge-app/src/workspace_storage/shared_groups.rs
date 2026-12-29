@@ -7,6 +7,7 @@ use crate::{
 };
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
+use std::io::{Seek, SeekFrom};
 use std::time::SystemTime;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -382,18 +383,19 @@ impl Store {
         anyhow::bail!("Group state is busy; retry")
     }
 
-    fn load_locked(&self, root: &Path, path: &Path) -> Result<SharedGroups> {
-        let marker = path.with_file_name("groups.lock");
+    fn load_locked(&self, root: &Path, path: &Path, marker: &mut File) -> Result<SharedGroups> {
+        // Windows locks are mandatory across distinct file handles. Read and
+        // initialize the migration marker using the handle holding this lock.
         if let Some(shared) = Self::read_shared(path, root)? {
-            if fs::metadata(&marker)?.len() == 0 {
-                let mut f = OpenOptions::new().append(true).open(&marker)?;
-                f.write_all(b"initialized-v1")?;
-                f.sync_all()?;
+            if marker.metadata()?.len() == 0 {
+                marker.seek(SeekFrom::Start(0))?;
+                marker.write_all(b"initialized-v1")?;
+                marker.sync_all()?;
             }
             return Ok(shared);
         }
         anyhow::ensure!(
-            fs::metadata(&marker)?.len() == 0,
+            marker.metadata()?.len() == 0,
             "Shared Group registry missing after migration; left old snapshot unchanged"
         );
         // One-time migration from the previous authoritative snapshot. Never
@@ -411,7 +413,7 @@ impl Store {
         // Reserve one-way initialization before committing the new authority;
         // interruption during migration fails closed rather than importing
         // conflicting data. The legacy snapshot remains intact for recovery.
-        let mut marker = OpenOptions::new().append(true).open(&marker)?;
+        marker.seek(SeekFrom::Start(0))?;
         marker.write_all(b"initialized-v1")?;
         marker.sync_all()?;
         Self::write_shared(path, root, &shared)?;
@@ -425,8 +427,8 @@ impl Store {
         context: u64,
     ) -> Result<bool> {
         let (root, path) = self.registry_path(root)?;
-        let _lock = Self::transaction_lock(&path)?;
-        let shared = self.load_locked(&root, &path)?;
+        let mut lock = Self::transaction_lock(&path)?;
+        let shared = self.load_locked(&root, &path, &mut lock)?;
         Ok(shared
             .groups
             .get(&id)
@@ -435,8 +437,8 @@ impl Store {
 
     pub(super) fn load_shared_groups(&self, root: &Path) -> Result<SharedGroups> {
         let (root, path) = self.registry_path(root)?;
-        let _lock = Self::transaction_lock(&path)?;
-        let shared = self.load_locked(&root, &path)?;
+        let mut lock = Self::transaction_lock(&path)?;
+        let shared = self.load_locked(&root, &path, &mut lock)?;
         self.shared_baselines
             .lock()
             .unwrap()
@@ -449,8 +451,8 @@ impl Store {
         if let Some(current) = Self::read_shared(&path, &root)? {
             return Ok(current.to_snapshot());
         }
-        let _lock = Self::transaction_lock(&path)?;
-        Ok(self.load_locked(&root, &path)?.to_snapshot())
+        let mut lock = Self::transaction_lock(&path)?;
+        Ok(self.load_locked(&root, &path, &mut lock)?.to_snapshot())
     }
 
     pub(super) fn shared_groups_changed(&self, root: &Path) -> bool {
@@ -473,8 +475,8 @@ impl Store {
         snapshot: &RestorableGroup,
     ) -> Result<SharedGroups> {
         let (root, path) = self.registry_path(root)?;
-        let _lock = Self::transaction_lock(&path)?;
-        let mut current = self.load_locked(&root, &path)?;
+        let mut lock = Self::transaction_lock(&path)?;
+        let mut current = self.load_locked(&root, &path, &mut lock)?;
         let desired = SharedGroups::from_snapshot(snapshot)?;
         if desired
             .groups
@@ -668,6 +670,34 @@ mod tests {
             second.load_tabs(&root).unwrap().tabs[0].context_binding,
             Binding::Bound(gid)
         );
+    }
+
+    #[test]
+    fn initializes_and_repairs_marker_using_the_held_file_lock() {
+        let (_tmp, root, first, second) = fixture();
+        let (root, path) = first.registry_path(&root).unwrap();
+        let mut marker = Store::transaction_lock(&path).unwrap();
+        let initial = first.load_locked(&root, &path, &mut marker).unwrap();
+        let mut contents = Vec::new();
+        marker.seek(SeekFrom::Start(0)).unwrap();
+        marker.read_to_end(&mut contents).unwrap();
+        assert_eq!(contents, b"initialized-v1");
+
+        // Simulate an existing registry whose marker is blank. Keep the
+        // original file locked and leave its cursor at the prior end.
+        marker.set_len(0).unwrap();
+        let recovered = second.load_locked(&root, &path, &mut marker).unwrap();
+        assert_eq!(recovered, initial);
+        contents.clear();
+        marker.seek(SeekFrom::Start(0)).unwrap();
+        marker.read_to_end(&mut contents).unwrap();
+        assert_eq!(contents, b"initialized-v1");
+        drop(marker);
+
+        // Once initialized, losing the registry never resurrects old data.
+        fs::remove_file(&path).unwrap();
+        assert!(second.load_group_tabs(&root).is_err());
+        assert!(!path.exists());
     }
 
     #[test]

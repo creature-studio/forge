@@ -2077,6 +2077,15 @@ impl App {
     }
 
     pub(super) fn editor_path_dirty(&self, path: &Path) -> bool {
+        // Tabs and tree entries already use the visible workspace root.
+        // Only resolve alternate Windows roots here; never turn each tab
+        // repaint into a filesystem lookup for ordinary workspace paths.
+        #[cfg(windows)]
+        let alternate = (!path.starts_with(self.files.root()))
+            .then(|| text::editor_path(self.files.root(), path).ok())
+            .flatten();
+        #[cfg(windows)]
+        let path = alternate.as_deref().unwrap_or(path);
         self.editing
             .view
             .iter()
@@ -2384,6 +2393,17 @@ impl App {
         conflict: bool,
         inline_x: Option<usize>,
     ) {
+        // A caller can supply a canonical/short Windows alias for a tab's
+        // workspace-visible path. Resolve only on an explicit reopen with
+        // parked documents, not in painting or the ordinary load hot path.
+        #[cfg(windows)]
+        let path = if !self.editing.parked.is_empty()
+            && !self.editing.parked.iter().any(|v| v.document.path == path)
+        {
+            text::editor_path(&root, &path).unwrap_or(path)
+        } else {
+            path
+        };
         if let Some(mut view) = self.take_parked_view(&path) {
             if conflict && !view.conflict_mode {
                 view.enable_conflicts(false);
@@ -4648,6 +4668,31 @@ mod tests {
         assert!(view.dirty());
         assert!(!view.confirm_close);
         assert_eq!(std::fs::read_to_string(path).unwrap(), "old");
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn canonical_alias_reopens_the_same_parked_editor() {
+        let (_dir, mut app, path) = fixture("same document");
+        let alias = path.canonicalize().unwrap();
+        app.open_text_editor(path.clone(), 1);
+        finish(&mut app).await;
+        app.handle_editor_paste("draft ");
+        app.park_inline_editor();
+        app.open_text_editor(alias.clone(), 1);
+        finish(&mut app).await;
+        let view = app.editing.view.as_ref().unwrap();
+        assert_eq!(view.document.path, path);
+        assert_eq!(view.value(), "draft same document");
+        assert!(app.editor_path_dirty(&alias));
+        assert!(app.editor_path_dirty(&path));
+        assert!(app.editing.parked.is_empty());
+        app.save_text_editor(false);
+        finish(&mut app).await;
+        assert_eq!(
+            std::fs::read_to_string(path).unwrap(),
+            "draft same document"
+        );
     }
 
     #[tokio::test]

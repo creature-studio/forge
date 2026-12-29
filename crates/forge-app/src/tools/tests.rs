@@ -457,12 +457,16 @@ async fn remote_sync_pushes_after_successful_pull_and_stops_on_divergence() {
     );
     git(root, &["clone", "remote.git", "first"]);
     let first = root.join("first");
+    git(&first, &["config", "user.name", "Forge Test"]);
+    git(&first, &["config", "user.email", "forge@example.invalid"]);
     std::fs::write(first.join("base.txt"), "base").unwrap();
     git(&first, &["add", "."]);
     git(&first, &["commit", "-m", "base"]);
     git(&first, &["push", "-u", "origin", "main"]);
     git(root, &["clone", "remote.git", "second"]);
     let second = root.join("second");
+    git(&second, &["config", "user.name", "Forge Test"]);
+    git(&second, &["config", "user.email", "forge@example.invalid"]);
     let svc = forge_git::GitService::new();
 
     std::fs::write(first.join("first.txt"), "first").unwrap();
@@ -1230,10 +1234,21 @@ async fn index_only_refresh_preserves_filename_cache_and_tree_jobs() {
     app.on_workspace_change(workspace_changes::WorkspaceChange::IndexWrite);
     let root = app.files.root();
     let git = auto_refresh::GitWatchPaths::resolve(root).unwrap();
+    // The metadata watcher registers the resolved Git directory. On Windows
+    // its canonical path is verbatim, unlike the TempDir input path.
+    let git_dir = root.join(".git").canonicalize().unwrap();
     let event = notify::Event::new(notify::EventKind::Any)
-        .add_path(root.join(".git/index.lock"))
-        .add_path(root.join(".git/index"));
+        .add_path(git_dir.join("index.lock"))
+        .add_path(git_dir.join("index"));
     let change = auto_refresh::watcher_change(root, Some(&git), None, &[event], false).unwrap();
+    assert!(matches!(
+        &change,
+        workspace_changes::WorkspaceChange::External {
+            git_metadata_changed: false,
+            changed_paths,
+            overflowed: false,
+        } if changed_paths.is_empty()
+    ));
     app.on_workspace_change(change);
     assert_eq!(listings(&app), before);
     assert!(app.scm.pending_status.is_some());

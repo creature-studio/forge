@@ -1632,14 +1632,20 @@ async fn shared_form_buttons_match_keyboard_submit_and_cancel() {
         app.tools.pending_task.is_some(),
         "mouse confirmation must start the normal checked write"
     );
-    for _ in 0..80 {
-        app.poll_tools();
-        if !path.exists() {
-            break;
+    tokio::time::timeout(std::time::Duration::from_secs(8), async {
+        while app.tools.pending_task.is_some() {
+            app.poll_tools();
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
         }
-        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
-    }
-    assert!(!path.exists(), "the confirmed fixture deletion must finish");
+    })
+    .await
+    .expect("confirmed fixture deletion job timed out");
+    assert!(
+        !path.exists(),
+        "the confirmed fixture deletion must finish: status {}, panel {:?}",
+        app.session.status,
+        app.tools.panel.as_ref().map(|p| p.detail.as_str())
+    );
 }
 
 #[test]
@@ -3461,7 +3467,8 @@ async fn agent_profile_menu_stays_under_sidebar_button_after_discovery() {
 #[tokio::test]
 async fn agent_launch_ignores_saved_descriptor_count_and_preserves_history() {
     let dir = tempfile::tempdir().unwrap();
-    let mut app = fixture(dir.path());
+    let root = terminal_sessions::TerminalSessions::root_key(dir.path());
+    let mut app = fixture(&root);
     app.workspace_storage = None;
     app.config.terminal = forge_config::TerminalConfig::default();
     app.config.max_live_sessions = 16;
@@ -3480,18 +3487,26 @@ async fn agent_launch_ignores_saved_descriptor_count_and_preserves_history() {
     }
     // A separate store round-trips descriptors independently of live capacity.
     let mut store = terminal_sessions::TerminalSessions::default();
-    store.restore_descriptors(dir.path(), group.clone());
-    assert_eq!(store.saved_tabs(dir.path()).len(), 10);
+    store.restore_descriptors(&root, group.clone());
+    assert_eq!(store.saved_tabs(&root).len(), 10);
     // Populate the actual project with saved entries, without restarting them.
     for tab in group.tabs {
-        app.terminals.put_saved_back(dir.path(), 0, tab);
+        app.terminals.put_saved_back(&root, 0, tab);
     }
     let profile = embedded_terminal::shell::ShellProfile {
         id: "test-agent".into(),
         name: "Test Agent".into(),
         is_agent: true,
+        #[cfg(not(windows))]
         command: PathBuf::from("/bin/bash"),
+        #[cfg(windows)]
+        command: std::env::var_os("COMSPEC")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| PathBuf::from("cmd.exe")),
+        #[cfg(not(windows))]
         args: Vec::new(),
+        #[cfg(windows)]
+        args: vec!["/D".into(), "/Q".into()],
         env: Default::default(),
         cwd: None,
         #[cfg(windows)]
@@ -3506,11 +3521,11 @@ async fn agent_launch_ignores_saved_descriptor_count_and_preserves_history() {
         app.session.status
     );
     assert!(app.terminals.active.as_ref().unwrap().is_agent());
-    assert_eq!(app.terminals.saved_tabs(dir.path()).len(), 10);
+    assert_eq!(app.terminals.saved_tabs(&root).len(), 10);
     assert_eq!(
         app.terminals
             .snapshot_groups(false)
-            .get(dir.path())
+            .get(&root)
             .unwrap()
             .tabs
             .len(),
@@ -3731,7 +3746,8 @@ async fn agent_duplicate_and_confirmed_restart_preserve_placement_and_original_o
 async fn agent_empty_group_profile_launch_drag_and_persistence() {
     use desktop::AgentAction;
     let dir = tempfile::tempdir().unwrap();
-    let root = dir.path().to_path_buf();
+    // Group IDs are stored under the canonical runtime workspace key.
+    let root = terminal_sessions::TerminalSessions::root_key(dir.path());
     let mut app = fixture(&root);
     app.workspace_storage = None;
     app.config.terminal = forge_config::TerminalConfig::default();
@@ -3783,8 +3799,16 @@ async fn agent_empty_group_profile_launch_drag_and_persistence() {
         id: "fixture-agent".into(),
         name: "Fixture".into(),
         is_agent: true,
+        #[cfg(not(windows))]
         command: PathBuf::from("/bin/bash"),
+        #[cfg(windows)]
+        command: std::env::var_os("COMSPEC")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| PathBuf::from("cmd.exe")),
+        #[cfg(not(windows))]
         args: Vec::new(),
+        #[cfg(windows)]
+        args: vec!["/D".into(), "/Q".into()],
         env: Default::default(),
         cwd: None,
         #[cfg(windows)]

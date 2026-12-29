@@ -180,12 +180,14 @@ fn identical_retry_is_one_message_and_a_reused_key_must_match() {
 fn torn_tail_is_repaired_without_hiding_later_entries() {
     let (_d, s) = space();
     s.append(draft("a", Kind::Post, "complete")).unwrap();
+    let complete_bytes = fs::read(s.log()).unwrap();
     let mut f = OpenOptions::new().append(true).open(s.log()).unwrap();
     f.write_all(br#"{"seq":2,"at":1,"from":"a","name":"a","kind":"po"#)
         .unwrap();
     assert_eq!(s.all().unwrap().len(), 1, "torn line is ignored");
     let next = s.append(draft("b", Kind::Post, "after crash")).unwrap();
     assert_eq!(next.entry.seq, 2);
+    assert!(fs::read(s.log()).unwrap().starts_with(&complete_bytes));
     assert_eq!(
         fs::read_to_string(s.log()).unwrap().lines().count(),
         2,

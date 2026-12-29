@@ -1580,42 +1580,67 @@ mod tests {
         app.group_chat_paste_image(draft_a, "image/png", b"not png".to_vec());
         assert_eq!(app.group_chat_mut().unwrap().draft.value(), "");
 
-        app.group_chat_paste_image(draft_a, "image/png", png.clone());
-        let path = app.group_chat_mut().unwrap().draft.value().to_owned();
-        assert!(
-            path.starts_with('/') && path.ends_with(".png") && !path.contains(char::is_whitespace)
-        );
-        assert_eq!(std::fs::read(&path).unwrap(), png);
+        #[cfg(not(unix))]
+        {
+            // Native Windows has no safe shared-image staging implementation.
+            // A valid PNG is explicitly rejected without creating a message.
+            app.group_chat_paste_image(draft_a, "image/png", png.clone());
+            let chat = app.group_chat_mut().unwrap();
+            assert!(chat.draft.value().is_empty());
+            assert!(chat
+                .error
+                .as_deref()
+                .is_some_and(|error| error.contains("Could not save pasted image")));
+            assert!(Space::open(&root, a).unwrap().all().unwrap().is_empty());
 
-        // Another Group's draft never receives A's authorization.
-        app.open_group_chat(b);
-        app.group_chat_paste_image(draft_a, "image/png", png.clone());
-        assert_eq!(app.group_chat_mut().unwrap().draft.value(), "");
-        assert!(app.session.status.contains("draft changed"));
-        app.open_group_chat(a);
+            // Draft authorization is still enforced on unsupported platforms.
+            app.open_group_chat(b);
+            app.group_chat_paste_image(draft_a, "image/png", png);
+            assert!(app.group_chat_mut().unwrap().draft.value().is_empty());
+            assert!(app.session.status.contains("draft changed"));
+            assert!(Space::open(&root, b).unwrap().all().unwrap().is_empty());
+        }
+        #[cfg(unix)]
+        {
+            app.group_chat_paste_image(draft_a, "image/png", png.clone());
+            let path = app.group_chat_mut().unwrap().draft.value().to_owned();
+            assert!(
+                path.starts_with('/')
+                    && path.ends_with(".png")
+                    && !path.contains(char::is_whitespace)
+            );
+            assert_eq!(std::fs::read(&path).unwrap(), png);
 
-        // Sending replaces the draft id: the old authorization is stale.
-        app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
-        assert_ne!(app.group_chat_draft_id(), Some(draft_a));
-        app.group_chat_paste_image(draft_a, "image/png", png.clone());
-        assert_eq!(app.group_chat_mut().unwrap().draft.value(), "");
-        let sent = Space::open(&root, a).unwrap().all().unwrap();
-        assert_eq!(sent.len(), 1);
-        assert_eq!(sent[0].text, path);
-        std::fs::remove_file(path).unwrap();
-        // A path pasted in the middle of unspaced text must remain readable.
-        app.group_chat_paste("前后");
-        app.group_chat_mut().unwrap().set_cursor(1, false);
-        let draft_id = app.group_chat_draft_id().unwrap();
-        app.group_chat_paste_image(draft_id, "image/png", png.clone());
-        let draft = app.group_chat_mut().unwrap().draft.value().to_owned();
-        let path = draft
-            .strip_prefix("前 ")
-            .unwrap()
-            .strip_suffix(" 后")
-            .unwrap();
-        assert_eq!(std::fs::read(path).unwrap(), png);
-        std::fs::remove_file(path).unwrap();
+            // Another Group's draft never receives A's authorization.
+            app.open_group_chat(b);
+            app.group_chat_paste_image(draft_a, "image/png", png.clone());
+            assert_eq!(app.group_chat_mut().unwrap().draft.value(), "");
+            assert!(app.session.status.contains("draft changed"));
+            app.open_group_chat(a);
+
+            // Sending replaces the draft id: the old authorization is stale.
+            app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+            assert_ne!(app.group_chat_draft_id(), Some(draft_a));
+            app.group_chat_paste_image(draft_a, "image/png", png.clone());
+            assert_eq!(app.group_chat_mut().unwrap().draft.value(), "");
+            let sent = Space::open(&root, a).unwrap().all().unwrap();
+            assert_eq!(sent.len(), 1);
+            assert_eq!(sent[0].text, path);
+            std::fs::remove_file(path).unwrap();
+            // A path pasted in the middle of unspaced text must remain readable.
+            app.group_chat_paste("前后");
+            app.group_chat_mut().unwrap().set_cursor(1, false);
+            let draft_id = app.group_chat_draft_id().unwrap();
+            app.group_chat_paste_image(draft_id, "image/png", png.clone());
+            let draft = app.group_chat_mut().unwrap().draft.value().to_owned();
+            let path = draft
+                .strip_prefix("前 ")
+                .unwrap()
+                .strip_suffix(" 后")
+                .unwrap();
+            assert_eq!(std::fs::read(path).unwrap(), png);
+            std::fs::remove_file(path).unwrap();
+        }
     }
     #[tokio::test]
     #[ignore = "needs an isolated X11 display (xvfb-run); writes a synthetic image to its clipboard"]

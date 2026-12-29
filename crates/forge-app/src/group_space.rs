@@ -440,10 +440,9 @@ impl Space {
         if len == 0 || self.byte_at(len - 1)? == Some(b'\n') {
             return Ok(());
         }
-        let mut file = OpenOptions::new()
-            .read(true)
-            .append(true)
-            .open(self.log())?;
+        // Windows append-only access lacks the write permission needed by
+        // set_len. The existing Group writer lock protects this repair.
+        let mut file = OpenOptions::new().read(true).write(true).open(self.log())?;
         let (start, data) = Self::record_before(&mut file, len)?;
         match serde_json::from_slice::<Entry>(&data) {
             Ok(e) => {
@@ -454,6 +453,7 @@ impl Space {
                     previous.checked_add(1) == Some(e.seq),
                     "valid but out-of-order final Group record; inspect the log before writing"
                 );
+                file.seek(SeekFrom::End(0))?;
                 file.write_all(b"\n")?;
             }
             Err(_) => file.set_len(start)?,

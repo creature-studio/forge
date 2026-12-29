@@ -17,6 +17,9 @@ fn git(root: &Path, args: &[&str]) -> Vec<u8> {
 fn fixture(text: &str) -> (tempfile::TempDir, PathBuf) {
     let dir = tempfile::tempdir().unwrap();
     git(dir.path(), &["init", "-q"]);
+    // These fixtures assert exact LF bytes across staging and discard; do not
+    // let the machine's Git for Windows checkout defaults rewrite them.
+    git(dir.path(), &["config", "core.autocrlf", "false"]);
     let path = dir.path().join("sample.md");
     std::fs::write(&path, text).unwrap();
     git(dir.path(), &["add", "sample.md"]);

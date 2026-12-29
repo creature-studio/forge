@@ -261,7 +261,9 @@ mod tests {
 
     #[test]
     fn inline_append_is_composed_without_overriding_or_duplicate_flags() {
-        let discovery = discovery(Path::new("/test/session/context.md")).unwrap();
+        let root = tempfile::tempdir().unwrap();
+        let context = root.path().join("context.md");
+        let discovery = discovery(&context).unwrap();
         let mut args = vec![
             "--model".into(),
             "custom".into(),

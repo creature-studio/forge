@@ -12,6 +12,7 @@ pub struct TextDocument {
     pub path: PathBuf,
     pub text: String,
     root: PathBuf,
+    source_path: PathBuf, // selected path, independently revalidated before writing
     target: PathBuf,
     original: Vec<u8>,
     new_file: bool,
@@ -29,6 +30,54 @@ fn target(root: &Path, path: &Path) -> Result<PathBuf> {
     Ok(resolved)
 }
 
+// The canonical paths below are for containment and write-target checks.
+// Keep the public document path in the workspace's visible spelling so that
+// the file tree, tabs, watcher notifications and editor use one identity.
+// On Windows a short-name or ordinary workspace root can resolve to a
+// different, verbatim long path; a canonical storage path is not a UI key.
+fn presentation_path(root: &Path, canonical_root: &Path, checked: &Path) -> Result<PathBuf> {
+    let relative = checked
+        .strip_prefix(canonical_root)
+        .context("Document escaped its workspace")?;
+    if root.is_absolute()
+        && !root
+            .components()
+            .any(|c| matches!(c, std::path::Component::ParentDir))
+    {
+        Ok(root.join(relative))
+    } else {
+        Ok(checked.to_owned())
+    }
+}
+
+// Normal files use the resolved filename (including Windows long-name/case
+// spelling). Keep a final symlink's identity instead of adopting its target,
+// so a later save still detects a redirected link.
+fn identity_path<'a>(checked: &'a Path, target: &'a Path) -> Result<&'a Path> {
+    Ok(if fs::symlink_metadata(checked)?.file_type().is_symlink() {
+        checked
+    } else {
+        target
+    })
+}
+
+/// Resolve a caller's alternate spelling to the editor's visible workspace
+/// path, without opening or creating a buffer. Containment is checked first.
+pub fn editor_path(root: &Path, path: &Path) -> Result<PathBuf> {
+    let canonical_root = root.canonicalize()?;
+    let checked = super::workspace::checked_path(&canonical_root, path)?;
+    let identity = match fs::symlink_metadata(&checked) {
+        Ok(meta) if meta.is_file() || meta.file_type().is_symlink() => {
+            let resolved = target(&canonical_root, &checked)?;
+            return presentation_path(root, &canonical_root, identity_path(&checked, &resolved)?);
+        }
+        Ok(_) => &checked,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => &checked,
+        Err(error) => return Err(error.into()),
+    };
+    presentation_path(root, &canonical_root, identity)
+}
+
 fn read_text_bytes(path: &Path) -> Result<Vec<u8>> {
     let mut bytes = Vec::new();
     fs::File::open(path)?
@@ -41,9 +90,12 @@ fn read_text_bytes(path: &Path) -> Result<Vec<u8>> {
 }
 
 pub fn load(root: &Path, path: &Path) -> Result<TextDocument> {
+    let visible_root = root;
     let root = root.canonicalize()?;
-    let path = super::workspace::checked_path(&root, path)?;
-    let target = target(&root, &path)?;
+    let checked = super::workspace::checked_path(&root, path)?;
+    let target = target(&root, &checked)?;
+    let path = presentation_path(visible_root, &root, identity_path(&checked, &target)?)?;
+    let source_path = presentation_path(visible_root, &root, &checked)?;
     let original = read_text_bytes(&target)?;
     if original.contains(&0) {
         bail!("Binary files cannot be edited as text");
@@ -60,6 +112,7 @@ pub fn load(root: &Path, path: &Path) -> Result<TextDocument> {
         path,
         text,
         root,
+        source_path,
         target,
         original,
         new_file: false,
@@ -80,9 +133,12 @@ impl TextDocument {
 
 /// An unnamed draft has no writable target until the user chooses a path.
 pub fn untitled_document(root: &Path) -> Result<TextDocument> {
+    let visible_root = root;
     let root = root.canonicalize()?;
+    let path = presentation_path(visible_root, &root, &root.join("Untitled-1"))?;
     Ok(TextDocument {
-        path: root.join("Untitled-1"),
+        source_path: path.clone(),
+        path,
         target: root.clone(),
         root,
         text: String::new(),
@@ -95,18 +151,21 @@ pub fn untitled_document(root: &Path) -> Result<TextDocument> {
 
 /// Prepare a draft without creating anything until the first explicit save.
 pub fn new_document(root: &Path, path: &Path) -> Result<TextDocument> {
+    let visible_root = root;
     let root = root.canonicalize()?;
-    let path = super::workspace::checked_path(&root, path)?;
-    let parent = path.parent().context("File has no parent")?;
+    let checked = super::workspace::checked_path(&root, path)?;
+    let parent = checked.parent().context("File has no parent")?;
     anyhow::ensure!(parent.is_dir(), "Parent directory does not exist");
-    match fs::symlink_metadata(&path) {
+    match fs::symlink_metadata(&checked) {
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
         Err(error) => return Err(error.into()),
         Ok(_) => bail!("File already exists; reopen it before editing"),
     }
+    let path = presentation_path(visible_root, &root, &checked)?;
     Ok(TextDocument {
         root,
-        target: path.clone(),
+        source_path: path.clone(),
+        target: checked,
         path,
         text: String::new(),
         original: Vec::new(),
@@ -130,7 +189,7 @@ pub fn save(mut document: TextDocument, text: String) -> Result<TextDocument> {
         bail!("Text exceeds the editor's 2 MiB limit");
     }
     if document.new_file {
-        let path = super::workspace::checked_path(&document.root, &document.path)?;
+        let path = super::workspace::checked_path(&document.root, &document.source_path)?;
         anyhow::ensure!(
             path == document.target,
             "File target changed on disk. Draft retained"
@@ -140,7 +199,7 @@ pub fn save(mut document: TextDocument, text: String) -> Result<TextDocument> {
         temp.write_all(&bytes)?;
         temp.as_file().sync_all()?;
         anyhow::ensure!(
-            super::workspace::checked_path(&document.root, &document.path)? == path,
+            super::workspace::checked_path(&document.root, &document.source_path)? == path,
             "File target changed on disk during save. Draft retained"
         );
         temp.persist_noclobber(&path)
@@ -151,7 +210,7 @@ pub fn save(mut document: TextDocument, text: String) -> Result<TextDocument> {
         document.new_file = false;
         return Ok(document);
     }
-    if target(&document.root, &document.path)? != document.target {
+    if target(&document.root, &document.source_path)? != document.target {
         bail!("File target changed on disk. Draft retained; reopen the file before saving");
     }
     let previous = read_text_bytes(&document.target)?;
@@ -165,7 +224,7 @@ pub fn save(mut document: TextDocument, text: String) -> Result<TextDocument> {
     temp.as_file().set_permissions(permissions)?;
     temp.as_file().sync_all()?;
     // Recheck after writing the temporary file before replacing the original.
-    if target(&document.root, &document.path)? != document.target
+    if target(&document.root, &document.source_path)? != document.target
         || read_text_bytes(&document.target)? != document.original
     {
         bail!("File changed on disk during save. Draft retained");
@@ -179,6 +238,30 @@ pub fn save(mut document: TextDocument, text: String) -> Result<TextDocument> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn document_identity_uses_visible_root_and_keeps_validated_write_target() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let canonical_root = root.canonicalize().unwrap();
+        let ordinary = root.join("editor.txt");
+        fs::write(&ordinary, "before").unwrap();
+        let alias = ordinary.canonicalize().unwrap();
+        let doc = load(root, &alias).unwrap();
+        assert_eq!(doc.path, ordinary);
+        assert_eq!(editor_path(root, &alias).unwrap(), ordinary);
+        let doc = save(doc, "after".into()).unwrap();
+        assert_eq!(doc.path, ordinary);
+        assert_eq!(load(root, &alias).unwrap().text, "after");
+        let draft_path = root.join("new.txt");
+        let draft = new_document(root, &canonical_root.join("new.txt")).unwrap();
+        assert_eq!(draft.path, draft_path);
+        assert!(!draft_path.exists());
+        let saved = save(draft, "new".into()).unwrap();
+        assert_eq!(saved.path, draft_path);
+        assert_eq!(fs::read_to_string(&draft_path).unwrap(), "new");
+        assert!(editor_path(root, &canonical_root.join(".git").join("config")).is_err());
+    }
 
     #[test]
     fn new_document_is_deferred_and_saves_without_overwriting() {

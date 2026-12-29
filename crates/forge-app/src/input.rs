@@ -5075,7 +5075,18 @@ changed
         std::fs::write(&file, "fn main() {}").unwrap();
         let mut app = create_workspace_at(ColorMode::Ansi16, dir.path().to_path_buf());
         app.config.terminal = forge_config::TerminalConfig::default();
-        app.shell_profiles = None;
+        // Use an isolated non-login shell so host startup files cannot inject
+        // their own terminal metadata or change the launch directory.
+        app.config.terminal.default_profile = Some("fixture-shell".into());
+        app.shell_profiles = Some(vec![embedded_terminal::shell::ShellProfile {
+            id: "fixture-shell".into(),
+            name: "Fixture shell".into(),
+            is_agent: false,
+            command: std::path::PathBuf::from("/bin/bash"),
+            args: vec!["--noprofile".into(), "--norc".into(), "-i".into()],
+            env: Default::default(),
+            cwd: None,
+        }]);
         let root = app.files.root().to_path_buf();
         let selection = app.files.selected;
         app.open_terminal_here(&file);
@@ -5083,15 +5094,26 @@ changed
         assert_eq!(app.files.selected, selection);
         assert!(app.preview_state.preview.is_none());
         let term = app.terminals.active.as_mut().expect("new PTY");
-        term.paste(r#"printf '\033]2;%s\007' "$PWD""#).unwrap();
+        // Report the actual shell cwd via the same OSC 7 metadata used by
+        // real terminals, not a title which a prompt may immediately replace.
+        term.paste(
+            r#"cwd=${PWD//%/%25}; cwd=${cwd// /%20}; cwd=${cwd//\?/%3F}; cwd=${cwd//#/%23}; printf '\033]7;file://localhost%s\007' "$cwd""#,
+        )
+        .unwrap();
         term.send(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE))
             .unwrap();
+        let expected = child.canonicalize().unwrap();
         let deadline = Instant::now() + Duration::from_secs(10);
-        while term.display_title() != child.to_string_lossy() {
+        loop {
+            let reported = term.reported_cwd().and_then(|p| p.canonicalize().ok());
+            if reported.as_ref() == Some(&expected) {
+                break;
+            }
             assert!(
                 Instant::now() < deadline,
-                "PTY cwd title: {}",
-                term.display_title()
+                "PTY cwd report: {:?}; expected {:?}",
+                reported,
+                expected
             );
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
