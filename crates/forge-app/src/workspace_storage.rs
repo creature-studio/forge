@@ -915,7 +915,7 @@ mod tests {
             "initial-cwd.txt" | "restored-cwd.txt"
         ));
         let actual = std::env::current_dir().expect("child working directory");
-        eprintln!("fixture started in {actual:?}");
+        // Publish the proof before writing anything to the PTY console.
         let mut marker = OpenOptions::new()
             .create_new(true)
             .write(true)
@@ -942,7 +942,7 @@ mod tests {
                 name: "Fixture shell".into(),
                 is_agent: false,
                 command: std::env::current_exe().unwrap(),
-                args: ["--exact", CWD_PROBE_TEST, "--nocapture"]
+                args: ["--exact", CWD_PROBE_TEST, "--nocapture", "--quiet"]
                     .into_iter()
                     .map(str::to_owned)
                     .collect(),
