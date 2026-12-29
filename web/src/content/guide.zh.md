@@ -29,7 +29,7 @@ irm https://forge.runs-on.dev/install.txt | iex
 
 ```bash
 FORGE_INSTALL_DIR="$HOME/bin" sh install.sh
-FORGE_VERSION=v0.8.0 sh install.sh  # 仅在该版本的发布包已上线后执行
+FORGE_VERSION=v0.8.1 sh install.sh  # 仅在该版本的发布包已上线后执行
 ```
 
 上述环境变量也可以与在线安装脚本组合使用；已有本地脚本时从项目根目录执行。安装后，在仓库或普通文件夹中启动：
@@ -355,7 +355,7 @@ forge group show 12
 
 **区分证据与完成。** 目标卡片可以区分提醒入队、实际通过 catchup 取到该条目标、以及明确关联的回复。三者都不代表任务完成；仍要回到 Git 检查真实改动并运行测试。
 
-**边界。** 自动安全提醒依赖更新的 Unix 持久运行时（Linux、WSL、macOS）及可识别的输入区，原生 Windows 唤醒尚未验证。某些 CLI 的沙箱可能要求授权，Forge 不会绕过它。忙碌、输入草稿或不确定状态不会被强行覆盖。可手动 catchup。Group 不授予额外权限、不锁文件，不保证 Agent 理解正确或无重复工作。升级前若旧 Runtime 仍有活跃会话，先保存退出，再手动重启。
+**边界。** v0.8.1 修复 Windows Group 文件锁、日志残尾恢复和编辑器路径识别。Group 图片暂存仍需要兼容的 Unix 环境（包括 WSL），原生 Windows 暂不支持。自动安全提醒依赖更新的 Unix 持久运行时（Linux、WSL、macOS）及可识别的输入区，原生 Windows 唤醒尚未验证。某些 CLI 的沙箱可能要求授权，Forge 不会绕过它。忙碌、输入草稿或不确定状态不会被强行覆盖。可手动 catchup。Group 不授予额外权限、不锁文件，不保证 Agent 理解正确或无重复工作。升级前若旧 Runtime 仍有活跃会话，先保存退出，再手动重启。
 
 完整[小组协作指南（英文）](https://github.com/creature-studio/forge/blob/master/docs/group-collaboration.md)列出了 CLI、协调流程、历史与当前测试证据，并明确区分真实运行时的模拟 Agent 测试与有限真实模型试验。
 

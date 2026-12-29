@@ -59,7 +59,7 @@ On **Linux, WSL and macOS**, **F9 → Keep sessions in background** selects whic
 
 Choose **+ Agent** for a CLI already installed on your PATH, such as Codex, Claude Code, OpenCode, Gemini CLI or Droid. Add other commands through **+ Agent → Add custom Agent**. Forge doesn't bundle the models or sign in for you. Group related sessions in the sidebar and use **Review changes** to see what changed across the repository; that view doesn't assign each diff to a particular agent.
 
-### Coordinate independent agents in a Group (v0.8.0)
+### Coordinate independent agents in a Group (introduced in v0.8.0)
 
 **Group** is a shared conversation for you and the coding agents you already run, not a new model provider or an additional orchestration framework. On an updated Unix runtime (Linux, WSL or macOS), create a Group and right-click its name to choose **New agent in group** for each installed compatible CLI. Click the Group name to open the chat. Each member keeps its own native CLI session and account; selected notes and requests go into the Group log instead of copying entire private conversations.
 
@@ -71,7 +71,9 @@ Choose **+ Agent** for a CLI already installed on your PATH, such as Codex, Clau
 
 *Captured from a running Forge v0.8.0 in Windows Terminal / WSL, with a manual fixture handoff between two deterministic simulated Agents in an isolated workspace. This demonstrates actual Group messages, not automatic wake or model performance.
 
-[See the member picker](web/public/assets/current/group-mention.webp) · [See the image-reference composer](web/public/assets/current/group-image.webp) · [Editor find](web/public/assets/current/editor-find.webp).*
+[See the member picker](web/public/assets/current/group-mention.webp) · [See the image-reference composer](web/public/assets/current/group-image.webp) · [Editor find](web/public/assets/current/editor-find.webp).
+
+**Windows compatibility:** v0.8.1 fixes Group registry locking, torn-log recovery and editor path identity. Group image staging remains available in compatible Unix environments (including WSL), not native Windows.
 
 Group does not force a permanent leader, allocate model accounts, bypass native CLI permissions, guarantee that agents avoid overlapping work, or transfer private terminal history. Automatic wake delivery is Unix-only and depends on a recognized safe composer and updated runtime; native Windows wake behavior is unverified. If a member is not woken automatically, it can read the shared log via catchup. See [the Group collaboration guide](docs/group-collaboration.md) for precise behavior, `@all` coordination, evidence and limitations. The older v0.7.2 download has no Group chat; check `forge --version` and [release availability](https://github.com/creature-studio/forge/releases) before trying the v0.8.0 workflow.
 

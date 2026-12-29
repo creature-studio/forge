@@ -1,5 +1,13 @@
 # Changelog
 
+## [0.8.1] - 2026-12-29
+
+### Fixed
+- Windows Group registry initialization now uses the already-locked file handle, avoiding sharing violations.
+- Recover torn Group log tails using a writable handle, preserving complete messages.
+- Editor file identity and save targets handle equivalent native Windows paths without losing the original spelling or bypassing symlink/conflict checks.
+- Expanded native Windows regression coverage for workspace restoration, path selection, Group persistence and image composer recognition. Native Windows Group image staging remains unsupported; compatible Unix systems (including WSL) retain the existing behavior.
+
 ## [0.8.0] - 2026-12-29
 
 ### Added

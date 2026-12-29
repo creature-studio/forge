@@ -6,7 +6,7 @@ leader or another Group type. Click the existing sidebar Group name to open
 its chat. Chat and Agent CLI collaboration share the existing Context binding
 and guarded runtime notification path.
 
-Version: v0.8.0. Group chat is not in the older
+Version: introduced in v0.8.0; v0.8.1 fixes Group registry locking and torn-log recovery on Windows. Group chat is not in the older
 v0.7.2 download. Check the published GitHub release and `forge --version`
 before trying this guide; an existing running instance retains its own code.
 Mechanics are covered by real runtime/PTY tests with mock Agents. Separate
@@ -86,7 +86,7 @@ the panel identifies the shared context.
   existing process/session separate. Chat owns the keyboard, paste and cursor
   below existing modal precedence; merely opening chat parks the terminal
   instead of stopping it, and registry changes do not transfer a draft to a PTY.
-- Pasting an image (Ctrl+V with an image on the system clipboard, or an
+- On compatible Unix systems (including WSL), pasting an image (Ctrl+V with an image on the system clipboard, or an
   OSC 5522 paste from the outer terminal) saves it as a PNG/JPEG up to 4 MiB
   and displays an `[Image #n]` label in the draft; the actual text retains its
   absolute path so the recipient can read it. Nothing is sent until you send. Files live in a mode-0700 `forge-group-images-<uid>` directory under
@@ -94,7 +94,7 @@ the panel identifies the shared context.
   same-user Agents on the node can read the path later. Binary data is never
   sent to an Agent. An outer paste is bound to the exact visible draft: a
   different Group, a sent draft, any key or click, or an 8 second delay
-  discards it. Text paste is unchanged.
+  discards it. Text paste is unchanged. Native Windows Group image staging is not supported.
 
 Ordinary notes can be stored offline. An addressed send needs a successful
 current membership lookup; a goal needs at least one live member. Lookup or
