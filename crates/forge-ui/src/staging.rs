@@ -1470,6 +1470,8 @@ fn fit_scm_folder_label(name: &str, max: usize) -> String {
     format!("{prefix}{tail}")
 }
 
+// Ten independent rendering inputs mirror the adjacent row renderers.
+#[allow(clippy::too_many_arguments)]
 fn folder_item(
     theme: &Theme,
     name: &str,
@@ -1671,7 +1673,6 @@ fn truncate_end(name: &str, max: usize) -> String {
 }
 
 /// Prefer keeping the filename: `…/crates/foo.rs` when the path is too wide.
-#[allow(dead_code)]
 fn truncate_left(path: &str, max: usize) -> String {
     if path.width() <= max {
         return path.to_string();
@@ -1724,7 +1725,6 @@ pub fn scm_index_at(
 }
 
 /// Legacy collapsed strip (unused — bottom strip removed). Kept for API.
-#[allow(dead_code)]
 pub fn draw_git_strip(
     frame: &mut Frame<'_>,
     area: Rect,
@@ -1758,14 +1758,12 @@ pub fn draw_git_strip(
             &format!("U{unstaged}"),
             theme.badge_fg,
             theme.badge_bg,
-            theme.chrome_bg,
         ));
         spans.push(Span::styled(" ", chrome(theme)));
         spans.extend(pill_spans(
             &format!("S{staged}"),
             theme.branch_fg,
             theme.branch_bg,
-            theme.chrome_bg,
         ));
     } else {
         spans.push(Span::styled(

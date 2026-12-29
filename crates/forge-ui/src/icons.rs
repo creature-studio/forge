@@ -311,8 +311,8 @@ fn nerd_file_for_name(name: &str) -> &'static str {
 }
 
 /// True if `s` contains a Private Use Area codepoint (Nerd Font range heuristic).
-#[allow(dead_code)]
-pub fn contains_private_use(s: &str) -> bool {
+#[cfg(test)]
+fn contains_private_use(s: &str) -> bool {
     s.chars().any(|c| {
         let u = c as u32;
         (0xE000..=0xF8FF).contains(&u)

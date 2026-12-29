@@ -6,7 +6,10 @@ use std::path::{Component, Path, PathBuf};
 use anyhow::{bail, Context, Result};
 
 mod search;
-pub use search::{search, search_stream, search_stream_with_matcher, search_stream_with_overlays, ContentContext, ContentMatcher, FileIndex};
+pub use search::{
+    search, search_stream, search_stream_with_matcher, search_stream_with_overlays, ContentContext,
+    ContentMatcher, FileIndex,
+};
 
 #[derive(Clone, Debug)]
 pub struct SearchHit {

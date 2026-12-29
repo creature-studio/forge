@@ -3,8 +3,8 @@
     "slug": "compare/lazygit",
     "title": "Lazygit Alternative for Files and Git | Forge TUI",
     "description": "Looking for a Lazygit alternative with a file tree, code search and embedded terminal? Compare workflows and choose a Git TUI for your project.",
-    "image": "git-diff.webp",
-    "alt": "Side-by-side diff in Forge Git panel",
+    "image": "/assets/current/source-control.webp",
+    "alt": "Forge Git review with changed files and selected full-file diff",
     "lead": "Forge TUI is a Lazygit alternative for developers who need file navigation and code review alongside Git operations. Lazygit is a dedicated terminal Git UI; Forge brings a repository file tree, previews, search and shell tabs into the same workspace.",
     "sections": [
       [
@@ -35,8 +35,8 @@
     "slug": "compare/yazi",
     "title": "Yazi Alternative for Git-Focused Workflows | Forge TUI",
     "description": "Compare Yazi and Forge TUI for file browsing, previews, mouse support and Git review. Choose a terminal file manager for your workflow.",
-    "image": "files.webp",
-    "alt": "Forge file tree with syntax-highlighted code preview",
+    "image": "/assets/current/workspace.webp",
+    "alt": "Forge Files desktop with project tree and selected source file",
     "lead": "If you are looking for a Yazi alternative because you spend most of your time reviewing code changes, Forge TUI offers a repository-focused workspace with file navigation, Git diffs, search and embedded terminals. Yazi remains a capable general-purpose terminal file manager.",
     "sections": [
       [
@@ -67,8 +67,8 @@
     "slug": "use-cases/codex",
     "title": "A Terminal Workspace for Codex CLI | Forge TUI",
     "description": "Run Codex CLI in a terminal while browsing files, searching code and reviewing Git diffs in Forge TUI.",
-    "image": "terminal.webp",
-    "alt": "Forge embedded terminal alongside project files",
+    "image": "/assets/current/sessions.webp",
+    "alt": "Forge Agent desktop with a local project shell (not an AI response)",
     "lead": "A coding agent can modify many files during a session. Forge provides a separate file and Git view alongside an embedded terminal for manual inspection.",
     "sections": [
       [
@@ -95,8 +95,8 @@
     "slug": "use-cases/claude-code",
     "title": "A Terminal Workspace for Claude Code | Forge TUI",
     "description": "Use Claude Code in a Forge TUI shell alongside a project tree, code search and Git diffs for manual review.",
-    "image": "terminal.webp",
-    "alt": "Forge terminal tab alongside a project workspace",
+    "image": "/assets/current/sessions.webp",
+    "alt": "Forge Agent desktop with a local project shell (not an AI response)",
     "lead": "Claude Code runs in a terminal; Forge provides surrounding project navigation and Git review, keeping the agent session and your own inspection distinct.",
     "sections": [
       [
@@ -123,8 +123,8 @@
     "slug": "features/git",
     "title": "Terminal Git Client for Windows, Linux and macOS | Forge TUI",
     "description": "Use Forge as a terminal Git client with visual diffs, staging, commit history and file navigation. Native Windows x64, Linux and macOS builds.",
-    "image": "git-stage.webp",
-    "alt": "Forge Git staging interface",
+    "image": "/assets/current/source-control.webp",
+    "alt": "Forge Git review with changed files and selected full-file diff",
     "lead": "Forge is an open-source terminal Git client that combines visual diffs and staging with the project file tree, search and embedded shells. Native Windows x64 packages are available, so Windows users do not need WSL to run Forge.",
     "sections": [
       [
@@ -159,8 +159,8 @@
     "slug": "features/file-manager",
     "title": "Terminal File Manager with Mouse Support and Git | Forge TUI",
     "description": "A terminal file manager with mouse support, Git integration, code previews and content search. Browse repositories on Windows, Linux and macOS.",
-    "image": "files.webp",
-    "alt": "Forge directory tree and code preview",
+    "image": "/assets/current/workspace.webp",
+    "alt": "Forge Files desktop with project tree and selected source file",
     "lead": "Forge TUI is a terminal file manager with mouse support and Git integration for developers working inside source repositories. Its project tree, code preview, search and Git panel share a single workspace.",
     "sections": [
       [
@@ -191,8 +191,8 @@
     "slug": "features/terminal",
     "title": "Integrated Terminal for a Git and File Workspace | Forge TUI",
     "description": "Run interactive CLI tools and shells in Forge TUI while keeping your project tree, code search and Git review nearby.",
-    "image": "terminal.webp",
-    "alt": "Forge terminal panel with shell tabs",
+    "image": "/assets/current/sessions.webp",
+    "alt": "Forge Agent desktop with a local project shell (not an AI response)",
     "lead": "Forge embeds interactive terminal sessions inside the same TUI as file navigation and Git review. It is useful for running project commands while inspecting code.",
     "sections": [
       [
@@ -214,5 +214,53 @@
     ],
     "source": "",
     "sourceLabel": ""
+  },
+  {
+    "slug": "features/group-collaboration",
+    "title": "Group Chat for Codex, Claude Code and Coding Agents | Forge TUI",
+    "description": "Coordinate independent coding CLI sessions with shared group messages, @mentions, bounded context and guarded reminders in Forge. No mandatory leader or new model account.",
+    "image": "/assets/current/group-collaboration.webp",
+    "alt": "Real Forge Group chat in Windows Terminal / WSL: manual fixture handoff between two deterministic demo agents (no live model or automatic wake test)",
+    "lead": "Forge TUI v0.8.0 introduces Group collaboration: a local shared conversation for you and independent coding agents already installed on your machine, such as Codex, Claude Code, OpenCode or Droid. It is designed to reduce manual copying between terminal sessions, not to replace the providers' CLIs or guarantee that models collaborate perfectly.",
+    "sections": [
+      [
+        "How does Group differ from a terminal session manager?",
+        "A terminal session manager lets you switch between processes. A Forge Group also gives its bound sessions a shared, Context-scoped log they can explicitly read, search and write. Private terminal histories stay separate. There is no mandatory leader; a separate experimental Orchestrator supports task delegation when you want it."
+      ],
+      [
+        "How can two coding agents work on one task?",
+        "In an updated Forge workspace, open Agent, create or select a Group and right-click its name to launch a New agent in group for each compatible CLI. Click its name to open chat. For example, ask an investigator to identify the failing test, then ask a second member to review the finding or implement a fix using the explicit reference. Compare the resulting Git diff and run tests yourself. This is a suggested workflow, not a recorded autonomous outcome."
+      ],
+      [
+        "What does an agent actually receive?",
+        "An explicit directed request can trigger a guarded reminder when the member has an eligible, safe idle composer. Members discover peers with forge group status, fetch unread entries using forge group catchup and address another member using forge group send. They can read particular messages or references on demand. A quiet note does not wake the Group."
+      ],
+      [
+        "Is a queued reminder the same as a completed task?",
+        "No. A Group Goal can distinguish when a reminder was queued, when its exact message was fetched, and when a linked reply exists. None proves work was accepted or completed. Forge does not grant tool permissions or lock source files. Wait for actual evidence before staging changes."
+      ],
+      [
+        "Which versions and environments support it?",
+        "Group chat is a v0.8.0 feature, not in the older v0.7.2 download. Check published releases first. Automatic reminders require a compatible updated Unix runtime (Linux, WSL or macOS); Windows native wake is not verified. CLI authentication, approval and model behaviour stay native. Busy, draft-bearing or unknown composers are left alone; when automatic wake is unavailable, catchup remains an explicit read path."
+      ],
+      [
+        "Where is the implementation evidence?",
+        "The open Group guide describes the command interface, identity and delivery boundaries, real runtime and PTY tests with mock agents, and limited opt-in real model trials. It separates directly observed behavior from limitations and never claims that every model will behave the same way."
+      ]
+    ],
+    "source": "https://github.com/creature-studio/forge/blob/master/docs/group-collaboration.md",
+    "sourceLabel": "Group implementation, command reference and evidence",
+    "screenshots": [
+      {
+        "src": "/assets/current/group-mention.webp",
+        "alt": "Real Forge Group member mention picker in the isolated demo",
+        "caption": "The member picker selects a real bound demo session. Selecting a name does not send the message."
+      },
+      {
+        "src": "/assets/current/group-image.webp",
+        "alt": "Real Forge Group composer with a local reference to a synthetic demonstration image",
+        "caption": "The real fixture composer labels an existing synthetic PNG reference. The sent record retains its local path; this is not a user clipboard or model image-reading test."
+      }
+    ]
   }
 ]

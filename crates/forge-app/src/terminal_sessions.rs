@@ -17,7 +17,9 @@ pub(super) struct SessionGroup {
     pub shared_context: Option<u64>,
 }
 impl SessionGroup {
-    pub(super) fn context_id(&self) -> u64 { self.shared_context.unwrap_or(self.id) }
+    pub(super) fn context_id(&self) -> u64 {
+        self.shared_context.unwrap_or(self.id)
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -147,6 +149,70 @@ impl TerminalSessions {
         self.dormant.entry(Self::root_key(root)).or_insert(group);
     }
 
+    /// Reconcile shared metadata without touching the local live PTY handles.
+    pub(super) fn apply_shared_groups(&mut self, root: &Path, mut group: RestorableGroup) {
+        let root = Self::root_key(root);
+        let mut attached = std::collections::BTreeSet::new();
+        for term in self.inactive.iter_mut().chain(self.active.iter_mut()) {
+            if term.workspace_origin() != Some(root.as_path()) {
+                continue;
+            }
+            let Some(id) = term.persistent_id().map(str::to_owned) else {
+                // Non-persistent live terminals have no runtime identity;
+                // match their local descriptor by exact rank and launch
+                // metadata. Do not also retain a dormant copy on every save.
+                let old = term.recovery_descriptor(false);
+                let matches = |tab: &RestorableTab| {
+                    tab.runtime_id.is_none()
+                        && tab.profile_id == old.profile_id
+                        && tab.initial_cwd == old.initial_cwd
+                        && tab.agent_name == old.agent_name
+                        && tab.label == old.label
+                };
+                let candidate = group
+                    .tabs
+                    .iter()
+                    .position(|tab| matches(tab) && tab.sidebar_rank == old.sidebar_rank)
+                    .or_else(|| {
+                        let matches: Vec<_> = group
+                            .tabs
+                            .iter()
+                            .enumerate()
+                            .filter(|(_, tab)| matches(tab))
+                            .map(|(i, _)| i)
+                            .collect();
+                        (matches.len() == 1).then(|| matches[0])
+                    });
+                if let Some(index) = candidate {
+                    let tab = group.tabs.remove(index);
+                    term.sidebar_group = tab.sidebar_group;
+                    term.context_binding = tab.context_binding;
+                }
+                continue;
+            };
+            attached.insert(id.clone());
+            if let Some(tab) = group
+                .tabs
+                .iter()
+                .find(|t| t.runtime_id.as_deref() == Some(id.as_str()))
+            {
+                term.sidebar_group = tab.sidebar_group.clone();
+                term.context_binding = tab.context_binding;
+            } else {
+                // A failed/conflicting new join retains its original PTY but
+                // must not pretend it belongs to a Group.
+                term.sidebar_group = None;
+                term.context_binding = crate::group_context::Binding::Unbound;
+            }
+        }
+        group.tabs.retain(|t| {
+            t.runtime_id
+                .as_ref()
+                .is_none_or(|id| !attached.contains(id))
+        });
+        self.dormant.insert(root, group);
+    }
+
     pub(super) fn preferred_rank(&self, root: &Path) -> Option<u64> {
         self.dormant
             .get(&Self::root_key(root))
@@ -214,7 +280,11 @@ impl TerminalSessions {
             if !is_agent {
                 continue;
             }
-            if let Some(alias) = tab.session_alias.as_deref().filter(|s| !s.trim().is_empty()) {
+            if let Some(alias) = tab
+                .session_alias
+                .as_deref()
+                .filter(|s| !s.trim().is_empty())
+            {
                 names.push(alias.to_owned());
             } else if let Some(name) = tab.agent_name.as_deref().filter(|s| !s.trim().is_empty()) {
                 names.push(name.to_owned());
@@ -654,7 +724,9 @@ impl TerminalSessions {
             .find(|g| g.id == id)
     }
     pub(super) fn set_group_context(&mut self, root: &Path, id: u64, context: u64) -> bool {
-        let Some(group) = self.group_mut(root, id) else { return false; };
+        let Some(group) = self.group_mut(root, id) else {
+            return false;
+        };
         group.shared_context = (id != context).then_some(context);
         true
     }
@@ -752,8 +824,11 @@ impl TerminalSessions {
             let rank = self.next_rank(root);
             self.get_mut(id).unwrap().sidebar_rank = Some(rank);
         }
-        let context = name.as_deref().and_then(|name| self.group_id(root, name))
-            .and_then(|id| self.group(root, id)).map(|g| g.context_id());
+        let context = name
+            .as_deref()
+            .and_then(|name| self.group_id(root, name))
+            .and_then(|id| self.group(root, id))
+            .map(|g| g.context_id());
         let term = self.get_mut(id).unwrap();
         // Joining an unbound Agent establishes its existing persistent
         // Context identity once. A visual rearrangement is not a rebind.

@@ -12,13 +12,15 @@ const MAX_QUERY_BYTES: usize = 180;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) struct FileMatch {
-    pub line: usize,  // 1-based source line
-    pub start: usize, // UTF-8 byte offsets within the line
+    pub line: usize, // 1-based source line or split row
+    pub column: Option<forge_ui::DiffColumn>,
+    pub start: usize, // source bytes for files, display cells for Diff
     pub end: usize,
 }
 
 #[derive(Default)]
 pub(super) struct FileFindState {
+    pub diff: bool,
     pub open: bool,
     pub(super) bar: find_bar::Geometry,
     pub input_active: bool,
@@ -49,13 +51,16 @@ impl FileFindState {
     }
 
     fn previous(&self) -> usize {
-        self.query.grapheme_indices(true)
+        self.query
+            .grapheme_indices(true)
             .take_while(|(at, _)| *at < self.cursor)
-            .last().map_or(0, |(at, _)| at)
+            .last()
+            .map_or(0, |(at, _)| at)
     }
 
     fn next(&self) -> usize {
-        self.query.grapheme_indices(true)
+        self.query
+            .grapheme_indices(true)
             .find_map(|(at, _)| (at > self.cursor).then_some(at))
             .unwrap_or(self.query.len())
     }
@@ -82,16 +87,24 @@ impl FileFindState {
         let available = MAX_QUERY_BYTES.saturating_sub(self.query.len() - range.len());
         let mut value = String::new();
         for ch in text.chars().filter(|ch| !ch.is_control()) {
-            if value.len() + ch.len_utf8() > available { break; }
+            if value.len() + ch.len_utf8() > available {
+                break;
+            }
             value.push(ch);
         }
-        if value.is_empty() { return false; }
+        if value.is_empty() {
+            return false;
+        }
         self.replace_range(range, &value)
     }
 
     fn delete(&mut self, backward: bool) -> bool {
         let range = self.selection().unwrap_or_else(|| {
-            if backward { self.previous()..self.cursor } else { self.cursor..self.next() }
+            if backward {
+                self.previous()..self.cursor
+            } else {
+                self.cursor..self.next()
+            }
         });
         self.replace_range(range, "")
     }
@@ -166,6 +179,7 @@ fn scan_file(path: &Path, pattern: &regex::Regex) -> Result<FindScan, String> {
                 }
                 matches.push(FileMatch {
                     line: row,
+                    column: None,
                     start: found.start(),
                     end: found.end(),
                 });
@@ -178,7 +192,51 @@ fn scan_file(path: &Path, pattern: &regex::Regex) -> Result<FindScan, String> {
     Ok(FindScan { matches, capped })
 }
 
+fn scan_diff(snapshot: forge_ui::DiffSnapshot, pattern: &regex::Regex) -> FindScan {
+    use unicode_width::UnicodeWidthStr;
+    let mut matches = Vec::new();
+    for (row, column, text) in snapshot.code() {
+        let (mut byte, mut cell) = (0, 0);
+        for found in pattern.find_iter(text) {
+            if matches.len() == MAX_MATCHES {
+                return FindScan {
+                    matches,
+                    capped: true,
+                };
+            }
+            let start = cell + text[byte..found.start()].width();
+            cell = start + found.as_str().width();
+            byte = found.end();
+            matches.push(FileMatch {
+                line: row + 1,
+                column: Some(column),
+                start,
+                end: cell,
+            });
+        }
+    }
+    FindScan {
+        matches,
+        capped: false,
+    }
+}
+
 impl App {
+    pub(super) fn open_diff_find(&mut self) {
+        if self.preview_state.preview_loading
+            || self.preview_state.pending_diff.is_some()
+            || self.preview_state.file_diff.is_none()
+        {
+            self.session.status = "Wait for the diff to load".into();
+            return;
+        }
+        if !self.preview_state.find.diff {
+            self.reset_file_find();
+            self.preview_state.find.diff = true;
+        }
+        self.show_preview_find();
+    }
+
     pub(super) fn open_file_find(&mut self) {
         if !matches!(self.preview_state.preview_mode, PreviewMode::File)
             || self.preview_state.preview_loading
@@ -200,6 +258,10 @@ impl App {
         if self.markdown_available() {
             self.preview_state.markdown_code = true;
         }
+        self.show_preview_find();
+    }
+
+    fn show_preview_find(&mut self) {
         self.preview_state.find.open = true;
         self.focus_find_input();
         self.preview_state.find.select_all();
@@ -230,7 +292,7 @@ impl App {
         find.capped = false;
         find.jump_target = None;
         self.services.jobs.cancel_key("fs:file-find");
-        if find.query.is_empty() || find.path.as_os_str().is_empty() {
+        if find.query.is_empty() || (!find.diff && find.path.as_os_str().is_empty()) {
             return;
         }
         let path = find.path.clone();
@@ -238,7 +300,15 @@ impl App {
         let match_case = find.match_case;
         let whole_word = find.whole_word;
         let regex = find.regex;
-        find.pending = Some(self.services.jobs.spawn(
+        let snapshot = if find.diff {
+            let Some(snapshot) = self.preview_state.diff_snapshot() else {
+                return;
+            };
+            Some(snapshot)
+        } else {
+            None
+        };
+        self.preview_state.find.pending = Some(self.services.jobs.spawn(
             JobPriority::Normal,
             Some("fs:file-find".into()),
             async move {
@@ -247,7 +317,10 @@ impl App {
                 tokio::time::sleep(std::time::Duration::from_millis(140)).await;
                 tokio::task::spawn_blocking(move || {
                     let pattern = compile_pattern(&query, match_case, whole_word, regex)?;
-                    scan_file(&path, &pattern)
+                    match snapshot {
+                        Some(rows) => Ok(scan_diff(rows, &pattern)),
+                        None => scan_file(&path, &pattern),
+                    }
                 })
                 .await
                 .map_err(|e| e.to_string())?
@@ -261,14 +334,18 @@ impl App {
         else {
             return false;
         };
-        if !self.preview_state.find.open {
+        let diff = self.preview_state.find.diff;
+        if !self.preview_state.find.open
+            || diff != matches!(self.preview_state.preview_mode, PreviewMode::Diff)
+        {
             return true;
         }
-        if self
-            .preview_state
-            .preview
-            .as_ref()
-            .is_none_or(|p| p.path != self.preview_state.find.path)
+        if !diff
+            && self
+                .preview_state
+                .preview
+                .as_ref()
+                .is_none_or(|p| p.path != self.preview_state.find.path)
         {
             return true;
         }
@@ -278,7 +355,11 @@ impl App {
                 find.capped = scan.capped;
                 find.matches = scan.matches;
                 if !find.matches.is_empty() {
-                    let here = self.preview_source_line();
+                    let here = if diff {
+                        self.preview_state.presentation.preview_scroll + 1
+                    } else {
+                        self.preview_source_line()
+                    };
                     let index = self
                         .preview_state
                         .find
@@ -325,6 +406,17 @@ impl App {
             return;
         };
         let target_line = target.line;
+        if let Some(column) = target.column {
+            let area = self.layout_state.geometry.preview_inner;
+            self.preview_state.reveal_diff_match(
+                area,
+                target_line - 1,
+                column,
+                target.start,
+                target.end,
+            );
+            return;
+        }
         self.preview_state.find.jump_target = Some(target_line);
         self.advance_file_find_jump();
     }
@@ -410,7 +502,9 @@ impl App {
             self.blur_find_input();
             return;
         }
-        if key.modifiers.contains(KeyModifiers::ALT) { return; }
+        if key.modifiers.contains(KeyModifiers::ALT) {
+            return;
+        }
         let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
         let shift = key.modifiers.contains(KeyModifiers::SHIFT);
         if ctrl && matches!(key.code, KeyCode::Char('c' | 'C' | 'x' | 'X')) {
@@ -418,7 +512,8 @@ impl App {
                 let selected = self.preview_state.find.query[range.clone()].to_owned();
                 self.editing.copy_field_text(selected);
                 if matches!(key.code, KeyCode::Char('x' | 'X'))
-                    && self.preview_state.find.replace_range(range, "") {
+                    && self.preview_state.find.replace_range(range, "")
+                {
                     self.start_file_find();
                 }
             }
@@ -436,7 +531,8 @@ impl App {
                 false
             }
             KeyCode::Char(c)
-                if !c.is_control() && (key.modifiers.is_empty() || key.modifiers == KeyModifiers::SHIFT) =>
+                if !c.is_control()
+                    && (key.modifiers.is_empty() || key.modifiers == KeyModifiers::SHIFT) =>
             {
                 let mut bytes = [0; 4];
                 find.insert_text(c.encode_utf8(&mut bytes))
@@ -444,15 +540,21 @@ impl App {
             KeyCode::Backspace => find.delete(true),
             KeyCode::Delete => find.delete(false),
             KeyCode::Left => {
-                let at = if shift { find.previous() } else {
-                    find.selection().map_or_else(|| find.previous(), |range| range.start)
+                let at = if shift {
+                    find.previous()
+                } else {
+                    find.selection()
+                        .map_or_else(|| find.previous(), |range| range.start)
                 };
                 find.move_to(at, shift);
                 false
             }
             KeyCode::Right => {
-                let at = if shift { find.next() } else {
-                    find.selection().map_or_else(|| find.next(), |range| range.end)
+                let at = if shift {
+                    find.next()
+                } else {
+                    find.selection()
+                        .map_or_else(|| find.next(), |range| range.end)
                 };
                 find.move_to(at, shift);
                 false
@@ -486,6 +588,35 @@ impl App {
 mod tests {
     use super::*;
     use std::time::Duration;
+
+    #[test]
+    fn diff_find_counts_context_once_and_maps_both_sides_in_cells() {
+        use forge_model::{DiffLine, DiffLineKind::*};
+        use forge_ui::DiffColumn::*;
+        let lines = [
+            (Header, "@@ -1,2 +1,2 @@"),
+            (Context, " 中文 needle"),
+            (Delete, "-needle old"),
+            (Add, "+new needle"),
+        ]
+        .map(|(kind, text)| DiffLine {
+            kind,
+            text: text.into(),
+        });
+        let mut cache = forge_ui::SplitRowsCache::default();
+        let snapshot = cache.snapshot(&lines);
+        cache.clear();
+        let hits = scan_diff(
+            snapshot,
+            &compile_pattern("NEEDLE", false, true, false).unwrap(),
+        );
+        let positions: Vec<_> = hits
+            .matches
+            .iter()
+            .map(|m| (m.column.unwrap(), m.start, m.end))
+            .collect();
+        assert_eq!(positions, [(Both, 5, 11), (Old, 0, 6), (New, 4, 10)]);
+    }
 
     #[test]
     fn streaming_scan_reads_past_preview_limit_and_retains_utf8_byte_offsets() {
@@ -528,21 +659,55 @@ mod tests {
         let path = dir.path().join("large-readonly.txt");
         std::fs::write(
             &path,
-            format!("C++ C++x xC++ C++。\n汉字 汉字甲 甲汉字\n\n{}\n", "C++ ".repeat(600)),
-        ).unwrap();
+            format!(
+                "C++ C++x xC++ C++。\n汉字 汉字甲 甲汉字\n\n{}\n",
+                "C++ ".repeat(600)
+            ),
+        )
+        .unwrap();
         let literal = compile_pattern("C++", true, true, false).unwrap();
         let found = scan_file(&path, &literal).unwrap();
         // Workspace content excerpts cap ranges per line, but preview
         // allows up to 20,000 coordinates across the source file.
         assert_eq!(found.matches.len(), 602);
-        assert_eq!((found.matches[0].line, found.matches[0].start, found.matches[0].end), (1, 0, 3));
-        assert_eq!((found.matches[1].line, found.matches[1].start, found.matches[1].end), (1, 14, 17));
+        assert_eq!(
+            (
+                found.matches[0].line,
+                found.matches[0].start,
+                found.matches[0].end
+            ),
+            (1, 0, 3)
+        );
+        assert_eq!(
+            (
+                found.matches[1].line,
+                found.matches[1].start,
+                found.matches[1].end
+            ),
+            (1, 14, 17)
+        );
         assert_eq!(found.matches.iter().filter(|m| m.line == 4).count(), 600);
-        let unicode = scan_file(&path, &compile_pattern("汉字", true, true, false).unwrap()).unwrap();
+        let unicode =
+            scan_file(&path, &compile_pattern("汉字", true, true, false).unwrap()).unwrap();
         assert_eq!(unicode.matches.len(), 1);
-        assert_eq!((unicode.matches[0].line, unicode.matches[0].start, unicode.matches[0].end), (2, 0, "汉字".len()));
+        assert_eq!(
+            (
+                unicode.matches[0].line,
+                unicode.matches[0].start,
+                unicode.matches[0].end
+            ),
+            (2, 0, "汉字".len())
+        );
         let zero = scan_file(&path, &compile_pattern("^$", true, true, true).unwrap()).unwrap();
-        assert_eq!(zero.matches, vec![FileMatch { line: 3, start: 0, end: 0 }]);
+        assert_eq!(
+            zero.matches,
+            vec![FileMatch {
+                line: 3,
+                column: None,
+                start: 0,
+                end: 0
+            }]
+        );
     }
 
     #[tokio::test]
@@ -555,7 +720,12 @@ mod tests {
         app.open_file_find();
         app.preview_state.find.query = "中文e\u{301}".into();
         app.preview_state.find.cursor = app.preview_state.find.query.len();
-        let hits = vec![FileMatch { line: 1, start: 0, end: 9 }];
+        let hits = vec![FileMatch {
+            line: 1,
+            column: None,
+            start: 0,
+            end: 9,
+        }];
         app.preview_state.find.matches = hits.clone();
         app.preview_state.find.active = Some(0);
         app.handle_file_find_key(KeyEvent::new(KeyCode::Char('a'), KeyModifiers::CONTROL));

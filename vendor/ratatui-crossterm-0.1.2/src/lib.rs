@@ -71,7 +71,9 @@
 #![cfg_attr(feature = "document-features", doc = "\n## Features")]
 #![cfg_attr(feature = "document-features", doc = document_features::document_features!())]
 
+use std::collections::HashSet;
 use std::io::{self, Write};
+use std::sync::{Mutex, OnceLock};
 
 use crossterm::cursor::{Hide, MoveTo, Show};
 #[cfg(feature = "underline-color")]
@@ -382,6 +384,7 @@ where
     }
 
     fn flush(&mut self) -> io::Result<()> {
+        drain_post_flush_overlays(&mut self.writer)?;
         self.writer.flush()
     }
 
@@ -1194,4 +1197,58 @@ mod tests {
         };
         assert_eq!(style.into_crossterm(), content_style);
     }
+}
+
+#[derive(Default)]
+struct OverlayState {
+    prev_active: HashSet<u64>,
+    curr_active: HashSet<u64>,
+    pending: Vec<(u16, u16, String)>,
+}
+
+fn overlay_state() -> &'static Mutex<OverlayState> {
+    static STATE: OnceLock<Mutex<OverlayState>> = OnceLock::new();
+    STATE.get_or_init(|| Mutex::new(OverlayState::default()))
+}
+
+/// Register a raw escape overlay (such as an OSC 1337 inline image) at `(x, y)`
+/// for the current frame, deduplicated across frames by `key`.
+///
+/// The `payload` closure is only invoked when `key` was not already active on
+/// the previous frame. Emitted payloads are written in `Backend::flush()` after
+/// Ratatui finishes flushing cell diffs, wrapped in DECSC/DECRC.
+pub fn set_frame_overlay(key: u64, x: u16, y: u16, payload: impl FnOnce() -> Option<String>) {
+    let Ok(mut state) = overlay_state().lock() else {
+        return;
+    };
+    state.curr_active.insert(key);
+    if state.prev_active.contains(&key) {
+        return;
+    }
+    if state.pending.len() < 16 {
+        if let Some(seq) = payload() {
+            state.pending.push((x, y, seq));
+        }
+    }
+}
+
+fn drain_post_flush_overlays(writer: &mut impl Write) -> io::Result<()> {
+    let items = {
+        let Ok(mut state) = overlay_state().lock() else {
+            return Ok(());
+        };
+        let curr = std::mem::take(&mut state.curr_active);
+        state.prev_active = curr;
+        if state.pending.is_empty() {
+            return Ok(());
+        }
+        std::mem::take(&mut state.pending)
+    };
+    for (x, y, payload) in items {
+        writer.write_all(b"\x1b7")?;
+        queue!(writer, MoveTo(x, y))?;
+        writer.write_all(payload.as_bytes())?;
+        writer.write_all(b"\x1b8")?;
+    }
+    Ok(())
 }

@@ -8,11 +8,11 @@ pub(super) fn draw_workspace_header(
     p: Palette,
 ) {
     model.desktop_hits.clear();
-    let desktop_width = if area.width >= 32 { 15 } else { 0 };
+    let desktop_width = if area.width >= 32 { 14 } else { 0 };
     if desktop_width > 0 {
         for (offset, width, desktop, label) in [
             (0, 7, desktop::Desktop::Files, " Files "),
-            (7, 8, desktop::Desktop::Agent, " Agent  "),
+            (7, 7, desktop::Desktop::Agent, " Agent "),
         ] {
             let style = if model.active_desktop() == desktop {
                 Style::default()
@@ -53,14 +53,28 @@ pub(super) fn draw_workspace_header(
     } else {
         &[]
     };
+    let active_dropdown = model
+        .tools
+        .panel
+        .as_ref()
+        .filter(|panel| panel.is_menu_dropdown())
+        .and_then(|panel| panel.menu);
     let mut x = area.x;
     for &(menu, label, width) in menus {
+        let base_style = if active_dropdown == Some(menu) {
+            Style::default()
+                .fg(p.on_accent)
+                .bg(p.selection)
+                .add_modifier(Modifier::BOLD)
+        } else {
+            Style::default().fg(p.fg_dim).bg(p.bg)
+        };
         model.menu_hits.draw_text(
             frame,
             Rect::new(x, area.y, width, 1),
             menu,
             label,
-            Style::default().fg(p.fg_dim).bg(p.bg),
+            base_style,
             Style::default().fg(p.on_accent).bg(p.accent),
         );
         x += width;
@@ -331,9 +345,11 @@ pub(super) fn draw_preview_heading(
         && !model.markdown_available()
         && matches!(model.preview_state.preview_mode, PreviewMode::File)
         && !model.preview_state.preview_loading
-        && model.preview_state.preview.as_ref().is_some_and(|preview| {
-            matches!(preview.content, PreviewContent::Text { .. })
-        })
+        && model
+            .preview_state
+            .preview
+            .as_ref()
+            .is_some_and(|preview| matches!(preview.content, PreviewContent::Text { .. }))
     {
         8
     } else {
@@ -505,11 +521,19 @@ pub(super) fn draw_preview_heading(
         );
     }
     if edit_width > 0 {
-        let rect = Rect::new(area.right() - edit_width, area.y, edit_width, area.height.min(1));
-        let hovered = model.scrollbar_pointer.is_some_and(|point| rect.contains(point));
+        let rect = Rect::new(
+            area.right() - edit_width,
+            area.y,
+            edit_width,
+            area.height.min(1),
+        );
+        let hovered = model
+            .scrollbar_pointer
+            .is_some_and(|point| rect.contains(point));
         frame.render_widget(
             Paragraph::new(" [Edit] ").style(
-                Style::default().fg(if hovered { p.on_accent } else { p.accent })
+                Style::default()
+                    .fg(if hovered { p.on_accent } else { p.accent })
                     .bg(if hovered { p.accent } else { p.bg })
                     .add_modifier(Modifier::BOLD),
             ),
@@ -637,7 +661,10 @@ pub(super) fn git_status_chip(
 
     let prefix = " ⎇ ";
     let busy = model.scm.pending_write.as_ref().is_some_and(|p| {
-        matches!(p.op, WriteOp::Sync | WriteOp::Pull | WriteOp::Push | WriteOp::Fetch)
+        matches!(
+            p.op,
+            WriteOp::Sync | WriteOp::Pull | WriteOp::Push | WriteOp::Fetch
+        )
     });
     let suffix = if busy { " … " } else { " ↻ " };
     let counter = badge

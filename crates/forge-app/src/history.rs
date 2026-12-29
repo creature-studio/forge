@@ -7,7 +7,6 @@ use std::collections::{HashMap, HashSet};
 
 use forge_git::{CommitChange, GitReadError, GraphCommit, GraphSnapshot};
 use forge_jobs::{JobError, JobHandle};
-use forge_model::JobId;
 use forge_ui::{dir_key, layout_graph, GraphLayout, HistoryView, ScmRow};
 
 use super::*;
@@ -17,12 +16,6 @@ use super::*;
 /// for lane continuity, so each larger read is an asynchronous snapshot.
 const HISTORY_PAGE_SIZE: usize = 200;
 const HISTORY_MAX_COMMITS: usize = 5_000;
-
-pub(super) struct PendingHistory {
-    #[allow(dead_code)]
-    id: JobId,
-    handle: JobHandle<Result<GraphSnapshot, GitReadError>>,
-}
 
 pub(super) struct PendingCommitFiles {
     oid: String,
@@ -52,7 +45,7 @@ pub(super) struct HistoryState {
     pub counts_truncated: bool,
     pending_detail: Option<(String, JobHandle<Result<CommitDetail>>)>,
     pub detail_files: Option<(String, Vec<forge_git::CommitFileStat>)>,
-    pending_graph: Option<PendingHistory>,
+    pending_graph: Option<JobHandle<Result<GraphSnapshot, GitReadError>>>,
     pending_files: Vec<PendingCommitFiles>,
     /// Deferred click on a commit-detail file whose history tree is still loading.
     pending_link: Option<(String, String)>,
@@ -63,8 +56,6 @@ pub(super) struct HistoryState {
     pub limit: usize,
     /// Last query returned fewer commits than requested.
     pub exhausted: bool,
-    /// Select the newest commit as soon as the list arrives (`G`).
-    focus_pending: bool,
 }
 
 impl Default for HistoryState {
@@ -95,7 +86,6 @@ impl Default for HistoryState {
             loaded: false,
             limit: HISTORY_PAGE_SIZE,
             exhausted: false,
-            focus_pending: false,
         }
     }
 }
@@ -291,11 +281,7 @@ impl App {
                     ),
                     _ => None,
                 });
-            if let Some(selected) = selected {
-                self.scm.scm_selected = selected;
-            } else {
-                self.scm.scm_selected = self.scm.scm_selected.min(rows.len().saturating_sub(1));
-            }
+            self.scm.restore_selection(selected, &rows);
         }
         self.scm.sticky_headers.clear();
         self.scm.follow_selection = true;
@@ -334,9 +320,7 @@ impl App {
         self.session.commit_open = false;
         self.session.commit_cancel_pending = false;
         self.history.set_expanded(true);
-        self.history.focus_pending = true;
-        self.request_history();
-        self.select_first_commit();
+        self.show_newest_commit();
         self.session.status = self.hint_bar();
     }
 
@@ -344,18 +328,23 @@ impl App {
     pub(super) fn toggle_history(&mut self) {
         self.history.set_expanded(!self.history.expanded());
         if self.history.expanded {
-            self.history.focus_pending = true;
-            self.request_history();
-            self.select_first_commit();
+            self.show_newest_commit();
         } else {
+            self.scm.take_newest_commit_request();
             self.clamp_scm_selection();
         }
+    }
+
+    fn show_newest_commit(&mut self) {
+        self.request_history();
+        self.select_first_commit();
+        self.scm.follow_newest_commit();
     }
 
     fn select_first_commit(&mut self) {
         let rows = self.scm_rows();
         if let Some(index) = rows.iter().position(ScmRow::is_commit) {
-            self.scm.scm_selected = index;
+            self.scm.select_by_user(index);
             self.request_diff_for_scm_selection();
             self.session.status = self.hint_bar();
         }
@@ -379,10 +368,7 @@ impl App {
                         Err(err) => Err(GitReadError::History(err.to_string())),
                     }
                 });
-        self.history.pending_graph = Some(PendingHistory {
-            id: handle.id,
-            handle,
-        });
+        self.history.pending_graph = Some(handle);
     }
 
     /// The visible SCM row is near the oldest loaded history item; load an
@@ -504,8 +490,7 @@ impl App {
             self.session.status = format!("Could not reveal historical file: {path}");
             return;
         };
-        self.scm.scm_selected = target;
-        self.scm.follow_selection = true;
+        self.scm.select_by_user(target);
         self.session.focus = PaneFocus::Preview;
         self.preview_state.presentation.preview_scroll = 0;
         self.request_diff_for_scm_selection();
@@ -529,7 +514,7 @@ impl App {
         self.preview_state.pending_diff = None;
         self.preview_state.pending_preview = None;
         self.clear_diff_view();
-        self.preview_state.preview = None;
+        self.preview_state.replace_document(None);
         self.history.detail_files = None;
         self.preview_state.preview_mode = PreviewMode::File;
         self.preview_state.presentation.preview_scroll = 0;
@@ -580,17 +565,15 @@ impl App {
                     },
                 };
                 self.preview_state.preview_loading = false;
-                self.preview_state.preview = Some(forge_fs::Preview {
+                self.preview_state.replace_document(Some(forge_fs::Preview {
                     path: PathBuf::from(&oid),
                     content,
-                });
+                }));
             }
             changed = true;
         }
         if let Some((_, result)) =
-            pending_request::take_ready(&mut self.history.pending_graph, |pending| {
-                pending.handle.try_join()
-            })
+            pending_request::take_ready(&mut self.history.pending_graph, JobHandle::try_join)
         {
             self.apply_history_result(result);
             changed = true;
@@ -637,6 +620,7 @@ impl App {
         &mut self,
         result: Result<Result<GraphSnapshot, GitReadError>, JobError>,
     ) {
+        let follow_newest = self.scm.take_newest_commit_request();
         let anchor = self.history_selected_oid();
         let selected = self.selected_scm_row();
         match result {
@@ -654,9 +638,14 @@ impl App {
                 self.history.exhausted = self.history.commits.len() < self.history.limit;
                 self.history.loaded = true;
                 self.history.message.clear();
+                let already_newest = matches!(selected, Some(ScmRow::Commit { .. }))
+                    && self.history.commits.first().map(|c| &c.id) == anchor.as_ref();
                 self.reselect_history(anchor, selected);
-                if self.history.focus_pending {
-                    self.history.focus_pending = false;
+                if follow_newest
+                    && !already_newest
+                    && self.in_git_sidebar()
+                    && self.history.expanded
+                {
                     self.select_first_commit();
                 }
             }
@@ -712,10 +701,7 @@ impl App {
             rows.iter()
                 .position(|row| matches!(row, ScmRow::Commit { index } if *index == commit))
         });
-        match index {
-            Some(index) => self.scm.scm_selected = index,
-            None => self.clamp_scm_selection(),
-        }
+        self.scm.restore_selection(index, &rows);
     }
 
     /// Expand / collapse the selected history row; open a file's diff.
@@ -769,7 +755,7 @@ impl App {
                         matches!(row, ScmRow::CommitFolder { commit: c, path: p, .. }
                             if *c == commit && p == target)
                     }) {
-                        self.scm.scm_selected = i;
+                        self.scm.select_by_user(i);
                     }
                 }
             }
@@ -824,12 +810,12 @@ impl App {
                             .remove(&dir_key(&oid, &path));
                     }
                 } else if let Some(parent) = rows.parent(index) {
-                    self.scm.scm_selected = parent;
+                    self.scm.select_by_user(parent);
                 }
             }
             ScmRow::CommitFile { .. } => {
                 if let Some(parent) = rows.parent(index) {
-                    self.scm.scm_selected = parent;
+                    self.scm.select_by_user(parent);
                 }
             }
             _ => {}
@@ -1208,6 +1194,62 @@ mod tests {
                 .count(),
             0
         );
+    }
+
+    #[tokio::test]
+    async fn graph_refresh_only_reloads_details_for_a_new_head() {
+        let dir = repo();
+        let mut app = app(dir.path());
+        app.show_history();
+        settle(&mut app).await;
+        app.show_history();
+        let detail = app.history.pending_detail.as_ref().unwrap().1.id;
+        let snapshot = app
+            .services
+            .git
+            .graph(dir.path(), HISTORY_PAGE_SIZE)
+            .unwrap();
+        app.apply_history_result(Ok(Ok(snapshot)));
+        assert_eq!(app.history.pending_detail.as_ref().unwrap().1.id, detail);
+        settle(&mut app).await;
+
+        git(dir.path(), &["commit", "-qm", "new head", "--allow-empty"]);
+        app.show_history();
+        settle(&mut app).await;
+        assert_eq!(app.history.commits[0].subject, "new head");
+        assert_eq!(
+            app.history_selected_oid(),
+            Some(app.history.commits[0].id.clone())
+        );
+    }
+
+    #[tokio::test]
+    async fn graph_refresh_respects_navigation_after_show_history() {
+        let dir = repo();
+        let mut app = app(dir.path());
+        app.show_history();
+        settle(&mut app).await;
+        app.show_history();
+        app.move_scm(1);
+        let selected = app.history_selected_oid().unwrap();
+        assert_eq!(selected, app.history.commits[1].id);
+        settle(&mut app).await;
+        assert_eq!(app.history_selected_oid(), Some(selected));
+    }
+
+    #[tokio::test]
+    async fn late_history_load_leaves_files_preview_alone() {
+        let dir = repo();
+        let mut app = app(dir.path());
+        app.show_history();
+        app.leave_git_sidebar();
+        app.preview_state.presentation.preview_scroll = 5;
+        let selected = app.scm.scm_selected;
+        settle(&mut app).await;
+        assert_eq!(app.history.commits.len(), 2);
+        assert_eq!(app.scm.scm_selected, selected);
+        assert_eq!(app.preview_state.presentation.preview_scroll, 5);
+        assert!(!app.in_git_sidebar());
     }
 
     #[tokio::test]

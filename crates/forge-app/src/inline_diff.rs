@@ -633,10 +633,7 @@ impl App {
         match result {
             Ok(Ok(read)) => {
                 if preview_hash(&read.fresh) != Some(expected) {
-                    self.preview_state.preview = Some(read.fresh.clone());
-                    self.preview_state.presentation.text_rows.clear();
-                    self.preview_state.presentation.markdown = MarkdownPreview::default();
-                    self.preview_state.presentation.selection.clear();
+                    self.preview_state.replace_file_snapshot(read.fresh.clone());
                     self.reset_blame();
                 }
                 if self.inline_diff.active.as_ref().map(|r| &r.key) != Some(&read.key) {

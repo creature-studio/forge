@@ -225,6 +225,65 @@ sleep 3
 }
 
 #[tokio::test]
+async fn diff_find_outside_patch_clears_the_previous_write_target() {
+    let (dir, mut app) = fixture();
+    show_diff(&mut app, DiffSide::Unstaged).await;
+    app.session.focus = PaneFocus::Preview;
+    app.open_diff_find();
+    app.handle_file_find_paste("line 24");
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while !app.poll_file_find() {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(app.preview_state.find.matches.len(), 1);
+    assert_eq!(app.preview_state.hunk_index, None);
+    app.close_file_find();
+    assert!(app.stage_target(ContextAction::StageHunk).is_err());
+    assert!(git(dir.path(), &["diff", "--cached"]).is_empty());
+}
+
+#[tokio::test]
+async fn diff_find_selects_only_the_matching_hunk_and_rejects_replaced_results() {
+    let (dir, mut app) = fixture();
+    show_diff(&mut app, DiffSide::Unstaged).await;
+    app.session.focus = PaneFocus::Preview;
+    app.layout_state.geometry.preview_inner = ratatui::layout::Rect::new(0, 0, 28, 8);
+    app.handle_key(KeyEvent::new(KeyCode::Char('f'), KeyModifiers::CONTROL));
+    assert!(app.preview_state.find.input_active && app.preview_state.find.diff);
+    app.handle_file_find_paste("changed");
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while !app.poll_file_find() {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(app.preview_state.find.matches.len(), 2);
+    assert_eq!(app.preview_state.hunk_index, Some(0));
+    app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+    assert_eq!(app.preview_state.hunk_index, Some(1));
+    assert!(app.preview_state.presentation.preview_scroll > 0);
+    assert!(git(dir.path(), &["diff", "--cached"]).is_empty());
+    app.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+    press(&mut app, 's');
+    finish_write(&mut app).await;
+    assert_eq!(git(dir.path(), &["show", ":a.txt"]), contents(false, true));
+
+    git(dir.path(), &["reset", "-q", "HEAD"]);
+    show_diff(&mut app, DiffSide::Unstaged).await;
+    app.open_diff_find();
+    app.handle_file_find_paste("first");
+    assert!(app.preview_state.find.pending.is_some());
+    show_diff(&mut app, DiffSide::Unstaged).await;
+    assert!(!app.preview_state.find.open);
+    assert!(app.preview_state.find.pending.is_none());
+    assert!(app.preview_state.find.matches.is_empty());
+}
+
+#[tokio::test]
 async fn whole_file_and_hunk_stage_unstage_follow_focus() {
     for (activity, focus) in [
         (ActivityTab::Git, PaneFocus::List),
@@ -316,6 +375,70 @@ async fn stage_then_unstage_follows_same_file_across_git_sections() {
         git(dir.path(), &["show", "HEAD:a.txt"]),
         git(dir.path(), &["show", ":a.txt"])
     );
+}
+
+#[tokio::test]
+async fn stage_refresh_keeps_the_file_selected_while_write_was_pending() {
+    let (dir, mut app) = fixture();
+    for path in ["b.txt", "c.txt"] {
+        std::fs::write(dir.path().join(path), path).unwrap();
+    }
+    app.scm
+        .set_status(Some(app.services.git.status(dir.path()).unwrap()));
+    app.scm.scm_selected = scm_jump_to_column(&app.scm_rows(), StagingColumn::Unstaged);
+    app.session.focus = PaneFocus::List;
+    press(&mut app, 's');
+    assert!(app.scm.transfer_pending());
+    app.move_scm(1);
+    assert_eq!(app.selected_scm_entry().unwrap().path, "b.txt");
+
+    finish_write_and_status(&mut app).await;
+    let selected = app.selected_scm_entry().unwrap();
+    assert_eq!(selected.path, "b.txt");
+    assert_eq!(selected.side, DiffSide::Unstaged);
+}
+
+#[tokio::test]
+async fn parent_navigation_overrides_pending_stage_transfer() {
+    let (_dir, mut app) = fixture();
+    app.scm.scm_selected = scm_jump_to_column(&app.scm_rows(), StagingColumn::Unstaged);
+    app.session.focus = PaneFocus::List;
+    press(&mut app, 's');
+    assert!(app.scm.transfer_pending());
+    app.scm_tree_back();
+    assert!(!app.scm.transfer_pending());
+    finish_write_and_status(&mut app).await;
+    assert!(matches!(
+        app.selected_scm_row(),
+        Some(ScmRow::Section {
+            column: StagingColumn::Unstaged,
+            ..
+        })
+    ));
+}
+
+#[tokio::test]
+async fn staging_menu_keeps_section_when_write_shifts_rows() {
+    let (_dir, mut app) = fixture();
+    show_diff(&mut app, DiffSide::Unstaged).await;
+    app.session.focus = PaneFocus::List;
+    press(&mut app, 's');
+    assert!(app.scm.transfer_pending());
+    let staged = |row: &ScmRow| {
+        matches!(
+            row,
+            ScmRow::Section {
+                column: StagingColumn::Staged,
+                ..
+            }
+        )
+    };
+    let index = app.scm_rows().iter().position(staged).unwrap();
+    app.open_staging_section_menu(index, 0, 0);
+    assert!(!app.scm.transfer_pending());
+    finish_write_and_status(&mut app).await;
+    assert!(staged(&app.selected_scm_row().unwrap()));
+    assert!(app.preview_state.file_diff.is_none());
 }
 
 #[tokio::test]
@@ -476,11 +599,11 @@ async fn a_second_write_cannot_cancel_an_existing_write() {
     let (_dir, mut app) = fixture();
     show_diff(&mut app, DiffSide::Unstaged).await;
     press(&mut app, 's');
-    let id = app.scm.pending_write.as_ref().unwrap().id;
+    let id = app.scm.pending_write.as_ref().unwrap().handle.id;
     press(&mut app, 'c');
     assert!(!app.session.commit_open);
     press(&mut app, 'u');
-    assert_eq!(app.scm.pending_write.as_ref().unwrap().id, id);
+    assert_eq!(app.scm.pending_write.as_ref().unwrap().handle.id, id);
     finish_write(&mut app).await;
 }
 

@@ -215,6 +215,14 @@ mod local {
                     }
                 );
                 println!(
+                    "Group @all coordination: {}",
+                    if info.group_coordination {
+                        "available"
+                    } else {
+                        "unavailable on this host"
+                    }
+                );
+                println!(
                     "Guarded input: {}",
                     if info.guarded_input {
                         "available"

@@ -45,6 +45,10 @@ pub(super) fn draw_tools(frame: &mut Frame<'_>, area: Rect, model: &mut App, p: 
         dialog::draw_result(frame, area, panel, p);
         return;
     }
+    if panel.is_menu_dropdown() {
+        draw_dropdown_menu(frame, panel, p);
+        return;
+    }
     panel.area = area;
     panel.form_cancel = Rect::default();
     panel.form_submit = Rect::default();
@@ -52,6 +56,8 @@ pub(super) fn draw_tools(frame: &mut Frame<'_>, area: Rect, model: &mut App, p: 
         format!(" Esc {escape_label} · ↑/↓ Results · Ctrl+PgUp/PgDn Context ")
     } else if panel.rows.is_empty() {
         format!(" Esc {escape_label} ")
+    } else if matches!(panel.kind, tools::PanelKind::Commands) {
+        format!(" ↑/↓ Select · Enter Run · Esc {escape_label} ")
     } else {
         format!(" ↑/↓ Select · Enter Open · Esc {escape_label} ")
     };
@@ -116,7 +122,9 @@ pub(super) fn draw_tools(frame: &mut Frame<'_>, area: Rect, model: &mut App, p: 
                 let selected = selection.contains(&(skipped_chars + index));
                 let style = if selected {
                     Style::default().fg(p.on_accent).bg(p.selection)
-                } else { Style::default() };
+                } else {
+                    Style::default()
+                };
                 spans.push(Span::styled(ch.to_string(), style));
             }
             frame.render_widget(Paragraph::new(Line::from(spans)), rows[0]);
@@ -132,12 +140,19 @@ pub(super) fn draw_tools(frame: &mut Frame<'_>, area: Rect, model: &mut App, p: 
             ] {
                 flags.push(Span::styled(
                     format!(" {} {} ", if enabled { "✓" } else { "·" }, label),
-                    Style::default().fg(if enabled { p.accent } else { p.fg_dim })
-                        .add_modifier(if enabled { Modifier::BOLD } else { Modifier::empty() }),
+                    Style::default()
+                        .fg(if enabled { p.accent } else { p.fg_dim })
+                        .add_modifier(if enabled {
+                            Modifier::BOLD
+                        } else {
+                            Modifier::empty()
+                        }),
                 ));
             }
-            frame.render_widget(Paragraph::new(Line::from(flags)),
-                Rect::new(rows[0].x, rows[0].y + 1, rows[0].width, 1));
+            frame.render_widget(
+                Paragraph::new(Line::from(flags)),
+                Rect::new(rows[0].x, rows[0].y + 1, rows[0].width, 1),
+            );
         }
         if rows[0].width > 2 {
             frame.set_cursor_position((
@@ -157,7 +172,11 @@ pub(super) fn draw_tools(frame: &mut Frame<'_>, area: Rect, model: &mut App, p: 
     } else {
         panel.message.clone()
     };
-    let message_color = if panel.message.is_empty() { p.fg_dim } else { p.warning };
+    let message_color = if panel.message.is_empty() {
+        p.fg_dim
+    } else {
+        p.warning
+    };
     frame.render_widget(
         Paragraph::new(message).style(Style::default().fg(message_color)),
         rows[1],
@@ -203,7 +222,10 @@ pub(super) fn draw_tools(frame: &mut Frame<'_>, area: Rect, model: &mut App, p: 
         let label = if matches!(panel.kind, tools::PanelKind::Files) {
             quick_path_caption(&row.label, rows[2].width.saturating_sub(2) as usize)
         } else {
-            row.label.chars().map(|c| if c.is_control() { ' ' } else { c }).collect()
+            row.label
+                .chars()
+                .map(|c| if c.is_control() { ' ' } else { c })
+                .collect()
         };
         let style = if i == panel.selected {
             Style::default()
@@ -255,20 +277,32 @@ fn content_line_ranges(
 ) -> Line<'static> {
     use unicode_segmentation::UnicodeSegmentation;
     use unicode_width_editor::UnicodeWidthStr;
-    if width == 0 { return Line::default(); }
+    if width == 0 {
+        return Line::default();
+    }
     let text_end = text_start.saturating_add(text.len());
     // Clip exact source ranges to this known excerpt; do not rerun a regex
     // against clipped text, where word boundaries and ^/$ would change.
-    let local: Vec<_> = ranges.iter().filter_map(|r| {
-        if r.end < text_start || r.start > text_end || r.start > r.end { return None; }
-        let start = r.start.saturating_sub(text_start).min(text.len());
-        let end = r.end.saturating_sub(text_start).min(text.len());
-        (text.is_char_boundary(start) && text.is_char_boundary(end)).then_some(start..end)
-    }).collect();
+    let local: Vec<_> = ranges
+        .iter()
+        .filter_map(|r| {
+            if r.end < text_start || r.start > text_end || r.start > r.end {
+                return None;
+            }
+            let start = r.start.saturating_sub(text_start).min(text.len());
+            let end = r.end.saturating_sub(text_start).min(text.len());
+            (text.is_char_boundary(start) && text.is_char_boundary(end)).then_some(start..end)
+        })
+        .collect();
     let safe_width = |part: &str| {
         if part.chars().any(char::is_control) {
-            part.chars().map(|c| if c.is_control() { ' ' } else { c }).collect::<String>().width()
-        } else { part.width() }
+            part.chars()
+                .map(|c| if c.is_control() { ' ' } else { c })
+                .collect::<String>()
+                .width()
+        } else {
+            part.width()
+        }
     };
     // Regex can match only a combining mark (or a codepoint inside
     // an emoji). Start at the surrounding grapheme in the complete line,
@@ -276,13 +310,19 @@ fn content_line_ranges(
     let (match_start, match_width) = local.first().map_or((0, 0), |r| {
         let floor = |pos| {
             let mut cursor = unicode_segmentation::GraphemeCursor::new(pos, text.len(), true);
-            if cursor.is_boundary(text, 0).unwrap_or(true) { pos }
-            else { cursor.prev_boundary(text, 0).ok().flatten().unwrap_or(pos) }
+            if cursor.is_boundary(text, 0).unwrap_or(true) {
+                pos
+            } else {
+                cursor.prev_boundary(text, 0).ok().flatten().unwrap_or(pos)
+            }
         };
         let ceil = |pos| {
             let mut cursor = unicode_segmentation::GraphemeCursor::new(pos, text.len(), true);
-            if cursor.is_boundary(text, 0).unwrap_or(true) { pos }
-            else { cursor.next_boundary(text, 0).ok().flatten().unwrap_or(pos) }
+            if cursor.is_boundary(text, 0).unwrap_or(true) {
+                pos
+            } else {
+                cursor.next_boundary(text, 0).ok().flatten().unwrap_or(pos)
+            }
         };
         let start = floor(r.start);
         let end = if r.is_empty() { start } else { ceil(r.end) };
@@ -303,10 +343,16 @@ fn content_line_ranges(
     // Work backwards only as many graphemes as can fit in the viewport.
     // The step budget also bounds a run of zero-width graphemes.
     for _ in 0..width.saturating_mul(4) {
-        if context_cells >= left_context || window_start == 0 { break; }
-        let Some(previous) = cursor.prev_boundary(text, 0).ok().flatten() else { break };
+        if context_cells >= left_context || window_start == 0 {
+            break;
+        }
+        let Some(previous) = cursor.prev_boundary(text, 0).ok().flatten() else {
+            break;
+        };
         let size = safe_width(&text[previous..window_start]);
-        if context_cells.saturating_add(size) > left_context { break; }
+        if context_cells.saturating_add(size) > left_context {
+            break;
+        }
         context_cells += size;
         window_start = previous;
     }
@@ -317,19 +363,36 @@ fn content_line_ranges(
         spans.push(Span::raw("…"));
         used += 1;
     }
-    for (offset, segment) in text[window_start..].grapheme_indices(true)
-        .take(width.saturating_mul(4).saturating_add(32)) {
+    for (offset, segment) in text[window_start..]
+        .grapheme_indices(true)
+        .take(width.saturating_mul(4).saturating_add(32))
+    {
         let byte = window_start + offset;
         let size = safe_width(segment);
-        if used.saturating_add(size) > width { break; }
+        if used.saturating_add(size) > width {
+            break;
+        }
         let end_byte = byte + segment.len();
-        let style = if local.iter().any(|r| r.start < end_byte && byte < r.end && !r.is_empty()) {
-            Style::default().fg(p.bg).bg(p.warning).add_modifier(Modifier::BOLD)
-        } else { Style::default() };
+        let style = if local
+            .iter()
+            .any(|r| r.start < end_byte && byte < r.end && !r.is_empty())
+        {
+            Style::default()
+                .fg(p.bg)
+                .bg(p.warning)
+                .add_modifier(Modifier::BOLD)
+        } else {
+            Style::default()
+        };
         used += size;
         let text = if segment.chars().any(char::is_control) {
-            segment.chars().map(|c| if c.is_control() { ' ' } else { c }).collect()
-        } else { segment.to_owned() };
+            segment
+                .chars()
+                .map(|c| if c.is_control() { ' ' } else { c })
+                .collect()
+        } else {
+            segment.to_owned()
+        };
         spans.push(Span::styled(text, style));
     }
     Line::from(spans)
@@ -340,14 +403,25 @@ fn content_line_ranges(
 fn search_path_tail(path: &Path, root: &Path, width: usize) -> String {
     use unicode_segmentation::UnicodeSegmentation;
     use unicode_width_editor::UnicodeWidthStr;
-    let text: String = path.strip_prefix(root).unwrap_or(path).to_string_lossy()
-        .chars().map(|c| if c.is_control() { ' ' } else { c }).collect();
-    if text.width() <= width { return text; }
-    if width == 0 { return String::new(); }
+    let text: String = path
+        .strip_prefix(root)
+        .unwrap_or(path)
+        .to_string_lossy()
+        .chars()
+        .map(|c| if c.is_control() { ' ' } else { c })
+        .collect();
+    if text.width() <= width {
+        return text;
+    }
+    if width == 0 {
+        return String::new();
+    }
     let mut total = 1;
     let mut start = text.len();
     for (offset, g) in text.grapheme_indices(true).rev() {
-        if total + g.width() > width { break; }
+        if total + g.width() > width {
+            break;
+        }
         total += g.width();
         start = offset;
     }
@@ -361,35 +435,57 @@ fn quick_path_caption(label: &str, width: usize) -> String {
     use unicode_segmentation::UnicodeSegmentation;
     use unicode_width_editor::UnicodeWidthStr;
     fn middle(s: &str, width: usize) -> String {
-        if s.width() <= width { return s.to_owned(); }
-        if width == 0 { return String::new(); }
+        if s.width() <= width {
+            return s.to_owned();
+        }
+        if width == 0 {
+            return String::new();
+        }
         let prefix_budget = (width - 1) / 2;
         let (mut lead, mut lead_w) = (0, 0);
         for (at, g) in s.grapheme_indices(true) {
-            if lead_w + g.width() > prefix_budget { break; }
-            lead_w += g.width(); lead = at + g.len();
+            if lead_w + g.width() > prefix_budget {
+                break;
+            }
+            lead_w += g.width();
+            lead = at + g.len();
         }
         let tail_budget = width - lead_w - 1;
         let (mut tail, mut tail_w) = (s.len(), 0);
         for (at, g) in s.grapheme_indices(true).rev() {
-            if at < lead || tail_w + g.width() > tail_budget { break; }
-            tail_w += g.width(); tail = at;
+            if at < lead || tail_w + g.width() > tail_budget {
+                break;
+            }
+            tail_w += g.width();
+            tail = at;
         }
         format!("{}…{}", &s[..lead], &s[tail..])
     }
-    let label: String = label.chars().map(|c| if c.is_control() { ' ' } else { c }).collect();
-    if label.width() <= width { return label; }
+    let label: String = label
+        .chars()
+        .map(|c| if c.is_control() { ' ' } else { c })
+        .collect();
+    if label.width() <= width {
+        return label;
+    }
     let path = Path::new(&label);
-    let (Some(name), Some(parent)) = (path.file_name().and_then(|s| s.to_str()), path.parent().and_then(Path::to_str)) else {
+    let (Some(name), Some(parent)) = (
+        path.file_name().and_then(|s| s.to_str()),
+        path.parent().and_then(Path::to_str),
+    ) else {
         return middle(&label, width);
     };
-    if width < 12 || parent.is_empty() { return middle(name, width); }
+    if width < 12 || parent.is_empty() {
+        return middle(name, width);
+    }
     let name = middle(name, width * 2 / 3);
     let dir = middle(parent, width.saturating_sub(name.width() + 2));
     format!("{name}  {dir}")
 }
 
-fn search_location(row: &tools::ToolRow) -> Option<(&Path, usize, Option<&forge_fs::workspace::SearchHit>)> {
+fn search_location(
+    row: &tools::ToolRow,
+) -> Option<(&Path, usize, Option<&forge_fs::workspace::SearchHit>)> {
     match &row.value {
         tools::RowValue::Content(hit) => Some((hit.path.as_path(), hit.line, Some(hit.as_ref()))),
         tools::RowValue::File(path, line) => Some((path.as_path(), *line, None)),
@@ -421,7 +517,11 @@ pub(super) fn draw_content_search(
         && !updating
         && !panel.message.starts_with("Failed:")
         && !panel.input.value().is_empty()
-        && panel.rows.iter().any(|row| matches!(&row.value, tools::RowValue::File(_, _))) {
+        && panel
+            .rows
+            .iter()
+            .any(|row| matches!(&row.value, tools::RowValue::File(_, _)))
+    {
         let options = forge_fs::workspace::SearchOptions {
             regex: panel.regex,
             match_case: panel.match_case,
@@ -429,7 +529,9 @@ pub(super) fn draw_content_search(
             ..Default::default()
         };
         forge_fs::workspace::ContentMatcher::with_options(panel.input.value(), &options).ok()
-    } else { None };
+    } else {
+        None
+    };
     let compiled_matcher = panel.matcher.clone();
     let matcher = compiled_matcher.as_deref().or(fallback_matcher.as_ref());
     let list_block = Block::default().borders(Borders::ALL).title(format!(
@@ -444,17 +546,41 @@ pub(super) fn draw_content_search(
     if previous_height != list.height {
         panel.show_selected();
     }
-    panel.list_offset = panel.list_offset.min(panel.rows.len().saturating_sub(list.height as usize));
+    panel.list_offset = panel
+        .list_offset
+        .min(panel.rows.len().saturating_sub(list.height as usize));
     let offset = panel.list_offset;
-    for (index, row) in panel.rows.iter().enumerate().skip(offset).take(list.height as usize) {
+    for (index, row) in panel
+        .rows
+        .iter()
+        .enumerate()
+        .skip(offset)
+        .take(list.height as usize)
+    {
         let location = search_location(row);
-        let boundary = index == offset || location.map(|l| l.0) !=
-            panel.rows.get(index.saturating_sub(1)).and_then(search_location).map(|l| l.0);
+        let boundary = index == offset
+            || location.map(|l| l.0)
+                != panel
+                    .rows
+                    .get(index.saturating_sub(1))
+                    .and_then(search_location)
+                    .map(|l| l.0);
         let active = index == panel.selected;
         let style = if active {
-            Style::default().fg(p.on_accent).bg(p.selection).add_modifier(Modifier::BOLD)
-        } else { Style::default().fg(p.fg) };
-        let marker = if active { "› " } else if boundary { "◆ " } else { "│ " };
+            Style::default()
+                .fg(p.on_accent)
+                .bg(p.selection)
+                .add_modifier(Modifier::BOLD)
+        } else {
+            Style::default().fg(p.fg)
+        };
+        let marker = if active {
+            "› "
+        } else if boundary {
+            "◆ "
+        } else {
+            "│ "
+        };
         let width = list.width.saturating_sub(2) as usize;
         let mut line = if let Some((path, number, Some(hit))) = location {
             let suffix = format!(":{number}  ");
@@ -473,7 +599,13 @@ pub(super) fn draw_content_search(
             } else {
                 content_line_ranges(&hit.text, available, &hit.match_ranges, hit.text_start, p)
             };
-            line.spans.insert(0, Span::styled(prefix, Style::default().fg(if active { p.on_accent } else { p.fg_dim })));
+            line.spans.insert(
+                0,
+                Span::styled(
+                    prefix,
+                    Style::default().fg(if active { p.on_accent } else { p.fg_dim }),
+                ),
+            );
             line
         } else {
             content_line(&row.label, width, matcher, p)
@@ -487,24 +619,39 @@ pub(super) fn draw_content_search(
     let selected = panel.rows.get(panel.selected).and_then(|row| {
         search_location(row).map(|(path, line, hit)| (path, line, hit, row.label.as_str()))
     });
-    let title = selected.map(|(path, line, hit, _)| {
-        let count = panel.rows.iter().filter(|row| search_location(row).is_some_and(|l| l.0 == path)).count();
-        let full_line = context.filter(|_| context_path == Some(path))
-            .and_then(|c| c.as_ref().ok())
-            .and_then(|c| c.lines.get(line.saturating_sub(1)));
-        // The character position remains available during context I/O. Real hits
-        // are measured once on the scan worker, not once per frame on a long row.
-        let column = hit.map(|h| h.first_column).or_else(|| {
-            let text = full_line?;
-            let start = matcher?.ranges(text).first()?.start;
-            text.get(..start).map(|prefix| prefix.chars().count() + 1)
-        }).map(|column| format!(":{column}")).unwrap_or_default();
-        let unit = if count == 1 { "matching line" } else { "matching lines" };
-        let suffix = format!(":{line}{column} · {count} {unit} ");
-        let path_budget = (panes[1].width as usize).saturating_sub(suffix.width() + 3);
-        let path_label = search_path_tail(path, root, path_budget);
-        format!(" {path_label}{suffix}")
-    }).unwrap_or_else(|| " Context ".into());
+    let title = selected
+        .map(|(path, line, hit, _)| {
+            let count = panel
+                .rows
+                .iter()
+                .filter(|row| search_location(row).is_some_and(|l| l.0 == path))
+                .count();
+            let full_line = context
+                .filter(|_| context_path == Some(path))
+                .and_then(|c| c.as_ref().ok())
+                .and_then(|c| c.lines.get(line.saturating_sub(1)));
+            // The character position remains available during context I/O. Real hits
+            // are measured once on the scan worker, not once per frame on a long row.
+            let column = hit
+                .map(|h| h.first_column)
+                .or_else(|| {
+                    let text = full_line?;
+                    let start = matcher?.ranges(text).first()?.start;
+                    text.get(..start).map(|prefix| prefix.chars().count() + 1)
+                })
+                .map(|column| format!(":{column}"))
+                .unwrap_or_default();
+            let unit = if count == 1 {
+                "matching line"
+            } else {
+                "matching lines"
+            };
+            let suffix = format!(":{line}{column} · {count} {unit} ");
+            let path_budget = (panes[1].width as usize).saturating_sub(suffix.width() + 3);
+            let path_label = search_path_tail(path, root, path_budget);
+            format!(" {path_label}{suffix}")
+        })
+        .unwrap_or_else(|| " Context ".into());
     let block = Block::default().borders(Borders::ALL).title(title);
     let preview = block.inner(panes[1]);
     frame.render_widget(block, panes[1]);
@@ -514,14 +661,26 @@ pub(super) fn draw_content_search(
         panel.scroll = 0;
         return;
     };
-    let context = if context_path == Some(path) { context } else { None };
+    let context = if context_path == Some(path) {
+        context
+    } else {
+        None
+    };
     match context {
         Some(Ok(context)) => {
             let height = preview.height as usize;
-            let start = selected_line.saturating_sub(1).saturating_sub((height / 2).min(5));
+            let start = selected_line
+                .saturating_sub(1)
+                .saturating_sub((height / 2).min(5));
             panel.scroll_limit = context.lines.len().saturating_sub(start + height);
             panel.scroll = panel.scroll.min(panel.scroll_limit);
-            for (index, text) in context.lines.iter().enumerate().skip(start + panel.scroll).take(height) {
+            for (index, text) in context
+                .lines
+                .iter()
+                .enumerate()
+                .skip(start + panel.scroll)
+                .take(height)
+            {
                 let active = index + 1 == selected_line;
                 let prefix = format!("{}{:>5} │ ", if active { "›" } else { " " }, index + 1);
                 let width = preview.width.saturating_sub(9) as usize;
@@ -532,11 +691,27 @@ pub(super) fn draw_content_search(
                 } else {
                     content_line(text, width, matcher, p)
                 };
-                line.spans.insert(0, Span::styled(prefix, Style::default().fg(if active { p.accent } else { p.fg_dim })));
-                let style = if active { Style::default().bg(p.selection).fg(p.on_accent) }
-                    else { Style::default().fg(p.fg) };
-                frame.render_widget(Paragraph::new(line).style(style),
-                    Rect::new(preview.x, preview.y + (index - start - panel.scroll) as u16, preview.width, 1));
+                line.spans.insert(
+                    0,
+                    Span::styled(
+                        prefix,
+                        Style::default().fg(if active { p.accent } else { p.fg_dim }),
+                    ),
+                );
+                let style = if active {
+                    Style::default().bg(p.selection).fg(p.on_accent)
+                } else {
+                    Style::default().fg(p.fg)
+                };
+                frame.render_widget(
+                    Paragraph::new(line).style(style),
+                    Rect::new(
+                        preview.x,
+                        preview.y + (index - start - panel.scroll) as u16,
+                        preview.width,
+                        1,
+                    ),
+                );
             }
         }
         other => {
@@ -549,106 +724,22 @@ pub(super) fn draw_content_search(
             // An exact selected hit remains useful while the context file is
             // loading, even if the current matcher is no longer available.
             let excerpt = if let Some(hit) = hit {
-                content_line_ranges(&hit.text, preview.width as usize, &hit.match_ranges, hit.text_start, p)
+                content_line_ranges(
+                    &hit.text,
+                    preview.width as usize,
+                    &hit.match_ranges,
+                    hit.text_start,
+                    p,
+                )
             } else {
                 content_line(fallback, preview.width as usize, matcher, p)
             };
-            frame.render_widget(Paragraph::new(vec![Line::from(message.to_owned()), excerpt])
-                .style(Style::default().fg(p.fg_dim)), preview);
+            frame.render_widget(
+                Paragraph::new(vec![Line::from(message.to_owned()), excerpt])
+                    .style(Style::default().fg(p.fg_dim)),
+                preview,
+            );
         }
-    }
-}
-
-#[cfg(test)]
-mod content_renderer_tests {
-    use super::*;
-
-    fn highlighted(line: Line<'static>, p: Palette) -> String {
-        line.spans.iter().filter(|span| span.style.bg == Some(p.warning))
-            .map(|span| span.content.as_ref()).collect()
-    }
-
-    #[test]
-    fn late_utf8_excerpt_uses_original_ranges_not_reinterpreted_labels() {
-        let p = Palette::default();
-        let text = "界界界 needle tail";
-        let start = 1950usize;
-        let hit = start + "界界界 ".len();
-        let line = content_line_ranges(text, 22, &[hit..hit + 6], start, p);
-        assert_eq!(highlighted(line, p), "needle");
-        let line = content_line_ranges("needle tail", 22, &[], start, p);
-        assert_eq!(highlighted(line, p), "");
-        // Zero-width results remain addressable but cannot color a character;
-        // malformed offset metadata is safely ignored.
-        assert_eq!(highlighted(content_line_ranges("中文", 8, &[1..2, 6..6], 0, p), p), "");
-        let combined = "e\u{301}";
-        assert_eq!(highlighted(content_line_ranges("e\u{301}x", 1, &[1..3], 0, p), p), combined);
-    }
-
-    #[test]
-    fn long_context_line_renders_a_bounded_window_around_late_unicode_hit() {
-        let p = Palette::default();
-        let mut full = "界".repeat(600_000);
-        let start = full.len();
-        full.push_str("needle针 tail");
-        let range = start..start + "needle针".len();
-        full.push_str(&"x".repeat(2 * 1024 * 1024 - full.len()));
-        let t = std::time::Instant::now();
-        for _ in 0..64 {
-            let line = content_line_ranges(&full, 74, &[range.clone()], 0, p);
-            assert!(line.spans.len() <= 74);
-            assert_eq!(highlighted(line, p), "needle针");
-        }
-        eprintln!("64 full-line preview crops (2 MiB, late UTF-8 match): {:?}", t.elapsed());
-    }
-
-    #[test]
-    fn path_clipping_keeps_short_parent_and_filename_at_narrow_width() {
-        let root = Path::new("/workspace");
-        let a = search_path_tail(Path::new("/workspace/long-parent/api/a.rs"), root, 14);
-        let b = search_path_tail(Path::new("/workspace/long-parent/lib/a.rs"), root, 14);
-        assert!(a.ends_with("api/a.rs"));
-        assert!(b.ends_with("lib/a.rs"));
-        assert_ne!(a, b);
-    }
-
-    #[test]
-    fn narrow_quick_open_keeps_the_basename_and_disambiguates_both_ends_of_its_folder() {
-        use unicode_width_editor::UnicodeWidthStr;
-        let a = quick_path_caption("src/provider/shared/really-long-common-prefix/ui/index.rs", 29);
-        let b = quick_path_caption("tests/provider/shared/really-long-common-prefix/ui/index.rs", 29);
-        assert!(a.starts_with("index.rs  src") && a.ends_with("/ui"));
-        assert!(b.starts_with("index.rs  tests") && b.ends_with("/ui"));
-        assert_ne!(a, b);
-        assert!(a.width() <= 29 && b.width() <= 29);
-        assert_eq!(quick_path_caption("src/ui/index.rs", 30), "src/ui/index.rs");
-        let zh = quick_path_caption("资料/很长很长很长很长的目录/模型/说明文档.txt", 23);
-        assert!(zh.starts_with("说明文档.txt") && zh.ends_with("模型") && zh.width() <= 23);
-    }
-
-    #[test]
-    fn narrow_result_preserves_exact_match_and_one_row_mouse_geometry() {
-        let p = Palette::default();
-        let root = Path::new("/workspace");
-        let path = root.join("some/deep/dir/a.rs");
-        let mut panel = tools::Panel::new(tools::PanelKind::Content, "Search");
-        panel.input = tui_input::Input::new("needle".into());
-        let matcher = forge_fs::workspace::ContentMatcher::new("needle", false).unwrap();
-        panel.matcher = Some(std::sync::Arc::new(matcher));
-        let hit = forge_fs::workspace::SearchHit {
-            path: path.clone(), line: 7, text: "界界 needle tail".into(), score: 0, content: true,
-            text_start: 1200, first_column: 404, match_ranges: vec![1207..1213],
-        };
-        panel.rows.push(tools::ToolRow { label: String::new(), value: tools::RowValue::Content(std::sync::Arc::new(hit)) });
-        let backend = ratatui::backend::TestBackend::new(74, 20);
-        let mut terminal = ratatui::Terminal::new(backend).unwrap();
-        terminal.draw(|f| draw_content_search(f, f.area(), &mut panel, root, None, None, false, p)).unwrap();
-        let buffer = terminal.backend().buffer();
-        let screen: String = buffer.content().iter().map(|c| c.symbol()).collect();
-        assert!(screen.contains("a.rs:7:404"));
-        assert!(screen.contains("1 matching line"));
-        assert!(screen.contains("needle"));
-        assert!(panel.list_area.height > 0 && panel.list_offset == 0);
     }
 }
 
@@ -1251,4 +1342,289 @@ pub(super) fn wrap_detail(text: &str, width: usize) -> Vec<Line<'static>> {
         out.push(Line::from(part));
     }
     out
+}
+
+fn normalize_dropdown_shortcut(key: &str) -> String {
+    key.replace("Ctrl-", "Ctrl+")
+        .replace("Alt-", "Alt+")
+        .replace("Shift-", "Shift+")
+        .replace("Meta-", "Meta+")
+}
+
+fn split_dropdown_label(raw: &str) -> (String, Option<String>) {
+    let clean: String = raw
+        .chars()
+        .map(|c| if c.is_control() { ' ' } else { c })
+        .collect();
+    if let Some((left, right)) = clean.rsplit_once("  ") {
+        let key = normalize_dropdown_shortcut(right.trim());
+        if !key.is_empty() {
+            return (left.trim_end().to_string(), Some(key));
+        }
+    }
+    (clean.trim_end().to_string(), None)
+}
+
+fn truncate_dropdown_text(text: &str, max_width: usize) -> String {
+    use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
+    if text.width() <= max_width {
+        return text.to_string();
+    }
+    if max_width == 0 {
+        return String::new();
+    }
+    if max_width == 1 {
+        return "…".to_string();
+    }
+    let mut out = String::new();
+    let mut w = 0;
+    for ch in text.chars() {
+        let cw = ch.width().unwrap_or(0);
+        if w + cw + 1 > max_width {
+            break;
+        }
+        out.push(ch);
+        w += cw;
+    }
+    out.push('…');
+    out
+}
+
+fn draw_dropdown_menu(frame: &mut Frame<'_>, panel: &mut tools::Panel, p: Palette) {
+    use unicode_width::UnicodeWidthStr;
+    let screen = frame.area();
+    if screen.width < 10 || screen.height < 4 {
+        return;
+    }
+    let parsed: Vec<(String, Option<String>)> = panel
+        .rows
+        .iter()
+        .map(|row| split_dropdown_label(&row.label))
+        .collect();
+    let max_key_w = parsed
+        .iter()
+        .filter_map(|(_, k)| k.as_ref().map(|s| s.width()))
+        .max()
+        .unwrap_or(0);
+    let content_w = parsed
+        .iter()
+        .map(|(action, key)| {
+            if key.is_some() {
+                action.width() + 3 + max_key_w
+            } else {
+                action.width()
+            }
+        })
+        .max()
+        .unwrap_or(18);
+    let width = ((content_w + 5).clamp(24, 76) as u16).min(screen.width);
+    let max_rows = screen.height.saturating_sub(4).max(1) as usize;
+    let visible_rows = panel.rows.len().clamp(1, max_rows) as u16;
+    let height = visible_rows + 2;
+    let anchor_x = panel.menu.map_or(0, |m| m.anchor_x());
+    let x = anchor_x.min(screen.right().saturating_sub(width));
+    let y = screen
+        .y
+        .saturating_add(1)
+        .min(screen.bottom().saturating_sub(height));
+    let rect = Rect::new(x, y, width, height);
+    panel.area = rect;
+    panel.form_cancel = Rect::default();
+    panel.form_submit = Rect::default();
+    frame.render_widget(Clear, rect);
+    let block = Block::default()
+        .borders(Borders::ALL)
+        .border_style(Style::default().fg(p.border))
+        .style(Style::default().fg(p.fg).bg(p.surface));
+    let inner = block.inner(rect);
+    frame.render_widget(block, rect);
+    let previous_height = panel.list_area.height;
+    panel.list_area = inner;
+    if previous_height != panel.list_area.height {
+        panel.show_selected();
+    }
+    panel.list_offset = panel.list_offset.min(
+        panel
+            .rows
+            .len()
+            .saturating_sub(panel.list_area.height as usize),
+    );
+    if parsed.is_empty() {
+        frame.render_widget(
+            Paragraph::new(" No actions available")
+                .style(Style::default().fg(p.fg_dim).bg(p.surface)),
+            inner,
+        );
+        return;
+    }
+    let offset = panel.list_offset;
+    let inner_w = inner.width as usize;
+    let avail = inner_w.saturating_sub(3);
+    for (i, (action, key)) in parsed
+        .iter()
+        .enumerate()
+        .skip(offset)
+        .take(inner.height as usize)
+    {
+        let selected = i == panel.selected;
+        let base_style = if selected {
+            Style::default()
+                .fg(p.on_accent)
+                .bg(p.selection)
+                .add_modifier(Modifier::BOLD)
+        } else {
+            Style::default().fg(p.fg).bg(p.surface)
+        };
+        let key_style = if selected {
+            Style::default().fg(p.on_accent).bg(p.selection)
+        } else {
+            Style::default().fg(p.fg_dim).bg(p.surface)
+        };
+        let prefix = if selected { "› " } else { "  " };
+        let line = if let Some(key) = key.as_ref().filter(|k| avail > k.width() + 2) {
+            let max_action_w = avail.saturating_sub(key.width() + 2);
+            let action_disp = truncate_dropdown_text(action, max_action_w);
+            let gap = avail.saturating_sub(action_disp.width() + key.width());
+            Line::from(vec![
+                Span::styled(prefix, base_style),
+                Span::styled(action_disp, base_style),
+                Span::styled(" ".repeat(gap), base_style),
+                Span::styled(key.as_str(), key_style),
+                Span::styled(" ", base_style),
+            ])
+        } else {
+            let action_disp = truncate_dropdown_text(action, avail);
+            Line::from(vec![
+                Span::styled(prefix, base_style),
+                Span::styled(action_disp, base_style),
+            ])
+        };
+        let row_rect = Rect::new(inner.x, inner.y + (i - offset) as u16, inner.width, 1);
+        frame.render_widget(Paragraph::new(line).style(base_style), row_rect);
+    }
+}
+
+#[cfg(test)]
+mod content_renderer_tests {
+    use super::*;
+
+    fn highlighted(line: Line<'static>, p: Palette) -> String {
+        line.spans
+            .iter()
+            .filter(|span| span.style.bg == Some(p.warning))
+            .map(|span| span.content.as_ref())
+            .collect()
+    }
+
+    #[test]
+    fn late_utf8_excerpt_uses_original_ranges_not_reinterpreted_labels() {
+        let p = Palette::default();
+        let text = "界界界 needle tail";
+        let start = 1950usize;
+        let hit = start + "界界界 ".len();
+        let line = content_line_ranges(text, 22, std::slice::from_ref(&(hit..hit + 6)), start, p);
+        assert_eq!(highlighted(line, p), "needle");
+        let line = content_line_ranges("needle tail", 22, &[], start, p);
+        assert_eq!(highlighted(line, p), "");
+        // Zero-width results remain addressable but cannot color a character;
+        // malformed offset metadata is safely ignored.
+        assert_eq!(
+            highlighted(content_line_ranges("中文", 8, &[1..2, 6..6], 0, p), p),
+            ""
+        );
+        let combined = "e\u{301}";
+        assert_eq!(
+            highlighted(
+                content_line_ranges("e\u{301}x", 1, std::slice::from_ref(&(1..3)), 0, p),
+                p
+            ),
+            combined
+        );
+    }
+
+    #[test]
+    fn long_context_line_renders_a_bounded_window_around_late_unicode_hit() {
+        let p = Palette::default();
+        let mut full = "界".repeat(600_000);
+        let start = full.len();
+        full.push_str("needle针 tail");
+        let range = start..start + "needle针".len();
+        full.push_str(&"x".repeat(2 * 1024 * 1024 - full.len()));
+        let t = std::time::Instant::now();
+        for _ in 0..64 {
+            let line = content_line_ranges(&full, 74, std::slice::from_ref(&range), 0, p);
+            assert!(line.spans.len() <= 74);
+            assert_eq!(highlighted(line, p), "needle针");
+        }
+        eprintln!(
+            "64 full-line preview crops (2 MiB, late UTF-8 match): {:?}",
+            t.elapsed()
+        );
+    }
+
+    #[test]
+    fn path_clipping_keeps_short_parent_and_filename_at_narrow_width() {
+        let root = Path::new("/workspace");
+        let a = search_path_tail(Path::new("/workspace/long-parent/api/a.rs"), root, 14);
+        let b = search_path_tail(Path::new("/workspace/long-parent/lib/a.rs"), root, 14);
+        assert!(a.ends_with("api/a.rs"));
+        assert!(b.ends_with("lib/a.rs"));
+        assert_ne!(a, b);
+    }
+
+    #[test]
+    fn narrow_quick_open_keeps_the_basename_and_disambiguates_both_ends_of_its_folder() {
+        use unicode_width_editor::UnicodeWidthStr;
+        let a = quick_path_caption(
+            "src/provider/shared/really-long-common-prefix/ui/index.rs",
+            29,
+        );
+        let b = quick_path_caption(
+            "tests/provider/shared/really-long-common-prefix/ui/index.rs",
+            29,
+        );
+        assert!(a.starts_with("index.rs  src") && a.ends_with("/ui"));
+        assert!(b.starts_with("index.rs  tests") && b.ends_with("/ui"));
+        assert_ne!(a, b);
+        assert!(a.width() <= 29 && b.width() <= 29);
+        assert_eq!(quick_path_caption("src/ui/index.rs", 30), "src/ui/index.rs");
+        let zh = quick_path_caption("资料/很长很长很长很长的目录/模型/说明文档.txt", 23);
+        assert!(zh.starts_with("说明文档.txt") && zh.ends_with("模型") && zh.width() <= 23);
+    }
+
+    #[test]
+    fn narrow_result_preserves_exact_match_and_one_row_mouse_geometry() {
+        let p = Palette::default();
+        let root = Path::new("/workspace");
+        let path = root.join("some/deep/dir/a.rs");
+        let mut panel = tools::Panel::new(tools::PanelKind::Content, "Search");
+        panel.input = tui_input::Input::new("needle".into());
+        let matcher = forge_fs::workspace::ContentMatcher::new("needle", false).unwrap();
+        panel.matcher = Some(std::sync::Arc::new(matcher));
+        let hit = forge_fs::workspace::SearchHit {
+            path: path.clone(),
+            line: 7,
+            text: "界界 needle tail".into(),
+            score: 0,
+            content: true,
+            text_start: 1200,
+            first_column: 404,
+            match_ranges: std::iter::once(1207..1213).collect(),
+        };
+        panel.rows.push(tools::ToolRow {
+            label: String::new(),
+            value: tools::RowValue::Content(std::sync::Arc::new(hit)),
+        });
+        let backend = ratatui::backend::TestBackend::new(74, 20);
+        let mut terminal = ratatui::Terminal::new(backend).unwrap();
+        terminal
+            .draw(|f| draw_content_search(f, f.area(), &mut panel, root, None, None, false, p))
+            .unwrap();
+        let buffer = terminal.backend().buffer();
+        let screen: String = buffer.content().iter().map(|c| c.symbol()).collect();
+        assert!(screen.contains("a.rs:7:404"));
+        assert!(screen.contains("1 matching line"));
+        assert!(screen.contains("needle"));
+        assert!(panel.list_area.height > 0 && panel.list_offset == 0);
+    }
 }

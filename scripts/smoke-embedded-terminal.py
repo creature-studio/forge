@@ -102,9 +102,10 @@ def smoke():
             # Click the actual query field, not a preview line or terminal prompt.
             rows = screen().splitlines()
             y = next(i for i, row in enumerate(rows) if "Find in file" in row) + 1
+            # Clicking after "pr" sets the caret there. Backspace removes the first "r".
             click(rows[y].index("preview-marker") + 2, y)
             key("BSpace")
-            wait(lambda: "preview-marke" in find_query() and "preview-marker" not in find_query(), "Find regained keyboard")
+            wait(lambda: "peview-marker" in find_query() and "preview-marker" not in find_query(), "Find regained keyboard")
             key("Escape")
             wait(lambda: "Find in file" not in screen(), "Find dismissed")
             key("F8")

@@ -1,4 +1,5 @@
 use super::*;
+mod workflow;
 use std::fs;
 
 fn git(root: &Path, args: &[&str]) -> String {
@@ -28,6 +29,39 @@ fn fixture() -> tempfile::TempDir {
     git(root, &["add", "."]);
     git(root, &["commit", "-qm", "base"]);
     dir
+}
+
+#[tokio::test]
+async fn conflict_review_uses_literal_index_stages_without_touching_manual_edits() {
+    let dir = fixture();
+    let root = dir.path();
+    let name = "added[1] file";
+    git(root, &["switch", "-qc", "feature"]);
+    for (branch, body) in [("feature", "side\n"), ("main", "current\n")] {
+        git(root, &["switch", "-q", branch]);
+        fs::write(root.join(name), body).unwrap();
+        git(root, &["add", "."]);
+        git(root, &["commit", "-qm", branch]);
+    }
+    let merge = std::process::Command::new("git")
+        .args(["merge", "feature"])
+        .current_dir(root)
+        .output()
+        .unwrap();
+    assert!(!merge.status.success());
+    fs::write(root.join(name), "manual\n").unwrap();
+    let index = git(root, &["ls-files", "-u"]);
+    let query = GitQuery::ConflictReview(name.into());
+    let (items, detail) = CliWriteBackend.query(root, query.clone()).await.unwrap();
+    assert_eq!(items[0].path.as_deref(), Some(name));
+    assert!(detail.contains("Base: absent"));
+    assert!(detail.contains("Ours → Theirs"));
+    assert!(detail.contains("-current\n+side"));
+    assert!(!detail.contains("manual"));
+    assert_eq!(fs::read_to_string(root.join(name)).unwrap(), "manual\n");
+    assert_eq!(git(root, &["ls-files", "-u"]), index);
+    git(root, &["add", "."]);
+    assert!(CliWriteBackend.query(root, query).await.is_err());
 }
 
 #[tokio::test]
@@ -110,6 +144,77 @@ async fn line_patches_handle_new_deleted_quoted_and_no_newline_files() {
         .await
         .unwrap();
     assert_eq!(git(root, &["show", ":a.txt"]), "alpha\ngamma\ndelta\n");
+}
+
+#[tokio::test]
+async fn history_filter_combines_fields_and_follows_literal_renamed_paths() {
+    let dir = fixture();
+    let root = dir.path();
+    let oid = git(root, &["rev-parse", "HEAD"]);
+    let date = git(
+        root,
+        &["log", "-1", "--format=%cd", "--date=format-local:%Y-%m-%d"],
+    );
+    git(root, &["mv", "a.txt", "a [new].txt"]);
+    git(root, &["commit", "-qm", "rename"]);
+    fs::write(root.join("a [new].txt"), "edit").unwrap();
+    git(
+        root,
+        &["commit", "-qam", "New [change]", "-m", "details here"],
+    );
+    let search = GitQuery::History(None).history().unwrap();
+    let filter = format!(
+        "author:TEST since:{0} until:{0} sha:{1} path:\"a [new].txt\" BASE",
+        date.trim(),
+        oid[..8].to_uppercase()
+    );
+    let query = search.filtered(&filter).unwrap();
+    let (rows, _) = CliWriteBackend.query(root, query).await.unwrap();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].id, oid.trim());
+    assert_eq!(rows[0].path.as_deref(), Some("a.txt"));
+    for (input, count) in [
+        ("author:test message:\"DETAILS here\"", 1),
+        ("[change]", 1),
+        ("author:nobody base", 0),
+        ("until:2000-01-01", 0),
+        ("since:2099-12-31", 0),
+        ("path:missing", 0),
+        ("--all", 0),
+    ] {
+        let query = search.filtered(input).unwrap();
+        let (rows, _) = CliWriteBackend.query(root, query).await.unwrap();
+        assert_eq!(rows.len(), count, "{input}");
+    }
+}
+
+#[test]
+fn history_filter_rejects_malformed_values_and_restores_original_scope() {
+    let original = GitQuery::History(Some("original".into()))
+        .history()
+        .unwrap();
+    for input in [
+        "sha:xyz",
+        "sha:123",
+        "author:",
+        "path:../out",
+        "since:2025-02-29",
+        "since:2024-12-31 until:2024-02-29",
+        "path:\"unclosed",
+        "author:a author:b",
+    ] {
+        assert!(original.filtered(input).is_err(), "{input}");
+    }
+    let filtered = original
+        .filtered("since:2024-02-29 path:other")
+        .unwrap()
+        .history()
+        .unwrap();
+    assert_eq!(filtered.path(), Some("other"));
+    assert_eq!(
+        filtered.filtered("").unwrap().history().unwrap().path(),
+        Some("original")
+    );
 }
 
 #[tokio::test]

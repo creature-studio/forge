@@ -1,10 +1,6 @@
 //! File-local find overlay and source-coordinate match highlighting.
 use super::*;
-use ratatui::{
-    layout::Rect,
-    style::Style,
-    Frame,
-};
+use ratatui::{layout::Rect, style::Style, Frame};
 use unicode_width::UnicodeWidthStr;
 
 pub(super) fn highlight_file_find_matches(
@@ -14,6 +10,38 @@ pub(super) fn highlight_file_find_matches(
     theme: &forge_theme::Theme,
 ) {
     let find = &model.preview_state.find;
+    if find.open && find.diff && matches!(model.preview_state.preview_mode, PreviewMode::Diff) {
+        let scroll = model.preview_state.presentation.preview_scroll;
+        let x = model.preview_state.presentation.preview_scroll_x;
+        let first = find.matches.partition_point(|hit| hit.line <= scroll);
+        for (index, hit) in find.matches.iter().enumerate().skip(first) {
+            let row = hit.line - 1 - scroll;
+            if row >= usize::from(area.height) {
+                break;
+            }
+            let Some(column) = hit.column else { continue };
+            for window in column.windows(area.width.into()) {
+                let start = hit.start.saturating_sub(x);
+                let end = hit
+                    .end
+                    .max(hit.start + 1)
+                    .saturating_sub(x)
+                    .min(window.len());
+                for dx in start..end {
+                    let pos = (area.x + (window.start + dx) as u16, area.y + row as u16);
+                    if let Some(cell) = frame.buffer_mut().cell_mut(pos) {
+                        if find.active == Some(index) {
+                            cell.set_bg(forge_ui::to_color(theme.warning))
+                                .set_fg(forge_ui::to_color(theme.panel_bg));
+                        } else {
+                            cell.set_bg(forge_ui::to_color(theme.selection_bg));
+                        }
+                    }
+                }
+            }
+        }
+        return;
+    }
     if !find.open
         || find.matches.is_empty()
         || !matches!(model.preview_state.preview_mode, PreviewMode::File)
@@ -95,19 +123,45 @@ pub(super) fn highlight_file_find_matches(
 }
 
 pub(super) fn draw_file_find_bar(
-    frame: &mut Frame<'_>, area: Rect, model: &mut App, p: Palette,
+    frame: &mut Frame<'_>,
+    area: Rect,
+    model: &mut App,
+    p: Palette,
 ) -> Rect {
     use crate::find_bar::{Field, Panel};
     let f = &mut model.preview_state.find;
     f.bar = if f.open {
-        crate::find_bar::draw(frame, area, Panel {
-            query: Field { text: &f.query, caret: f.cursor, selection: f.selection() },
-            replacement: None, replace_focused: false, focused: f.input_active,
-            match_case: f.match_case, whole_word: f.whole_word, regex: f.regex,
-            error: f.error.as_deref(), pending: f.pending.is_some(),
-            current: f.active, count: f.matches.len(), capped: f.capped,
-        }, p)
-    } else { Default::default() };
+        crate::find_bar::draw(
+            frame,
+            area,
+            Panel {
+                title: if f.diff {
+                    " Find in Diff "
+                } else {
+                    " Find in file "
+                },
+                query: Field {
+                    text: &f.query,
+                    caret: f.cursor,
+                    selection: f.selection(),
+                },
+                replacement: None,
+                replace_focused: false,
+                focused: f.input_active,
+                match_case: f.match_case,
+                whole_word: f.whole_word,
+                regex: f.regex,
+                error: f.error.as_deref(),
+                pending: f.pending.is_some(),
+                current: f.active,
+                count: f.matches.len(),
+                capped: f.capped,
+            },
+            p,
+        )
+    } else {
+        Default::default()
+    };
     f.bar.rect
 }
 
@@ -116,6 +170,41 @@ mod tests {
     use super::*;
     use forge_ui::{PreviewView, TextLang};
     use ratatui::{backend::TestBackend, Terminal};
+
+    #[tokio::test]
+    async fn diff_find_pans_both_context_marks_without_painting_the_gutters() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut app = create_workspace_at(ColorMode::Ansi16, dir.path().to_owned());
+        app.preview_state.preview_mode = PreviewMode::Diff;
+        app.preview_state.presentation.preview_scroll = 2;
+        app.preview_state.presentation.preview_scroll_x = 5;
+        let find = &mut app.preview_state.find;
+        find.open = true;
+        find.diff = true;
+        find.matches = vec![super::file_find::FileMatch {
+            line: 3,
+            column: Some(forge_ui::DiffColumn::Both),
+            start: 4,
+            end: 9,
+        }];
+        find.active = Some(0);
+        let theme = forge_theme::Theme::modern_ide();
+        let mut terminal = Terminal::new(TestBackend::new(32, 2)).unwrap();
+        terminal
+            .draw(|frame| {
+                highlight_file_find_matches(frame, frame.area(), &app, &theme);
+            })
+            .unwrap();
+        let marked: Vec<_> = terminal
+            .backend()
+            .buffer()
+            .content()
+            .iter()
+            .enumerate()
+            .filter_map(|(i, cell)| (cell.bg == forge_ui::to_color(theme.warning)).then_some(i))
+            .collect();
+        assert_eq!(marked, [7, 8, 9, 10, 23, 24, 25, 26]);
+    }
 
     #[tokio::test]
     async fn selected_preview_query_uses_visible_selection_colors() {
@@ -128,15 +217,23 @@ mod tests {
         app.preview_state.find.anchor = Some(1);
         let p = crate::view::workspace_palette();
         let mut terminal = Terminal::new(TestBackend::new(70, 5)).unwrap();
-        terminal.draw(|frame| {
-            let area = frame.area();
-            draw_file_find_bar(frame, area, &mut app, p);
-        }).unwrap();
+        terminal
+            .draw(|frame| {
+                let area = frame.area();
+                draw_file_find_bar(frame, area, &mut app, p);
+            })
+            .unwrap();
         let buffer = terminal.backend().buffer();
         for c in ["中", "文"] {
-            assert!(buffer.content().iter().any(|cell| cell.symbol() == c && cell.bg == p.selection));
+            assert!(buffer
+                .content()
+                .iter()
+                .any(|cell| cell.symbol() == c && cell.bg == p.selection));
         }
-        assert!(buffer.content().iter().any(|cell| cell.symbol() == "z" && cell.bg != p.selection));
+        assert!(buffer
+            .content()
+            .iter()
+            .any(|cell| cell.symbol() == "z" && cell.bg != p.selection));
     }
 
     #[tokio::test]
@@ -149,6 +246,7 @@ mod tests {
         app.preview_state.find.path = dir.path().join("code.log");
         app.preview_state.find.matches = vec![super::file_find::FileMatch {
             line: 1,
+            column: None,
             start,
             end: start + 6,
         }];

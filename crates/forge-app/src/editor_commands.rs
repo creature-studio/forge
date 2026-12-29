@@ -11,13 +11,14 @@ impl App {
         self.tools.editor_quick_open = true;
         if let Some(panel) = &mut self.tools.panel {
             panel.title = "Quick Open · file".into();
-            panel.detail = "Name or path · words separated by spaces · ↑/↓ select · Enter open · Esc cancel".into();
+            panel.detail =
+                "Name or path · words separated by spaces · ↑/↓ select · Enter open · Esc cancel"
+                    .into();
         }
     }
 
     pub(super) fn dispatch_editor_command(&mut self, key: KeyEvent) -> bool {
-        if !(self.editing.in_preview || self.standalone_editor)
-            || self.editing.exit_confirmation()
+        if !(self.editing.in_preview || self.standalone_editor) || self.editing.exit_confirmation()
         {
             return false;
         }

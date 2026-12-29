@@ -4,6 +4,11 @@ use super::*;
 use forge_ui::{HistoryView, ScmProjection};
 use std::sync::{Arc, Mutex};
 
+enum PendingSelection {
+    Transfer(String, StagingColumn),
+    NewestCommit,
+}
+
 pub(super) struct ScmState {
     pub(super) pending_status: Option<PendingStatus>,
     /// A refresh arrived while a status job was already running. Blocking
@@ -20,9 +25,8 @@ pub(super) struct ScmState {
     pub(super) history_sticky: Vec<usize>,
     pub(super) changes_percent: u16,
     pub(super) follow_selection: bool,
-    /// When a whole file moves between Changes and Staged, follow its path
-    /// after the asynchronous Git snapshot, not the old numeric row index.
-    pending_transfer: Option<(String, StagingColumn)>,
+    /// Only the latest navigation request may move the cursor on completion.
+    pending_selection: Option<PendingSelection>,
     pub(super) last_scm_click: Option<(Instant, usize)>,
     scm_expanded_unstaged: HashSet<String>,
     scm_expanded_staged: HashSet<String>,
@@ -58,7 +62,7 @@ impl ScmState {
             history_sticky: Vec::new(),
             changes_percent: 60,
             follow_selection: true,
-            pending_transfer: None,
+            pending_selection: None,
             last_scm_click: None,
             scm_expanded_unstaged: HashSet::new(),
             scm_expanded_staged: HashSet::new(),
@@ -144,24 +148,46 @@ impl ScmState {
         self.follow_selection = true;
         self.sticky_headers.clear();
         self.last_scm_click = None;
-        self.cancel_transfer();
+        self.pending_selection = None;
         self.set_status(None);
         self.branch.clear();
         // Do not drop an in-flight status handle or its rerun flag: the
         // blocking worker must complete, then the new root is refreshed.
     }
 
+    /// Explicit navigation supersedes a pending automatic stage/unstage jump.
+    pub(super) fn select_by_user(&mut self, index: usize) {
+        self.pending_selection = None;
+        self.follow_selection = true;
+        self.scm_selected = index;
+    }
+
+    pub(super) fn follow_newest_commit(&mut self) {
+        self.follow_selection = true;
+        self.pending_selection = Some(PendingSelection::NewestCommit);
+    }
+
+    pub(super) fn take_newest_commit_request(&mut self) -> bool {
+        if matches!(self.pending_selection, Some(PendingSelection::NewestCommit)) {
+            self.pending_selection = None;
+            return true;
+        }
+        false
+    }
+
     pub(super) fn follow_transfer(&mut self, transfer: Option<(String, StagingColumn)>) {
-        self.pending_transfer = transfer;
+        self.pending_selection =
+            transfer.map(|(path, side)| PendingSelection::Transfer(path, side));
     }
 
     pub(super) fn cancel_transfer(&mut self) {
-        self.pending_transfer = None;
+        if self.transfer_pending() {
+            self.pending_selection = None;
+        }
     }
 
-    #[cfg(test)]
     pub(super) fn transfer_pending(&self) -> bool {
-        self.pending_transfer.is_some()
+        matches!(self.pending_selection, Some(PendingSelection::Transfer(..)))
     }
 
     pub(super) fn note_status_request(&mut self, now: Instant) {
@@ -192,10 +218,8 @@ impl ScmState {
         &mut self,
         previous: Option<&ScmRow>,
         entry: Option<&forge_git::ChangeEntry>,
-        history: &HistoryView<'_>,
-        compact: bool,
+        rows: &ScmProjection,
     ) -> bool {
-        let rows = self.rows(history, compact);
         let (u, s) = self.slices();
         let found = rows.iter().position(|row| {
             if let Some(entry) = entry {
@@ -271,10 +295,14 @@ impl ScmState {
         scm_entry(row, u, s)
     }
 
-    pub(super) fn clamp_selection(&mut self, history: &HistoryView<'_>, compact: bool) {
-        self.scm_selected = self
-            .scm_selected
-            .min(self.rows(history, compact).len().saturating_sub(1));
+    /// Rebuilding the projection preserves outstanding navigation requests.
+    pub(super) fn restore_selection(&mut self, index: Option<usize>, rows: &ScmProjection) {
+        self.scm_selected = index.unwrap_or(self.scm_selected);
+        self.clamp_selection(rows);
+    }
+
+    pub(super) fn clamp_selection(&mut self, rows: &ScmProjection) {
+        self.scm_selected = self.scm_selected.min(rows.len().saturating_sub(1));
     }
 
     pub(super) fn expanded_mut(&mut self, column: StagingColumn) -> &mut HashSet<String> {
@@ -310,21 +338,22 @@ impl ScmState {
         if self.pending_write.is_some() {
             return;
         }
-        let Some((path, side)) = self.pending_transfer.clone() else {
-            return;
+        let (path, side) = match self.pending_selection.take() {
+            Some(PendingSelection::Transfer(path, side)) => (path, side),
+            other => {
+                self.pending_selection = other;
+                return;
+            }
         };
         let (u, s) = self.slices();
         let has_target = u
             .iter()
             .chain(s.iter())
             .any(|e| e.path == path && e.side == side.side());
-        if has_target {
-            if self.reveal_change(&path, side, history, compact) {
-                self.follow_selection = true;
-                self.pending_transfer = None;
-            }
-        } else if !self.status_rerun {
-            self.pending_transfer = None;
+        if has_target && self.reveal_change(&path, side, history, compact) {
+            self.follow_selection = true;
+        } else if has_target || self.status_rerun {
+            self.pending_selection = Some(PendingSelection::Transfer(path, side));
         }
     }
 }
@@ -404,6 +433,53 @@ mod tests {
     }
 
     #[test]
+    fn only_the_latest_selection_request_can_move_the_cursor() {
+        let mut scm = ScmState::new();
+        let history = history::HistoryState::default();
+        scm.follow_transfer(Some(("a.txt".into(), StagingColumn::Staged)));
+        scm.follow_newest_commit();
+        scm.reconcile_transfer(&history.view(), true);
+        scm.cancel_transfer();
+        assert!(scm.take_newest_commit_request());
+        assert!(!scm.take_newest_commit_request());
+
+        scm.follow_newest_commit();
+        scm.follow_transfer(Some(("b.txt".into(), StagingColumn::Unstaged)));
+        assert!(!scm.take_newest_commit_request());
+        assert!(scm.transfer_pending());
+    }
+
+    #[test]
+    fn explicit_selection_cancels_transfer_even_at_the_same_row() {
+        let mut scm = ScmState::new();
+        scm.follow_selection = false;
+        scm.follow_transfer(Some(("a.txt".into(), StagingColumn::Staged)));
+        scm.select_by_user(scm.scm_selected);
+        assert!(scm.follow_selection);
+        assert!(!scm.transfer_pending());
+    }
+
+    #[test]
+    fn selection_retains_side_for_partially_staged_file() {
+        let mut scm = ScmState::new();
+        let history = history::HistoryState::default();
+        let mut snapshot = StatusSnapshot::default();
+        snapshot.push_change("a.txt", GitStatus::Modified, DiffSide::Unstaged);
+        snapshot.push_change("a.txt", GitStatus::Modified, DiffSide::Staged);
+        scm.set_status(Some(snapshot));
+        let rows = scm.cached_rows(&history.view(), history.rows_revision(), true);
+        for side in [DiffSide::Staged, DiffSide::Unstaged] {
+            let entry = forge_git::ChangeEntry {
+                path: "a.txt".into(),
+                status: GitStatus::Modified,
+                side,
+            };
+            assert!(scm.retain_selected_row(None, Some(&entry), &rows));
+            assert_eq!(scm.selected_entry(&history.view(), true), Some(&entry));
+        }
+    }
+
+    #[test]
     fn transfer_tracks_path_not_row_without_app() {
         let mut scm = ScmState::new();
         let history = history::HistoryState::default();
@@ -415,7 +491,7 @@ mod tests {
             side: DiffSide::Staged,
         });
         scm.git_status = Some(snapshot);
-        scm.pending_transfer = Some((path.into(), StagingColumn::Staged));
+        scm.follow_transfer(Some((path.into(), StagingColumn::Staged)));
         scm.scm_selected = 999;
         scm.follow_selection = false;
         scm.reconcile_transfer(&history.view(), true);
@@ -424,7 +500,7 @@ mod tests {
             path
         );
         assert!(scm.follow_selection);
-        assert!(scm.pending_transfer.is_none());
+        assert!(!scm.transfer_pending());
         assert!(scm.scm_expanded_unstaged.is_empty());
     }
 
@@ -432,12 +508,12 @@ mod tests {
     fn stale_snapshot_retains_transfer_until_final_refresh() {
         let mut scm = ScmState::new();
         let history = history::HistoryState::default();
-        scm.pending_transfer = Some(("missing.txt".into(), StagingColumn::Staged));
+        scm.follow_transfer(Some(("missing.txt".into(), StagingColumn::Staged)));
         scm.status_rerun = true;
         scm.reconcile_transfer(&history.view(), false);
-        assert!(scm.pending_transfer.is_some());
+        assert!(scm.transfer_pending());
         scm.status_rerun = false;
         scm.reconcile_transfer(&history.view(), false);
-        assert!(scm.pending_transfer.is_none());
+        assert!(!scm.transfer_pending());
     }
 }

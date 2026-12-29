@@ -24,17 +24,19 @@ pub(super) fn compact_blame_label(
     variants.into_iter().find(|text| text.width() <= available)
 }
 
-pub(super) fn draw_inline_blame(
+// Keep renderer inputs explicit: geometry, attribution data and palette.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn draw_blame_attribution(
     frame: &mut Frame<'_>,
     inner: Rect,
     fallback: Rect,
-    model: &App,
+    y: Option<u16>,
+    min_end: u16,
+    blame: &forge_git::BlameLine,
+    line: usize,
     p: Palette,
 ) {
     use unicode_width::UnicodeWidthStr;
-    let Some((blame, line)) = model.current_blame() else {
-        return;
-    };
     let label = if blame.uncommitted() {
         "Uncommitted changes".to_string()
     } else {
@@ -48,6 +50,56 @@ pub(super) fn draw_inline_blame(
     };
     // Place the attribution after the current source row when space allows.
     // Full-width source stays intact; its attribution uses the reserved strip.
+    if let Some(y) = y.filter(|&y| y >= inner.y && y < inner.bottom()) {
+        let mut end = inner.x.max(min_end);
+        for x in inner.x..inner.right() {
+            if let Some(cell) = frame.buffer_mut().cell((x, y)) {
+                if cell.symbol() != " " {
+                    end = end.max(x.saturating_add(cell.symbol().width() as u16));
+                }
+            }
+        }
+        let available = inner.right().saturating_sub(end.saturating_add(3));
+        let short_age = if blame.uncommitted() {
+            "modified".to_owned()
+        } else {
+            super::blame::relative_time(blame.time)
+        };
+        let short_author = if blame.uncommitted() {
+            "Uncommitted"
+        } else {
+            blame.author.as_str()
+        };
+        if let Some(text) =
+            compact_blame_label(&label, short_author, &short_age, available as usize)
+        {
+            frame.render_widget(
+                Paragraph::new(text).style(Style::default().fg(p.fg_dim)),
+                Rect::new(end.saturating_add(3), y, available, 1),
+            );
+        }
+    }
+    // The bottom strip remains the discoverable complete attribution,
+    // regardless of whether a compact inline label could be shown.
+    if !fallback.is_empty() {
+        let full = format!("L{line}  {label}");
+        frame.render_widget(
+            Paragraph::new(full).style(Style::default().fg(p.fg_dim)),
+            fallback,
+        );
+    }
+}
+
+pub(super) fn draw_inline_blame(
+    frame: &mut Frame<'_>,
+    inner: Rect,
+    fallback: Rect,
+    model: &App,
+    p: Palette,
+) {
+    let Some((blame, line)) = model.current_blame() else {
+        return;
+    };
     let row = model
         .blame
         .cursor
@@ -60,45 +112,7 @@ pub(super) fn draw_inline_blame(
     let y = inner
         .y
         .saturating_add(row.saturating_sub(model.preview_state.presentation.preview_scroll) as u16);
-    let mut end = inner.x;
-    if y < inner.bottom() {
-        for x in inner.x..inner.right() {
-            if let Some(cell) = frame.buffer_mut().cell((x, y)) {
-                if cell.symbol() != " " {
-                    end = end.max(x.saturating_add(cell.symbol().width() as u16));
-                }
-            }
-        }
-    }
-    let available = inner.right().saturating_sub(end.saturating_add(3));
-    let short_age = if blame.uncommitted() {
-        "modified".to_owned()
-    } else {
-        super::blame::relative_time(blame.time)
-    };
-    let short_author = if blame.uncommitted() {
-        "Uncommitted"
-    } else {
-        blame.author.as_str()
-    };
-    let inline = if y < inner.bottom() {
-        compact_blame_label(&label, short_author, &short_age, available as usize)
-    } else {
-        None
-    };
-    if let Some(text) = inline {
-        frame.render_widget(
-            Paragraph::new(text).style(Style::default().fg(p.fg_dim)),
-            Rect::new(end.saturating_add(3), y, available, 1),
-        );
-    }
-    // The bottom strip remains the discoverable complete attribution,
-    // regardless of whether a compact inline label could be shown.
-    let full = format!("L{line}  {label}");
-    frame.render_widget(
-        Paragraph::new(full).style(Style::default().fg(p.fg_dim)),
-        fallback,
-    );
+    draw_blame_attribution(frame, inner, fallback, Some(y), inner.x, blame, line, p);
 }
 
 pub(crate) fn draw_blame_popup(frame: &mut Frame<'_>, area: Rect, model: &mut App, p: Palette) {

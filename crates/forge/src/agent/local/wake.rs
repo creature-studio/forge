@@ -283,9 +283,11 @@ impl Pump {
                 }
             } else {
                 results = true;
-                if let Some(name) =
-                    session_name(Some(&self.sessions), &task.worker, task.worker_name.as_deref())
-                {
+                if let Some(name) = session_name(
+                    Some(&self.sessions),
+                    &task.worker,
+                    task.worker_name.as_deref(),
+                ) {
                     if !result_workers.contains(&name) {
                         result_workers.push(name);
                     }

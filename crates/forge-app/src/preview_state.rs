@@ -1,5 +1,6 @@
 //! Preview content and cache transitions; no App or service access.
 use super::*;
+use forge_fs::TextPage;
 use forge_theme::Theme;
 use forge_ui::{draw_preview, PreviewView};
 use ratatui::{layout::Rect, Frame};
@@ -31,6 +32,12 @@ pub(super) struct PreviewNavigation {
     refresh_anchor: Option<(usize, usize)>,
 }
 
+struct PendingPreviewPage {
+    path: PathBuf,
+    from_offset: u64,
+    handle: JobHandle<Result<TextPage, FsError>>,
+}
+
 pub(super) struct PreviewState {
     document_kind: EntryKind,
     pub(super) presentation: PreviewPresentation,
@@ -39,10 +46,12 @@ pub(super) struct PreviewState {
     pub(super) markdown_code: bool,
     pub(super) commit_link_focus: Option<usize>,
     pub(super) pending_preview: Option<PendingPreview>,
-    pub(super) pending_page: Option<PendingPreviewPage>,
+    pending_page: Option<PendingPreviewPage>,
     pub(super) pending_diff: Option<PendingDiff>,
     pub(super) preview: Option<Preview>,
     pub(super) preview_loading: bool,
+    pub(super) image_revision: u64,
+    pub(super) image_worker: crate::view::image_preview::ImagePreviewWorker,
     pub(super) preview_mode: PreviewMode,
     /// Which kind of diff `file_diff` holds.
     pub(super) diff_source: DiffSource,
@@ -53,6 +62,17 @@ pub(super) struct PreviewState {
 }
 
 impl PreviewPresentation {
+    /// Read past the visible source line so replacing a paged snapshot
+    /// cannot clamp a deep scroll position back to the first page.
+    pub(super) fn refresh_through_line(&self, viewport: usize) -> usize {
+        let bottom = self.preview_scroll.saturating_add(viewport);
+        if self.text_rows.line_count() > 0 {
+            self.text_rows.row_to_source(bottom).saturating_add(16)
+        } else {
+            bottom.saturating_add(32)
+        }
+    }
+
     fn source_anchor(&self) -> Option<(usize, usize)> {
         let line = self.text_rows.source_line_at(self.preview_scroll)?;
         let range = self.text_rows.source_row_range(line)?;
@@ -70,6 +90,20 @@ impl PreviewPresentation {
 }
 
 impl PreviewState {
+    pub(super) fn refresh_target(
+        &self,
+        affected: impl FnOnce(&Path) -> bool,
+    ) -> Option<(PathBuf, EntryKind)> {
+        if !matches!(self.preview_mode, PreviewMode::File) {
+            return None;
+        }
+        let (path, kind) = match &self.pending_preview {
+            Some(request) => (&request.path, request.kind),
+            None => (&self.preview.as_ref()?.path, self.document_kind),
+        };
+        affected(path).then(|| (path.clone(), kind))
+    }
+
     pub(super) fn new() -> Self {
         Self {
             document_kind: EntryKind::File,
@@ -83,6 +117,8 @@ impl PreviewState {
             pending_diff: None,
             preview: None,
             preview_loading: false,
+            image_revision: 0,
+            image_worker: Default::default(),
             preview_mode: PreviewMode::File,
             diff_source: DiffSource::Working(DiffSide::Unstaged),
             diff_label: String::new(),
@@ -338,7 +374,7 @@ impl PreviewState {
                 hunk_start,
                 hunk_end,
                 ..
-            } if !wrap => {
+            } if !wrap || self.find.diff && horizontal_x > 0 => {
                 let half_content = (area.width as usize / 2).saturating_sub(7);
                 let max_x = cache.max_code_columns(lines).saturating_sub(half_content);
                 horizontal_x = horizontal_x.min(max_x);
@@ -407,6 +443,105 @@ impl PreviewState {
             && returned.is_none_or(|path| path == requested)
     }
 
+    fn page_cursor(&self) -> Option<(&Path, u64)> {
+        if !matches!(self.preview_mode, PreviewMode::File)
+            || self.preview_loading
+            || self.pending_preview.is_some()
+        {
+            return None;
+        }
+        let preview = self.preview.as_ref()?;
+        match &preview.content {
+            PreviewContent::Text {
+                truncated: true,
+                bytes_read,
+                ..
+            } => Some((&preview.path, *bytes_read as u64)),
+            _ => None,
+        }
+    }
+
+    pub(super) fn request_page(
+        &mut self,
+        viewport: usize,
+        rows: usize,
+        start: impl FnOnce(PathBuf, u64) -> JobHandle<Result<TextPage, FsError>>,
+    ) {
+        let remaining =
+            rows.saturating_sub(self.presentation.preview_scroll.saturating_add(viewport));
+        if self.pending_page.is_some()
+            || (remaining > viewport.max(32)
+                && self.find.jump_target.is_none()
+                && self.navigation.pending_overview_line.is_none())
+        {
+            return;
+        }
+        if let Some((path, from_offset)) = self.page_cursor() {
+            let path = path.to_owned();
+            self.pending_page = Some(PendingPreviewPage {
+                handle: start(path.clone(), from_offset),
+                path,
+                from_offset,
+            });
+        }
+    }
+
+    #[cfg(test)]
+    pub(super) fn page_pending(&self) -> bool {
+        self.pending_page.is_some()
+    }
+
+    pub(super) fn take_page_job(&mut self) -> Option<forge_jobs::JobId> {
+        self.pending_page.take().map(|page| page.handle.id)
+    }
+
+    /// Only a current, successfully consumed page can advance a pending jump.
+    pub(super) fn poll_page(&mut self) -> Option<Result<(), FsError>> {
+        let (pending, result) =
+            pending_request::take_ready(&mut self.pending_page, |page| page.handle.try_join())?;
+        if self.page_cursor() != Some((pending.path.as_path(), pending.from_offset)) {
+            return None;
+        }
+        let page = match result {
+            Ok(Ok(page)) => page,
+            Ok(Err(err)) => {
+                self.find.jump_target = None;
+                self.navigation.pending_overview_line = None;
+                return Some(Err(err));
+            }
+            Err(JobError::Cancelled | JobError::Shutdown) => return None,
+        };
+        let PreviewContent::Text {
+            lines,
+            truncated,
+            bytes_read,
+        } = &mut self.preview.as_mut()?.content
+        else {
+            return None;
+        };
+        if page.next_offset > pending.from_offset {
+            lines.extend(page.lines);
+            *bytes_read = page.next_offset as usize;
+            *truncated = !page.eof;
+        } else {
+            *truncated = false;
+        }
+        Some(Ok(()))
+    }
+
+    pub(super) fn replace_document(&mut self, document: Option<Preview>) {
+        // A replacement may have the same path and byte count as its predecessor.
+        self.pending_page = None;
+        self.preview = document;
+    }
+
+    pub(super) fn replace_file_snapshot(&mut self, preview: Preview) {
+        self.replace_document(Some(preview));
+        self.presentation.selection.clear();
+        self.presentation.markdown = MarkdownPreview::default();
+        self.presentation.text_rows.clear();
+    }
+
     /// Returns whether the caller should refresh the existing in-file search.
     pub(super) fn install_file_preview(&mut self, path: &Path, preview: Preview) -> bool {
         let same_file = self.preview.as_ref().is_some_and(|old| old.path == path);
@@ -421,11 +556,10 @@ impl PreviewState {
         } else {
             None
         };
-        self.presentation.selection.clear();
-        self.presentation.markdown = MarkdownPreview::default();
-        self.presentation.text_rows.clear();
+        self.replace_file_snapshot(preview);
         self.navigation.pending_source_line = None;
-        self.preview = Some(preview);
+        self.image_revision = self.image_revision.wrapping_add(1);
+        self.image_worker.clear();
         self.preview_loading = false;
         if !same_file {
             self.presentation.preview_scroll = 0;
@@ -434,11 +568,10 @@ impl PreviewState {
     }
 
     pub(super) fn install_file_error(&mut self, path: PathBuf, message: String) {
-        self.presentation.selection.clear();
-        self.presentation.text_rows.clear();
+        self.replace_file_snapshot(Preview::error(path, message));
         self.navigation.pending_source_line = None;
         self.navigation.refresh_anchor = None;
-        self.preview = Some(Preview::error(path, message));
+        self.image_worker.clear();
         self.preview_loading = false;
         self.presentation.preview_scroll = 0;
     }
@@ -490,6 +623,43 @@ impl PreviewState {
             usize::from(point.x - area.x),
             usize::from(area.width),
         )
+    }
+
+    pub(super) fn diff_snapshot(&mut self) -> Option<forge_ui::DiffSnapshot> {
+        let diff = self.file_diff.as_ref()?;
+        Some(self.presentation.split_cache.snapshot(&diff.lines))
+    }
+
+    pub(super) fn reveal_diff_match(
+        &mut self,
+        area: Rect,
+        row: usize,
+        column: forge_ui::DiffColumn,
+        start: usize,
+        end: usize,
+    ) {
+        let Some(diff) = self.file_diff.as_ref() else {
+            return;
+        };
+        let patch = self
+            .presentation
+            .split_cache
+            .patch_index_at(&diff.lines, row);
+        self.hunk_index = patch.and_then(|index| {
+            diff.hunks()
+                .iter()
+                .position(|h| (h.start..h.end).contains(&index))
+        });
+        let height = usize::from(area.height).max(1);
+        self.presentation.preview_scroll = row
+            .saturating_sub(height / 3)
+            .min(self.diff_row_count().saturating_sub(height));
+        let width = column
+            .windows(area.width.into())
+            .map(|w| w.len())
+            .min()
+            .unwrap_or(1);
+        self.presentation.preview_scroll_x = end.saturating_sub(width).min(start);
     }
 
     pub(super) fn diff_hunk_at(
@@ -599,6 +769,43 @@ impl PreviewState {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn preview_page_is_invalidated_by_replacement_at_the_same_offset() {
+        let mut state = PreviewState::new();
+        let jobs = JobScheduler::new();
+        let path = PathBuf::from("same.txt");
+        let document = |line: &str| Preview {
+            path: path.clone(),
+            content: PreviewContent::Text {
+                lines: vec![line.to_owned()],
+                truncated: true,
+                bytes_read: 4,
+            },
+        };
+        state.install_file_preview(&path, document("old"));
+        state.request_page(10, 1, |requested, offset| {
+            assert_eq!(requested, path);
+            assert_eq!(offset, 4);
+            jobs.spawn(JobPriority::Normal, None, async {
+                Ok(TextPage {
+                    lines: vec!["stale".into()],
+                    next_offset: 10,
+                    eof: true,
+                })
+            })
+        });
+        assert!(state.page_pending());
+        state.request_page(20, 1, |_, _| panic!("duplicate page after resize"));
+        state.install_file_preview(&path, document("new"));
+        assert!(!state.page_pending());
+        assert!(state.poll_page().is_none());
+        assert!(matches!(
+            &state.preview.unwrap().content,
+            PreviewContent::Text { lines, .. } if lines == &["new"]
+        ));
+    }
+
     #[test]
     fn source_line_is_preserved_across_width_and_wrap_changes() {
         let mut state = PreviewState::new();
@@ -616,7 +823,12 @@ mod tests {
         state.prepare_source_rows(&theme, 80, true);
         state.presentation.preview_scroll = state.presentation.text_rows.source_to_row(12);
         let original = state.presentation.preview_scroll;
+        let target = state.refresh_target(|_| true).unwrap();
+        let through = state.presentation.refresh_through_line(0);
         state.prepare_source_rows(&theme, 24, true);
+        assert_eq!(state.refresh_target(|_| true).unwrap(), target);
+        assert_eq!(state.presentation.refresh_through_line(0), through);
+        assert!(state.refresh_target(|_| false).is_none());
         assert_ne!(state.presentation.preview_scroll, original);
         assert_eq!(
             state

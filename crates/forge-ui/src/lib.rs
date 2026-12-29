@@ -43,8 +43,9 @@ pub use icons::{
 pub use list_viewport::ListViewport;
 pub use markdown::{wrap_line as wrap_text_line, MarkdownPreview};
 pub use preview_pane::{
-    diff_render_hunk_start, draw_preview, highlight_code_lines, preview_line_count, scroll_to_hunk, source_gutter_spans,
-    PreviewView, SplitRowsCache, TextLang, TextRowsCache,
+    diff_render_hunk_start, draw_preview, highlight_code_lines, preview_line_count, scroll_to_hunk,
+    source_gutter_spans, DiffColumn, DiffSnapshot, PreviewView, SplitRowsCache, TextLang,
+    TextRowsCache,
 };
 pub use scrollbar::{HorizontalScrollbar, ScrollbarDrag, VerticalScrollbar};
 pub use staging::{
@@ -60,7 +61,6 @@ pub use style::{color_mode, set_color_mode};
 pub use tree::{compact_tree_rows, find_parent_row, flatten_tree, TreeRow};
 
 /// Legacy constant — bottom staging strip removed (VS Code sidebar layout).
-#[allow(dead_code)]
 pub const STAGING_EXPANDED_HEIGHT: u16 = 10;
 
 /// Which pane currently receives keyboard focus / mouse-wheel fallback.

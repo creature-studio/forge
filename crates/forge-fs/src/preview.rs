@@ -304,7 +304,6 @@ fn format_size(size: u64) -> String {
 }
 
 /// Sync helper for tests / callers that already have bytes.
-#[allow(dead_code)]
 pub fn preview_from_bytes(path: &Path, bytes: &[u8], total_size: u64) -> Preview {
     if looks_binary(bytes) {
         return Preview {

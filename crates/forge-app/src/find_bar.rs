@@ -18,6 +18,7 @@ pub(super) struct Field<'a> {
     pub selection: Option<Range<usize>>,
 }
 pub(super) struct Panel<'a> {
+    pub title: &'static str,
     pub query: Field<'a>,
     pub replacement: Option<Field<'a>>,
     pub replace_focused: bool,
@@ -292,7 +293,7 @@ pub(super) fn draw(frame: &mut Frame<'_>, area: Rect, panel: Panel<'_>, p: Palet
     let inner = if width >= 10 && height >= 3 {
         let block = Block::default()
             .borders(Borders::ALL)
-            .title(" Find in file ")
+            .title(panel.title)
             .style(Style::default().fg(p.fg).bg(p.bg))
             .border_style(Style::default().fg(if panel.focused { p.accent } else { p.border }));
         let inside = block.inner(rect);
@@ -376,6 +377,7 @@ mod tests {
     use ratatui::{backend::TestBackend, Terminal};
     fn panel() -> Panel<'static> {
         Panel {
+            title: " Find in file ",
             query: Field {
                 text: "a中文z",
                 caret: 7,

@@ -220,20 +220,34 @@ mod tests {
         std::fs::write(&path, original).unwrap();
         let hint = crate::group_context::GROUP_COLLABORATION_HINT;
         assert!(
-            hint.len() <= 512,
+            hint.len() <= 1024,
             "keep detail in the optional context skill"
         );
         let message = discovery(&path).unwrap();
         let exe = crate::executable::command();
         assert!(message.ends_with(hint));
         assert_eq!(message.matches(hint).count(), 1);
-        assert_eq!(message.matches(&exe).count(), 1, "declare the executable only once");
+        assert_eq!(message.matches("plan:work").count(), 1);
+        assert!(message.contains("no edits") && message.contains("separate Review or Work"));
+        assert_eq!(
+            message.matches(&exe).count(),
+            1,
+            "declare the executable only once"
+        );
         assert!(
             message.len() <= hint.len() + path.to_str().unwrap().len() + exe.len() + 190,
             "keep launch overhead small as paths vary"
         );
-        assert!(hint.contains("group send") && hint.contains("--to @name") && hint.contains("--reply ID"));
-        assert!(!hint.contains("group ask") && !hint.contains("group reply") && !hint.contains("group post"));
+        assert!(
+            hint.contains("group send")
+                && hint.contains("--to @name")
+                && hint.contains("--reply ID")
+        );
+        assert!(
+            !hint.contains("group ask")
+                && !hint.contains("group reply")
+                && !hint.contains("group post")
+        );
         assert!(!message.contains(original));
         assert_eq!(std::fs::read_to_string(&path).unwrap(), original);
         let log = crate::group_context::space_directory(root.path(), 1)

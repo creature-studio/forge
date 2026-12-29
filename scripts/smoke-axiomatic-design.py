@@ -77,7 +77,7 @@ def smoke():
             key("End")
             see("alpha")
             key("C-e")
-            see("Copy selection")
+            see("Editor · Ctrl+S save")
             key("C-a")
             paste("replacement\ntext")
             key("C-s")

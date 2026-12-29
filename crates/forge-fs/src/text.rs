@@ -117,7 +117,10 @@ pub fn new_document(root: &Path, path: &Path) -> Result<TextDocument> {
 }
 
 pub fn save(mut document: TextDocument, text: String) -> Result<TextDocument> {
-    anyhow::ensure!(!document.untitled, "Choose a path before saving an untitled draft");
+    anyhow::ensure!(
+        !document.untitled,
+        "Choose a path before saving an untitled draft"
+    );
     let bytes = if document.crlf {
         text.replace('\n', "\r\n").into_bytes()
     } else {

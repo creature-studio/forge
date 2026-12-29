@@ -490,6 +490,14 @@ impl App {
     pub(crate) fn set_session_group(&mut self, id: u64, value: &str) -> bool {
         let root = terminal_sessions::TerminalSessions::root_key(self.files.root());
         let value = value.trim();
+        let prior = self.terminals.group_id(&root, value);
+        if !self.refresh_shared_groups() {
+            return false;
+        }
+        if !value.is_empty() && prior != self.terminals.group_id(&root, value) {
+            self.session.status = "Group changed in another window; choose again".into();
+            return false;
+        }
         if value.chars().count() > 80 || value.chars().any(char::is_control) {
             return false;
         }
@@ -503,11 +511,13 @@ impl App {
             self.terminals.expand_group(&root, value);
         }
         self.desktop.agent_reveal_selection = true;
-        self.save_workspace_state();
-        true
+        self.save_workspace_state()
     }
 
     pub(crate) fn create_agent_group(&mut self, value: &str) -> bool {
+        if !self.refresh_shared_groups() {
+            return false;
+        }
         let name = value.trim();
         if name.is_empty() || name.chars().count() > 80 || name.chars().any(char::is_control) {
             return false;
@@ -516,12 +526,14 @@ impl App {
         if !self.terminals.create_group(&root, name) {
             return false;
         }
+        if !self.save_workspace_state() {
+            return false;
+        }
         if let Some(id) = self.terminals.group_id(&root, name) {
             if let Err(error) = crate::group_context::ensure_file(&root, id) {
                 self.session.status = format!("Group context: {error:#}");
             }
         }
-        self.save_workspace_state();
         true
     }
 
@@ -532,10 +544,17 @@ impl App {
         action: forge_ui::ContextAction,
     ) {
         use forge_ui::ContextAction;
+        if !self.refresh_shared_groups() {
+            return;
+        }
         if root != terminal_sessions::TerminalSessions::root_key(self.files.root()) {
             return;
         }
-        let Some((name, context_id)) = self.terminals.group(&root, id).map(|g| (g.name.clone(), g.context_id())) else {
+        let Some((name, context_id)) = self
+            .terminals
+            .group(&root, id)
+            .map(|g| (g.name.clone(), g.context_id()))
+        else {
             return;
         };
         match action {
@@ -585,8 +604,9 @@ impl App {
             ContextAction::DissolveSessionGroup => {
                 if self.terminals.dissolve_group(&root, &name) {
                     self.desktop.agent_reveal_selection = true;
-                    self.save_workspace_state();
-                    self.session.status = format!("Ungrouped {name} · sessions remain running");
+                    if self.save_workspace_state() {
+                        self.session.status = format!("Ungrouped {name} · sessions remain running");
+                    }
                 }
             }
             ContextAction::ToggleSessionGroup => {
@@ -712,6 +732,9 @@ impl App {
     }
 
     pub(crate) fn apply_confirmed_group_close(&mut self, plan: GroupClosePlan) {
+        if !self.refresh_shared_groups() {
+            return;
+        }
         match self.plan_group_close(&plan.root, plan.id) {
             Ok(current) if current == plan => (),
             Ok(_) => {
@@ -726,6 +749,21 @@ impl App {
         }
         let mut closed = 0;
         for id in plan.members {
+            if !self.refresh_shared_groups()
+                || self
+                    .terminals
+                    .group(&plan.root, plan.id)
+                    .is_none_or(|g| g.name != plan.name)
+                || !self
+                    .terminals
+                    .group_members(&plan.root, plan.id)
+                    .contains(&id)
+            {
+                self.session.status = format!(
+                    "Cannot close group: stopped {closed}; Group membership changed, confirm again"
+                );
+                return;
+            }
             self.close_terminal_tab_now(id);
             if self.terminals.get(id).is_some() {
                 let reason = std::mem::take(&mut self.session.status);
@@ -736,6 +774,16 @@ impl App {
         }
         #[cfg(unix)]
         for id in &plan.detached {
+            if !self.refresh_shared_groups()
+                || !self
+                    .plan_group_close(&plan.root, plan.id)
+                    .is_ok_and(|current| current.name == plan.name && current.detached.contains(id))
+            {
+                self.session.status = format!(
+                    "Cannot close group: stopped {closed}; Group membership changed, confirm again"
+                );
+                return;
+            }
             if let Err(error) = embedded_terminal::EmbeddedTerminal::terminate_retained(id) {
                 self.session.status = format!(
                     "Cannot close group: stopped {closed}; retained session not closed: {error}"
@@ -748,8 +796,15 @@ impl App {
             self.save_workspace_state();
             closed += 1;
         }
+        if !self.refresh_shared_groups() {
+            self.session.status = format!("Cannot close group: stopped {closed}; refresh failed");
+            return;
+        }
         match self.plan_group_close(&plan.root, plan.id) {
-            Ok(remaining) if remaining.members.is_empty() && remaining.detached.is_empty() => (),
+            Ok(remaining)
+                if remaining.name == plan.name
+                    && remaining.members.is_empty()
+                    && remaining.detached.is_empty() => {}
             Ok(_) => {
                 self.session.status = format!(
                     "Cannot close group: stopped {closed}; new members remain, confirm again"
@@ -765,31 +820,50 @@ impl App {
             .remove_group_saved(&plan.root, &plan.name, None);
         self.terminals.dissolve_group(&plan.root, &plan.name);
         self.desktop.agent_reveal_selection = true;
-        self.save_workspace_state();
-        self.session.status = format!("Closed group {} · {closed} sessions", plan.name);
+        if self.save_workspace_state() {
+            self.session.status = format!("Closed group {} · {closed} sessions", plan.name);
+        }
     }
 
     pub(crate) fn bind_group_context(&mut self, root: &Path, id: u64, value: &str) -> bool {
-        if root != terminal_sessions::TerminalSessions::root_key(self.files.root()) || self.terminals.group(root,id).is_none() {
+        if !self.refresh_shared_groups() {
             return false;
         }
-        let context_id = if value.trim().is_empty() { id } else {
-            let Some(other) = self.terminals.group_id(root,value.trim()).and_then(|other| self.terminals.group(root,other)) else {
+        if root != terminal_sessions::TerminalSessions::root_key(self.files.root())
+            || self.terminals.group(root, id).is_none()
+        {
+            return false;
+        }
+        let context_id = if value.trim().is_empty() {
+            id
+        } else {
+            let Some(other) = self
+                .terminals
+                .group_id(root, value.trim())
+                .and_then(|other| self.terminals.group(root, other))
+            else {
                 return false;
             };
             other.context_id()
         };
-        if let Err(error) = crate::group_context::ensure_file(root,context_id) {
+        if let Err(error) = crate::group_context::ensure_file(root, context_id) {
             self.session.status = format!("Shared context: {error:#}");
             return false;
         }
-        if !self.terminals.set_group_context(root,id,context_id) { return false; }
-        self.save_workspace_state();
+        if !self.terminals.set_group_context(root, id, context_id) {
+            return false;
+        }
+        if !self.save_workspace_state() {
+            return false;
+        }
         self.session.status = format!("Shared context {context_id} selected for new Agents");
         true
     }
 
     pub(crate) fn rename_group_by_id(&mut self, root: &Path, id: u64, value: &str) -> bool {
+        if !self.refresh_shared_groups() {
+            return false;
+        }
         if root != terminal_sessions::TerminalSessions::root_key(self.files.root()) {
             return false;
         }
@@ -808,7 +882,6 @@ impl App {
         if !self.terminals.rename_group(&root, old, value) {
             return false;
         }
-        self.save_workspace_state();
-        true
+        self.save_workspace_state()
     }
 }

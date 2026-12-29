@@ -423,6 +423,24 @@ impl App {
                 self.show_history();
             }
             Editor => { let target = self.editor_target(); self.close_tools(); self.open_editor(target,self.preview_source_line()); },
+            EditorSave | EditorUndo | EditorRedo | EditorFind | EditorReplace
+            | EditorGotoLine | EditorClose => {
+                self.close_tools();
+                if self.editing.active() {
+                    self.session.focus = PaneFocus::Preview;
+                    let ch = match command {
+                        EditorSave => 's',
+                        EditorUndo => 'z',
+                        EditorRedo => 'y',
+                        EditorFind => 'f',
+                        EditorReplace => 'h',
+                        EditorGotoLine => 'g',
+                        EditorClose => 'w',
+                        _ => unreachable!(),
+                    };
+                    self.handle_editor_key(KeyEvent::new(KeyCode::Char(ch), KeyModifiers::CONTROL));
+                }
+            }
             EditText => {let target = self.editor_target();self.close_tools();if let Some(path)=target{self.open_text_editor(path,self.preview_source_line());}},
             Filters => self.open_tools(PanelKind::Filters),
             Hidden => {
@@ -465,6 +483,24 @@ impl App {
             Extension => self.prompt(PromptAction::Extension,"Filter extension",self.workspace_filter.extension.clone(),"Extension without wildcard, e.g. rs or ts · empty clears"),
             Exclusions => self.prompt(PromptAction::Exclusions,"Excluded directory names",if self.workspace_filter.excluded.is_empty() { "target,node_modules".into() } else { self.workspace_filter.excluded.clone() },"Comma-separated names · .git is always hidden · use a comma alone to clear defaults"),
             Discard => self.discard_selection(),
+            RemoteBranches => self.open_tools(PanelKind::Git(GitQuery::RemoteBranches)),
+            GitOperations => self.open_tools(PanelKind::Git(GitQuery::Operations)),
+            Reflog => self.open_tools(PanelKind::Git(GitQuery::Reflog)),
+            UndoCommit => self.open_tools(PanelKind::Git(GitQuery::UndoCommit)),
+            ChangeSummary => {
+                let scope = match current {
+                    Some(path) => {
+                        let Some(relative) = self.repo_root().and_then(|root| path.strip_prefix(root).ok())
+                            .and_then(Path::to_str) else {
+                            self.session.status = "Select a path inside the repository".into();
+                            return;
+                        };
+                        if relative.is_empty() { ".".into() } else { relative.to_owned() }
+                    }
+                    None => ".".into(),
+                };
+                self.open_tools(PanelKind::Git(GitQuery::Summary(scope)));
+            }
             Branches => self.open_tools(PanelKind::Git(GitQuery::Branches)), Stashes => self.open_tools(PanelKind::Git(GitQuery::Stashes)), Conflicts => self.open_tools(PanelKind::Git(GitQuery::Conflicts)),
             Amend => self.prompt(PromptAction::Amend,"Amend latest commit",String::new(),"New commit message · includes ALL staged changes · rewrites HEAD · confirmation follows"),
             Sync => self.open_tools(PanelKind::Git(GitQuery::Sync)), Fetch => self.start_tool_operation(Operation::Git(GitAction::Fetch),Some(PanelKind::Git(GitQuery::Sync))),
@@ -487,6 +523,17 @@ impl App {
 
     pub(crate) fn submit_prompt(&mut self, action: PromptAction, value: String) {
         use PromptAction::*;
+        if let HistoryFilter(search) = &action {
+            match search.filtered(&value) {
+                Ok(query) => self.open_tools(PanelKind::Git(query)),
+                Err(message) => {
+                    if let Some(panel) = &mut self.tools.panel {
+                        panel.message = message;
+                    }
+                }
+            }
+            return;
+        }
         if matches!(
             action,
             AgentId | AgentName(_) | AgentLaunch(..) | AgentLeader(..) | DeleteAgent(_)
@@ -1010,6 +1057,15 @@ impl App {
     }
 
     pub(crate) fn start_tool_operation(&mut self, operation: Operation, after: Option<PanelKind>) {
+        if matches!(&operation, Operation::Git(GitAction::Execute(plan)) if plan.changes_files())
+            && self.any_editor_dirty()
+        {
+            if let Some(panel) = &mut self.tools.panel {
+                panel.message =
+                    "Save or close unsaved editors before applying this Git operation".into();
+            }
+            return;
+        }
         if self.write_busy() {
             if let Some(p) = &mut self.tools.panel {
                 p.message = self.session.status.clone();
@@ -1069,81 +1125,87 @@ impl App {
             &operation,
             Operation::Files(FileOperation::Paste { copy: false, .. })
         );
-        self.tools.after = after;
+        let git_plan = matches!(&operation, Operation::Git(GitAction::Execute(_)));
         self.tools.pending_discard_path = match &operation {
             Operation::DiscardHunk { diff, .. } | Operation::DiscardSelection { diff, .. } => {
                 Some(diff.repo_root.join(&diff.path))
             }
             _ => None,
         };
-        self.tools.pending_task = Some(self.services.jobs.spawn(
-            JobPriority::High,
-            Some("tools:write".into()),
-            async move {
-                let message = match operation {
-                    Operation::Quit
-                    | Operation::CloseSession(_)
-                    | Operation::CloseSessionGroup(_)
-                    | Operation::RestartSession(_)
-                    | Operation::FinishRestart { .. }
-                    | Operation::CloseRetainedSession { .. }
-                    | Operation::ForgetSavedSession { .. } => {
-                        unreachable!("session lifecycle is handled synchronously")
-                    }
-                    Operation::Files(op) => {
-                        tokio::task::spawn_blocking(move || forge_fs::workspace::operate(&root, op))
-                            .await??
-                    }
-                    Operation::Git(action) => git.write.action(&repo, action).await?,
-                    Operation::Stage { paths, stage } => {
-                        if stage {
-                            git.stage_paths(&repo, &paths).await?;
-                        } else {
-                            git.unstage_paths(&repo, &paths).await?;
+        let handle =
+            self.services
+                .jobs
+                .spawn(JobPriority::High, Some("tools:write".into()), async move {
+                    let message = match operation {
+                        Operation::Quit
+                        | Operation::CloseSession(_)
+                        | Operation::CloseSessionGroup(_)
+                        | Operation::RestartSession(_)
+                        | Operation::FinishRestart { .. }
+                        | Operation::CloseRetainedSession { .. }
+                        | Operation::ForgetSavedSession { .. } => {
+                            unreachable!("session lifecycle is handled synchronously")
                         }
-                        format!(
-                            "{} {} files",
-                            if stage { "Staged" } else { "Unstaged" },
-                            paths.len()
-                        )
-                    }
-                    Operation::Line { diff, index } => {
-                        git.write.apply_line(&repo, &diff, index).await?;
-                        format!(
-                            "{} line {} in {}",
-                            if diff.side == DiffSide::Unstaged {
-                                "Staged"
+                        Operation::Files(op) => {
+                            tokio::task::spawn_blocking(move || {
+                                forge_fs::workspace::operate(&root, op)
+                            })
+                            .await??
+                        }
+                        Operation::Git(action) => git.write.action(&repo, action).await?,
+                        Operation::Stage { paths, stage } => {
+                            if stage {
+                                git.stage_paths(&repo, &paths).await?;
                             } else {
-                                "Unstaged"
-                            },
-                            index + 1,
-                            diff.path
-                        )
-                    }
-                    Operation::DiscardHunk { diff, hunk } => {
-                        git.write.discard_hunk(&repo, &diff, &hunk).await?;
-                        format!("Discarded hunk in {}", diff.path)
-                    }
-                    Operation::DiscardSelection {
-                        diff,
-                        hunk,
-                        indices,
-                    } => {
-                        git.write
-                            .apply_selection(&repo, &diff, &hunk, &indices, true)
-                            .await?;
-                        format!("Discarded {} diff rows in {}", indices.len(), diff.path)
-                    }
-                };
-                Ok(if fetch {
-                    format!("Fetch completed: {message}")
-                } else if message.is_empty() {
-                    "Operation completed".into()
-                } else {
-                    message
-                })
-            },
-        ));
+                                git.unstage_paths(&repo, &paths).await?;
+                            }
+                            format!(
+                                "{} {} files",
+                                if stage { "Staged" } else { "Unstaged" },
+                                paths.len()
+                            )
+                        }
+                        Operation::Line { diff, index } => {
+                            git.write.apply_line(&repo, &diff, index).await?;
+                            format!(
+                                "{} line {} in {}",
+                                if diff.side == DiffSide::Unstaged {
+                                    "Staged"
+                                } else {
+                                    "Unstaged"
+                                },
+                                index + 1,
+                                diff.path
+                            )
+                        }
+                        Operation::DiscardHunk { diff, hunk } => {
+                            git.write.discard_hunk(&repo, &diff, &hunk).await?;
+                            format!("Discarded hunk in {}", diff.path)
+                        }
+                        Operation::DiscardSelection {
+                            diff,
+                            hunk,
+                            indices,
+                        } => {
+                            git.write
+                                .apply_selection(&repo, &diff, &hunk, &indices, true)
+                                .await?;
+                            format!("Discarded {} diff rows in {}", indices.len(), diff.path)
+                        }
+                    };
+                    Ok(if fetch {
+                        format!("Fetch completed: {message}")
+                    } else if message.is_empty() {
+                        "Operation completed".into()
+                    } else {
+                        message
+                    })
+                });
+        self.tools.pending_task = Some(PendingToolTask {
+            handle,
+            after,
+            git_plan,
+        });
         let mut panel = Panel::new(PanelKind::Text, "Working");
         panel.message = "Operation in progress… · Esc closes this view; operation continues".into();
         self.tools.panel = Some(panel);

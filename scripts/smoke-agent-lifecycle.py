@@ -79,7 +79,7 @@ with tempfile.TemporaryDirectory(prefix="forge-agent-life-") as tmp:
         hit("+ Group", True)
         wait(lambda s: "New group" in s, "group prompt")
         terminal.send(b"Build\r")
-        hit("▹ Build", True)
+        hit("▹ Build", True, 2)
         hit("New agent in group")
         hit("Agent · Life fixture")
         wait(lambda s: any("Build (1)" in r[:24] for r in s.splitlines()) and any("Life fixture" in r[:24] for r in s.splitlines()), "grouped agent")
@@ -119,7 +119,7 @@ with tempfile.TemporaryDirectory(prefix="forge-agent-life-") as tmp:
             print("PASS: quit Forge → natural exit → Recent without refresh; live slot released", flush=True)
             raise SystemExit(0)
         # Existing sessions can be reattached at the limit.
-        hit("Life fixture", True, 2)
+        hit("Running in back", True, 2)
         hit("Reattach")
         wait(lambda s: "Reattached original terminal" in s, "reattach at capacity")
         assert sessions()[0]["pid"] == original["pid"]
@@ -129,7 +129,7 @@ with tempfile.TemporaryDirectory(prefix="forge-agent-life-") as tmp:
         config.write_text(initial_config)
         terminal = Terminal(root, env)
         enter()
-        hit("Life fixture", True, 2)
+        hit("Running in back", True, 2)
         hit("Reattach")
         proof = base / "proof"
         terminal.send(f"printf '%s' \"$FORGE_LIFE\" > {proof}\r".encode())

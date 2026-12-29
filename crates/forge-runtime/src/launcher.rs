@@ -102,7 +102,7 @@ impl Endpoint {
         };
         let mut current = ManagementClient::new(client, unix::VERSION);
         match current.status() {
-            Ok(info) => return Ok(Some((current, info))),
+            Ok(info) => Ok(Some((current, info))),
             Err(first) => {
                 if unix::VERSION == 1 {
                     return Err(first);

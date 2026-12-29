@@ -8,7 +8,15 @@ use std::time::{Duration, Instant};
 fn completed_turn_can_wake_until_the_next_input_even_if_pixels_do_not_change() {
     let workspace = tempfile::tempdir().unwrap();
     let host = Host::default();
-    let script = r#"stty -echo -icanon; printf '\033]7501;state=idle\033\\'; dd bs=1 count=1 2>/dev/null >/dev/null; printf '\033]7501;state=working\033\\\033]7501;state=done\033\\'; exec sleep 15"#;
+    let script = r#"
+        stty -echo -icanon
+        printf '\033]7501;state=idle\033\\'
+        dd bs=1 count=1 2>/dev/null >/dev/null
+        while [ ! -f redraw ]; do sleep 0.02; done
+        printf 'redraw'
+        dd bs=1 count=1 2>/dev/null >/dev/null
+        printf '\033]7501;state=working\033\\\033]7501;state=done\033\\'
+        exec sleep 15"#;
     let session = host
         .create(Launch {
             program: "/bin/sh".into(),
@@ -52,6 +60,29 @@ fn completed_turn_can_wake_until_the_next_input_even_if_pixels_do_not_change() {
     let idle = observe(Phase::Idle);
     let epoch = host.input_epoch(id).unwrap();
     assert_eq!(epoch, 0);
+    assert!(host
+        .droid_input_evidence(id, epoch, idle.view.revision, true)
+        .unwrap());
+    assert!(!host
+        .droid_input_evidence(id, epoch, idle.view.revision, false)
+        .unwrap());
+    // A previous input must not permanently disqualify an idle Droid.
+    host.input(id, b"x").unwrap();
+    let epoch = host.input_epoch(id).unwrap();
+    let stale = observe(Phase::Idle);
+    assert!(!host
+        .droid_input_evidence(id, epoch, stale.view.revision, true)
+        .unwrap());
+    std::fs::write(workspace.path().join("redraw"), "").unwrap();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let idle = loop {
+        let frame = observe(Phase::Idle);
+        if frame.view.revision > stale.view.revision {
+            break frame;
+        }
+        assert!(Instant::now() < deadline);
+        std::thread::sleep(Duration::from_millis(10));
+    };
     assert!(host
         .droid_input_evidence(id, epoch, idle.view.revision, true)
         .unwrap());

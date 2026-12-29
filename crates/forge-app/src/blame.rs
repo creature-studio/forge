@@ -152,8 +152,18 @@ impl App {
     /// File content is the only eligible target. A directory selection does
     /// not create a preview or initiate a blame request for that directory.
     pub(super) fn blame_path(&self) -> Option<PathBuf> {
-        if !self.config.git.blame.enabled
-            || self.in_git_sidebar()
+        if !self.config.git.blame.enabled {
+            return None;
+        }
+        if self.editing.active() {
+            return self
+                .editing
+                .view
+                .as_ref()
+                .and_then(|view| view.blame_target())
+                .map(|(path, _)| path.to_path_buf());
+        }
+        if self.in_git_sidebar()
             || self.preview_state.preview_loading
             || !matches!(self.preview_state.preview_mode, PreviewMode::File)
         {
@@ -231,7 +241,13 @@ impl App {
             .iter()
             .find(|c| c.key.path == path)
             .cloned();
-        let expected = source_hash(self.preview_state.preview.as_ref().unwrap());
+        let expected = self
+            .preview_state
+            .preview
+            .as_ref()
+            .filter(|preview| preview.path == path)
+            .map(source_hash)
+            .unwrap_or(0);
         let git = self.services.git;
         let target = path.clone();
         let handle =
@@ -260,13 +276,17 @@ impl App {
                             // Never install that truncated snapshot over an
                             // incrementally loaded preview (even after EOF),
                             // or line numbers and the byte cursor become invalid.
-                            let current_complete = matches!(
-                                self.preview_state.preview.as_ref().map(|p| &p.content),
-                                Some(PreviewContent::Text {
-                                    truncated: false,
-                                    ..
-                                })
-                            );
+                            let current_complete =
+                                self.preview_state.preview.as_ref().is_some_and(|preview| {
+                                    preview.path == path
+                                        && matches!(
+                                            preview.content,
+                                            PreviewContent::Text {
+                                                truncated: false,
+                                                ..
+                                            }
+                                        )
+                                });
                             let fresh_complete = matches!(
                                 &fresh.content,
                                 PreviewContent::Text {
@@ -277,11 +297,7 @@ impl App {
                             if current_complete && fresh_complete {
                                 // Small, fully loaded files retain the existing
                                 // blame-driven external edit refresh behavior.
-                                self.preview_state.preview = Some(fresh);
-                                self.preview_state.presentation.markdown =
-                                    MarkdownPreview::default();
-                                self.preview_state.presentation.text_rows.clear();
-                                self.preview_state.presentation.selection.clear();
+                                self.preview_state.replace_file_snapshot(fresh);
                                 self.blame.cursor = None;
                             }
                         }
@@ -310,27 +326,31 @@ impl App {
 
     pub(super) fn current_blame(&self) -> Option<(&BlameLine, usize)> {
         let path = self.blame_path()?;
-        // Formatted Markdown hides source syntax and does not provide source
-        // offsets. Only its Code tab can safely attribute individual lines.
-        if self.markdown_available() && !self.preview_state.markdown_code {
-            return None;
-        }
-        let row = self
-            .blame
-            .cursor
-            .as_ref()
-            .filter(|(p, _, scroll)| {
-                p == &path && *scroll == self.preview_state.presentation.preview_scroll
-            })
-            .map_or(
-                self.preview_state.presentation.preview_scroll,
-                |(_, row, _)| *row,
-            );
-        let line = self
-            .preview_state
-            .presentation
-            .text_rows
-            .source_line_at(row)?;
+        let line = if self.editing.active() {
+            let (_, line) = self.editing.view.as_ref()?.blame_target()?;
+            line
+        } else {
+            // Formatted Markdown hides source syntax and does not provide source
+            // offsets. Only its Code tab can safely attribute individual lines.
+            if self.markdown_available() && !self.preview_state.markdown_code {
+                return None;
+            }
+            let row = self
+                .blame
+                .cursor
+                .as_ref()
+                .filter(|(p, _, scroll)| {
+                    p == &path && *scroll == self.preview_state.presentation.preview_scroll
+                })
+                .map_or(
+                    self.preview_state.presentation.preview_scroll,
+                    |(_, row, _)| *row,
+                );
+            self.preview_state
+                .presentation
+                .text_rows
+                .source_line_at(row)?
+        };
         let cached = self.blame.active.as_ref().filter(|c| c.key.path == path)?;
         let blame = cached.lines.as_ref().ok()?.get(line.saturating_sub(1))?;
         if blame.uncommitted() && !self.config.git.blame.show_uncommitted {

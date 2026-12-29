@@ -106,7 +106,8 @@ with tempfile.TemporaryDirectory(prefix='forge-settings-') as folder:
         assert 'confirm_exit = false' in path.read_text()
         select('Configure Agent / Shell profiles')
         send('Enter')
-        assert 'config.toml' in screen(), screen()
+        editor = screen()
+        assert 'config.toml' in editor and 'other_option = "preserved"' in editor, editor
         send('Escape')
         send('C-q')
         assert sp.run(['tmux','-L',sock,'has-session','-t','ux'],capture_output=True).returncode != 0

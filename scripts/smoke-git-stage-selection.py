@@ -71,6 +71,17 @@ with tempfile.TemporaryDirectory(prefix="forge-stage-select-") as temp:
         while time.monotonic() < deadline and not selected_file("CHANGES"):
             time.sleep(.15)
         assert selected_file("CHANGES"), "Could not select CHANGES/a.txt\n"+"\n".join(screen())
+        send("Tab")
+        send("C-f")
+        send("base")
+        deadline = time.monotonic() + 5
+        while time.monotonic() < deadline and not any("1/1" in row and "base" in row for row in screen()):
+            time.sleep(.1)
+        assert any("1/1" in row and "base" in row for row in screen()), "\n".join(screen())
+        send("Escape")
+        send("Tab")
+        assert git("diff", "--cached", "--name-only") == "b.txt"
+        print("PASS: Ctrl+F finds deleted text without changing staged files")
         send("M-a")
         deadline = time.monotonic() + 9
         while time.monotonic() < deadline:
@@ -93,6 +104,94 @@ with tempfile.TemporaryDirectory(prefix="forge-stage-select-") as temp:
             + "\n".join(screen()))
         assert git("diff", "--cached", "--name-only") == "b.txt", "Other staged file changed"
         print("PASS: Alt+u restores a.txt to CHANGES without touching other staged files")
+        def wait_for(marker):
+            deadline = time.monotonic() + 8
+            while time.monotonic() < deadline:
+                if marker in "\n".join(screen()):
+                    return
+                time.sleep(.1)
+            raise AssertionError(marker + "\n" + "\n".join(screen()))
+
+        send("C-k", "Git change summary", "Enter")
+        wait_for("Scope: a.txt")
+        wait_for("Untracked (0)")
+        send("Escape")
+        send("M-b")
+        wait_for("compare / merge / rebase")
+        send("I")
+        wait_for("Target only: 0")
+        send("Escape")
+        send("Escape")
+        send("C-k", "Git Reflog", "Enter")
+        wait_for("HEAD@{0}")
+        send("Enter")
+        wait_for("Create recovery/")
+        send("Enter")
+        wait_for("Confirm")
+        send("Escape")
+        assert git("branch", "--list", "recovery/*") == ""
+        assert git("diff", "--cached", "--name-only") == "b.txt"
+        print("PASS: review scope, compare branches and cancel recovery without Git writes")
+        send("Escape")
+        send("Escape")
+        git("commit", "-qam", "current")
+        (root / "b.txt").write_text("extra change\n")
+        git("commit", "-qam", "extra")
+        old_head = git("rev-parse", "HEAD")
+        send("C-k", "Commit history", "Enter")
+        wait_for("I interactive rebase")
+        send("/")
+        wait_for("Filter history")
+        send("author:Forge sha:" + old_head[:8] + " extra", "Enter")
+        wait_for("Commits 1–1")
+        send("Enter")
+        wait_for("Commit details")
+        send("Escape")
+        wait_for("Filter: author:Forge")
+        assert git("rev-parse", "HEAD") == old_head
+        print("PASS: filtered commit history retains the query after viewing details")
+        send("Escape")
+        send("C-k", "Commit history", "Enter")
+        wait_for("I interactive rebase")
+        send("Home", "Down", "I")
+        wait_for("Oldest first")
+        send("Down", "f", "Enter")
+        wait_for("Backup: recovery/")
+        send("Escape")
+        wait_for("fixup")
+        assert git("rev-parse", "HEAD") == old_head
+        send("Enter", "Enter")
+        deadline = time.monotonic() + 8
+        while time.monotonic() < deadline and git("rev-parse", "HEAD") == old_head:
+            time.sleep(.1)
+        wait_for("Git operations")
+        assert git("log", "-1", "--format=%s") == "current"
+        assert git("rev-parse", "recovery/rebase-" + old_head[:12]) == old_head
+        assert (root / "b.txt").read_text() == "extra change\n"
+        print("PASS: interactive rebase restores draft, combines commits and backs up HEAD")
+        send("Escape")
+        git("switch", "-qc", "feature", "HEAD^")
+        (root / "a.txt").write_text("feature a\n")
+        git("commit", "-qam", "incoming")
+        git("switch", "-q", "main")
+        git("config", "merge.conflictStyle", "diff3")
+        merge = sp.run(["git", "merge", "feature"], cwd=root, capture_output=True)
+        assert merge.returncode == 1 and git("ls-files", "-u")
+        original = (root / "a.txt").read_bytes()
+        send("C-k", "Conflicts", "Enter")
+        wait_for("V three-way review")
+        send("V")
+        wait_for("Base → Ours")
+        send("Enter")
+        wait_for("Conflict 1/1")
+        send("M-4")
+        wait_for("No complete conflicts")
+        wait_for("base a")
+        send("C-z")
+        wait_for("Conflict 1/1")
+        assert (root / "a.txt").read_bytes() == original and git("ls-files", "-u")
+        print("PASS: three-way review and undo Base preserve worktree and index")
+        send("Escape")
         send("q")
     finally:
         sp.run(["tmux", "-L", sock, "kill-server"], capture_output=True)

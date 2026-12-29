@@ -1,12 +1,14 @@
 //! Human Group chat presentation. The existing Group log owns messages and wake delivery.
 use super::*;
+use crate::group_space::mentions::{mention_char, mention_start, mention_tokens};
 use crate::group_space::{Entry as Message, Space, Target};
 use ratatui::layout::{Position, Rect};
 use std::collections::HashSet;
 use std::sync::atomic::{AtomicU64, Ordering};
 use tui_input::{backend::crossterm::EventHandler, Input, InputRequest};
-use unicode_segmentation::UnicodeSegmentation;
 use unicode_width_editor::UnicodeWidthStr;
+pub(super) mod image_label;
+mod selection;
 
 #[derive(Clone, Debug, Eq, Hash, PartialEq)]
 struct ChatKey {
@@ -21,7 +23,15 @@ pub(super) struct State {
     chats: HashMap<ChatKey, Chat>,
 }
 
+/// Identity of one draft. Replaced when a send empties the draft, so an
+/// outer paste that was authorized for the old draft cannot land in the next.
+static DRAFT_ID: AtomicU64 = AtomicU64::new(1);
+
 pub(super) struct Chat {
+    draft_id: u64,
+    pub(super) selection: selection::Selection,
+    quote: Option<(u64, std::ops::Range<usize>)>,
+    pub(super) remove_quote: Rect,
     pub(super) draft: Input,
     pub(super) messages: Vec<Message>,
     pub(super) goal_receipts: Option<(u64, u64, Vec<String>)>,
@@ -46,6 +56,7 @@ pub(super) struct Chat {
     signature: Option<(u64, std::time::SystemTime)>,
     checked: Option<Instant>,
     members_checked: Option<Instant>,
+    coordination_available: bool,
     members: Vec<Member>,
     member_error: Option<String>,
     key: Option<(String, Vec<Target>, bool, String)>,
@@ -53,7 +64,11 @@ pub(super) struct Chat {
 impl Default for Chat {
     fn default() -> Self {
         Self {
+            draft_id: DRAFT_ID.fetch_add(1, Ordering::Relaxed),
             draft: Input::default(),
+            selection: Default::default(),
+            quote: None,
+            remove_quote: Rect::default(),
             messages: vec![],
             goal_receipts: None,
             error: None,
@@ -77,6 +92,7 @@ impl Default for Chat {
             signature: None,
             checked: None,
             members_checked: None,
+            coordination_available: false,
             members: vec![],
             member_error: None,
             key: None,
@@ -90,7 +106,12 @@ pub(super) struct Member {
     pub(super) handle: String,
     pub(super) profile: Option<String>,
     pub(super) rules_pending: bool,
+    consultation: Option<crate::group_space::coordination::Claim>,
 }
+
+// A picker-only ID: live runtime IDs are nonempty. Never persist or pin it.
+const ALL_MENTION_ID: &str = "";
+const ALL_MENTION_HANDLE: &str = "all";
 
 pub(super) struct MentionPopup {
     pub(super) query: String,
@@ -100,6 +121,8 @@ pub(super) struct MentionPopup {
 
 pub(super) struct ComposerView {
     pub(super) lines: Vec<String>,
+    /// Byte ranges of each line that are image labels, drawn in accent.
+    pub(super) marks: Vec<Vec<std::ops::Range<usize>>>,
     pub(super) cursor_row: usize,
     pub(super) cursor_col: usize,
     pub(super) top_row: usize,
@@ -113,17 +136,6 @@ struct MentionSpan {
     query: String,
 }
 
-/// Whitespace/punctuation and CJK prose can introduce a mention; an
-/// embedded ASCII local part such as name@example.com is not a mention.
-fn mention_boundary(before: Option<char>) -> bool {
-    before.is_none_or(|c| c.is_whitespace()
-        || matches!(c, '(' | '[' | '{' | '（' | '：' | ':' | ',' | '，' | '。' | '！' | '？' | '、')
-        || matches!(c as u32, 0x3040..=0x30ff | 0x3400..=0x4dbf | 0x4e00..=0x9fff | 0xac00..=0xd7af | 0x20000..=0x323af))
-}
-fn mention_char(c: char) -> bool {
-    c.is_alphanumeric() || c == '_' || c == '-'
-}
-
 fn mention_at_cursor(text: &str, cursor: usize) -> Option<MentionSpan> {
     let chars: Vec<_> = text.chars().collect();
     let cursor = cursor.min(chars.len());
@@ -135,7 +147,15 @@ fn mention_at_cursor(text: &str, cursor: usize) -> Option<MentionSpan> {
         return None;
     }
     let start = left - 1;
-    if !mention_boundary(start.checked_sub(1).map(|i| chars[i])) {
+    let line_start = chars[..start]
+        .iter()
+        .rposition(|&c| c == '\n')
+        .map_or(0, |i| i + 1);
+    if chars[line_start..start].starts_with(&['>', ' ']) {
+        return None;
+    }
+    let prefix: String = chars[line_start..start].iter().collect();
+    if !mention_start(&prefix) {
         return None;
     }
     let mut end = cursor;
@@ -159,12 +179,14 @@ fn mention_at_cursor(text: &str, cursor: usize) -> Option<MentionSpan> {
 struct ComposerRow {
     text: String,
     stops: Vec<(usize, usize)>,
+    marks: Vec<std::ops::Range<usize>>,
 }
 impl ComposerRow {
     fn new(start: usize) -> Self {
         Self {
             text: String::new(),
             stops: vec![(start, 0)],
+            marks: vec![],
         }
     }
     fn end(&self) -> (usize, usize) {
@@ -181,24 +203,39 @@ impl ComposerRow {
             .0
     }
 }
+/// Forge image paths that are drawn as a label at this composer width.
+fn composer_images(text: &str, width: usize) -> Vec<image_label::Image> {
+    image_label::fit(image_label::images(text), width.max(1))
+}
 fn composer_rows(text: &str, width: usize) -> Vec<ComposerRow> {
     let width = width.max(1);
+    let images = composer_images(text, width);
     let mut rows = vec![ComposerRow::new(0)];
     let mut at = 0usize;
-    for cluster in text.graphemes(true) {
-        let count = cluster.chars().count();
-        if cluster == "\n" {
+    for (src, image) in image_label::clusters(text, 0..text.len(), &images) {
+        let source = &text[src];
+        let count = source.chars().count();
+        if source == "\n" {
             at += count;
             rows.push(ComposerRow::new(at));
             continue;
         }
-        let cells = UnicodeWidthStr::width(cluster);
+        let label = image.map(image_label::Image::label);
+        let cluster = label.as_deref().unwrap_or(source);
+        let cells = match &label {
+            Some(label) => label.len(),
+            None => UnicodeWidthStr::width(cluster),
+        };
         let current = rows.last().unwrap();
         if !current.text.is_empty() && current.end().1.saturating_add(cells) > width {
             rows.push(ComposerRow::new(at));
         }
         let row = rows.last_mut().unwrap();
         let col = row.end().1;
+        if label.is_some() {
+            row.marks
+                .push(row.text.len()..row.text.len() + cluster.len());
+        }
         row.text.push_str(cluster);
         at += count;
         row.stops.push((at, col.saturating_add(cells)));
@@ -222,11 +259,13 @@ fn composer_cursor(rows: &[ComposerRow], cursor: usize) -> (usize, usize) {
         .unwrap_or(0);
     (row, col)
 }
-fn grapheme_bounds(text: &str) -> Vec<usize> {
+/// Cursor stops in character indices; a drawn image label is a single stop.
+fn grapheme_bounds(text: &str, width: usize) -> Vec<usize> {
+    let images = composer_images(text, width);
     let mut at = 0usize;
     let mut bounds = vec![0];
-    for g in text.graphemes(true) {
-        at += g.chars().count();
+    for (src, _) in image_label::clusters(text, 0..text.len(), &images) {
+        at += text[src].chars().count();
         bounds.push(at);
     }
     bounds
@@ -244,6 +283,31 @@ fn signature(key: &ChatKey) -> Option<(u64, std::time::SystemTime)> {
 }
 
 impl Chat {
+    pub(super) fn round_status(
+        &self,
+        round: &crate::group_space::coordination::Round,
+        now: u64,
+    ) -> String {
+        let summary = round.summary(now);
+        let Some(id) = round.waiting(now) else {
+            return summary;
+        };
+        let evidence = if self.member_error.is_some() {
+            "runtime unknown"
+        } else if let Some(member) = self.members.iter().find(|m| m.target.id == id) {
+            if !self.coordination_available {
+                "@all unavailable on host"
+            } else if member.consultation.is_some() && member.consultation == round.phase(id, now) {
+                "reminder attempted"
+            } else {
+                "no reminder recorded"
+            }
+        } else {
+            "offline"
+        };
+        format!("{summary} · {evidence}")
+    }
+
     fn refresh(&mut self, key: &ChatKey, force: bool) {
         let sig = signature(key);
         if !force && self.checked.is_some() && sig == self.signature {
@@ -259,6 +323,9 @@ impl Chat {
                     messages.remove(0);
                 }
                 self.messages = messages;
+                if self.selection.active() && self.selected_text().is_none() {
+                    self.selection.clear();
+                }
                 if self
                     .error
                     .as_deref()
@@ -276,6 +343,8 @@ impl Chat {
     }
 
     fn reset_hit_areas(&mut self) {
+        self.remove_quote = Rect::default();
+        self.selection = Default::default();
         self.history = Rect::default();
         self.composer = Rect::default();
         self.send = Rect::default();
@@ -322,7 +391,42 @@ impl Chat {
         }
     }
 
+    /// Saves a validated image and inserts only its absolute path. The agent
+    /// reads the file; nothing is sent until the user sends the message.
+    fn insert_image(&mut self, mime: &str, bytes: &[u8]) {
+        let room = crate::group_space::MAX_TEXT.saturating_sub(self.draft.value().len());
+        // Keep the address a separate token even when pasted directly into text.
+        let cursor = self.draft.cursor();
+        let left = cursor
+            .checked_sub(1)
+            .and_then(|i| self.draft.value().chars().nth(i));
+        let right = self.draft.value().chars().nth(cursor);
+        let before = if left.is_some_and(|c| !c.is_whitespace()) {
+            " "
+        } else {
+            ""
+        };
+        let after = if right.is_some_and(|c| !c.is_whitespace()) {
+            " "
+        } else {
+            ""
+        };
+        match forge_runtime::image_attachment::stage_shared(mime, bytes) {
+            Ok(path) => match path.to_str() {
+                Some(text) if before.len() + text.len() + after.len() <= room => {
+                    self.insert(&format!("{before}{text}{after}"))
+                }
+                _ => {
+                    let _ = std::fs::remove_file(&path);
+                    self.error = Some("Message is at the size limit".into());
+                }
+            },
+            Err(error) => self.error = Some(format!("Could not save pasted image: {error}")),
+        }
+    }
+
     fn text_changed(&mut self) {
+        self.selection.clear();
         self.key = None;
         self.error = None;
         self.mention_selected = None;
@@ -340,7 +444,24 @@ impl Chat {
             .retain(|token, _| tokens.contains(token));
     }
 
+    fn composer_width(&self) -> usize {
+        self.composer.width.max(1) as usize
+    }
+
     fn set_cursor(&mut self, at: usize, vertical: bool) {
+        // Never rest inside a drawn image label; the path is one stop.
+        let at = {
+            let text = self.draft.value();
+            composer_images(text, self.composer_width())
+                .iter()
+                .find_map(|image| {
+                    let start = text[..image.src.start].chars().count();
+                    let end = start + text[image.src.clone()].chars().count();
+                    (start < at && at < end)
+                        .then(|| if at - start < end - at { start } else { end })
+                })
+                .unwrap_or(at)
+        };
         self.draft = Input::new(self.draft.value().to_owned()).with_cursor(at);
         self.mention_selected = None;
         self.invalidate_mention_render();
@@ -377,7 +498,7 @@ impl Chat {
             return None;
         }
         let query = span.query.to_lowercase();
-        let items: Vec<_> = self
+        let mut items: Vec<_> = self
             .members
             .iter()
             .filter(|m| {
@@ -389,6 +510,25 @@ impl Chat {
             })
             .cloned()
             .collect();
+        if !self.members.is_empty() && ALL_MENTION_HANDLE.starts_with(&query) {
+            let all = Member {
+                target: Target {
+                    id: ALL_MENTION_ID.into(),
+                    name: "All connected Agents".into(),
+                },
+                handle: ALL_MENTION_HANDLE.into(),
+                profile: Some("all online".into()),
+                consultation: None,
+                rules_pending: false,
+            };
+            // Preserve the existing first candidate at a bare @. An exact
+            // @all, however, defaults to the reserved broadcast item.
+            if query == ALL_MENTION_HANDLE {
+                items.insert(0, all);
+            } else {
+                items.push(all);
+            }
+        }
         let selected = self
             .mention_selected
             .as_ref()
@@ -475,8 +615,12 @@ impl Chat {
             span.end
         };
         if self.replace_range(span.start, end, &format!("@{} ", member.handle)) {
-            self.selected_mentions
-                .insert(token, member.target.id.clone());
+            // Broadcast membership is resolved only when sending. The
+            // resulting concrete recipients are frozen by prepare_send.
+            if id != ALL_MENTION_ID {
+                self.selected_mentions
+                    .insert(token, member.target.id.clone());
+            }
             self.mention_selected = None;
             self.mention_dismissed = None;
             self.invalidate_mention_render();
@@ -496,6 +640,12 @@ impl Chat {
                 .take(max_rows.max(1))
                 .map(|r| r.text.clone())
                 .collect(),
+            marks: rows
+                .iter()
+                .skip(top)
+                .take(max_rows.max(1))
+                .map(|r| r.marks.clone())
+                .collect(),
             cursor_row: row - top,
             cursor_col: col.min(width.saturating_sub(1)),
             top_row: top,
@@ -504,7 +654,7 @@ impl Chat {
     }
 
     fn move_vertical(&mut self, delta: isize) {
-        let rows = composer_rows(self.draft.value(), self.composer.width.max(1) as usize);
+        let rows = composer_rows(self.draft.value(), self.composer_width());
         let (row, col) = composer_cursor(&rows, self.draft.cursor());
         let wanted = *self.preferred_column.get_or_insert(col);
         let next = row.saturating_add_signed(delta).min(rows.len() - 1);
@@ -512,7 +662,7 @@ impl Chat {
     }
 
     fn move_horizontal(&mut self, right: bool) {
-        let bounds = grapheme_bounds(self.draft.value());
+        let bounds = grapheme_bounds(self.draft.value(), self.composer_width());
         let at = self.draft.cursor();
         let next = if right {
             bounds.iter().copied().find(|n| *n > at)
@@ -525,7 +675,7 @@ impl Chat {
     }
 
     fn erase_grapheme(&mut self, right: bool) {
-        let bounds = grapheme_bounds(self.draft.value());
+        let bounds = grapheme_bounds(self.draft.value(), self.composer_width());
         let at = self.draft.cursor();
         let left = bounds.iter().rev().copied().find(|n| *n < at);
         let next = bounds.iter().copied().find(|n| *n > at);
@@ -590,6 +740,10 @@ impl Chat {
             return Ok((targets.clone(), key.clone()));
         }
         let targets = resolve_targets_with_pins(text, members, goal, &self.selected_mentions)?;
+        anyhow::ensure!(
+            goal || self.coordination_available || !crate::group_space::mentions::mentions_all(text),
+            "@all unavailable on this runtime. Draft kept. Mention members by name or upgrade the host."
+        );
         let key = send_key();
         self.key = Some((text.to_owned(), targets.clone(), goal, key.clone()));
         Ok((targets, key))
@@ -621,14 +775,21 @@ fn distinct_handles(targets: Vec<Target>) -> Vec<Member> {
             handle: handle_base(&target.name),
             target,
             profile: None,
+            consultation: None,
             rules_pending: false,
         })
         .collect();
     // Use a stable suffix for aliases which normalize to the same handle.
     // Sending always uses the runtime ID, never an arbitrary ID from text.
     let bases: Vec<_> = members.iter().map(|m| m.handle.to_lowercase()).collect();
+    // Never let a generated handle shadow an existing literal member alias
+    // (e.g. a member named all-<suffix>) or another generated handle.
+    let mut reserved: HashSet<_> = bases.iter().cloned().collect();
+    reserved.insert(ALL_MENTION_HANDLE.into());
     for (i, m) in members.iter_mut().enumerate() {
-        if bases.iter().filter(|base| **base == bases[i]).count() > 1 {
+        if bases[i] == ALL_MENTION_HANDLE
+            || bases.iter().filter(|base| **base == bases[i]).count() > 1
+        {
             let suffix: String = m
                 .target
                 .id
@@ -639,30 +800,19 @@ fn distinct_handles(targets: Vec<Target>) -> Vec<Member> {
                 .into_iter()
                 .rev()
                 .collect();
-            m.handle = format!("{}-{}", m.handle, suffix);
+            let stem = format!("{}-{}", m.handle, suffix);
+            let mut alias = stem.clone();
+            let mut alternative = 2;
+            while !reserved.insert(alias.to_lowercase()) {
+                alias = format!("{stem}-{alternative}");
+                alternative += 1;
+            }
+            m.handle = alias;
         }
     }
     members
 }
 
-fn mention_tokens(text: &str) -> Vec<&str> {
-    let mut tokens = Vec::new();
-    for (index, _) in text.match_indices('@') {
-        let before = text[..index].chars().next_back();
-        if !mention_boundary(before) {
-            continue; // e-mail and other embedded @ are ordinary body text.
-        }
-        let rest = &text[index + 1..];
-        let end = rest.find(|c: char| !mention_char(c)).unwrap_or(rest.len());
-        let email_domain = rest[end..]
-            .strip_prefix('.')
-            .is_some_and(|tail| tail.chars().next().is_some_and(char::is_alphanumeric));
-        if end > 0 && !email_domain {
-            tokens.push(&rest[..end]);
-        }
-    }
-    tokens
-}
 #[cfg(test)]
 fn resolve_targets(text: &str, members: &[Member], goal: bool) -> anyhow::Result<Vec<Target>> {
     resolve_targets_with_pins(text, members, goal, &HashMap::new())
@@ -677,6 +827,16 @@ fn resolve_targets_with_pins(
     let mut targets = Vec::new();
     for token in mention_tokens(text) {
         let lookup = token.to_lowercase();
+        if lookup == ALL_MENTION_HANDLE {
+            anyhow::ensure!(!members.is_empty(), "No connected Group Agents for @all");
+            for member in members {
+                let target = &member.target;
+                if !targets.iter().any(|t: &Target| t.id == target.id) {
+                    targets.push(target.clone());
+                }
+            }
+            continue;
+        }
         let matched: Vec<_> = if let Some(id) = pins.get(&lookup) {
             let found: Vec<_> = members.iter().filter(|m| &m.target.id == id).collect();
             anyhow::ensure!(
@@ -807,11 +967,18 @@ impl App {
     }
 
     pub(super) fn group_chat_offline_count(&self) -> usize {
-        let Some(key) = self.group_chat_key() else { return 0; };
-        self.terminals.saved_tabs(&key.root).iter().filter(|tab|
-            tab.context_binding.id() == Some(key.context) &&
-            self.terminals.dormant_kind(&key.root, tab) == terminal_sessions::DormantKind::Offline
-        ).count()
+        let Some(key) = self.group_chat_key() else {
+            return 0;
+        };
+        self.terminals
+            .saved_tabs(&key.root)
+            .iter()
+            .filter(|tab| {
+                tab.context_binding.id() == Some(key.context)
+                    && self.terminals.dormant_kind(&key.root, tab)
+                        == terminal_sessions::DormantKind::Offline
+            })
+            .count()
     }
 
     pub(super) fn group_chat_name(&self) -> Option<String> {
@@ -837,22 +1004,24 @@ impl App {
 
     // The shared Group resolver includes detached live runtime sessions and
     // inherited parent/controller relations. Never substitute sidebar labels.
-    fn read_group_chat_members(key: &ChatKey) -> anyhow::Result<Vec<Member>> {
+    fn read_group_chat_members(key: &ChatKey) -> anyhow::Result<(Vec<Member>, bool)> {
         #[cfg(unix)]
         {
-            let live = match crate::group_context::live_group_members(&key.root, key.context) {
-                Ok(live) => live,
-                Err(error) => {
-                    // An absent daemon is a confirmed empty registry in the
-                    // sidebar, not a communication failure. Do not fabricate
-                    // connected targets when there is no process.
-                    if embedded_terminal::EmbeddedTerminal::persistent_sessions()
-                        .is_ok_and(|sessions| sessions.is_empty()) {
-                        return Ok(Vec::new());
+            let (live, coordination) =
+                match crate::group_context::live_group_snapshot(&key.root, key.context) {
+                    Ok(live) => live,
+                    Err(error) => {
+                        // An absent daemon is a confirmed empty registry in the
+                        // sidebar, not a communication failure. Do not fabricate
+                        // connected targets when there is no process.
+                        if embedded_terminal::EmbeddedTerminal::persistent_sessions()
+                            .is_ok_and(|sessions| sessions.is_empty())
+                        {
+                            return Ok((Vec::new(), false));
+                        }
+                        return Err(error);
                     }
-                    return Err(error);
-                }
-            };
+                };
             let profiles: HashMap<_, _> = live
                 .iter()
                 .map(|m| (m.id.clone(), m.profile.clone()))
@@ -877,10 +1046,12 @@ impl App {
                 member.profile = profiles.get(&member.target.id).cloned().flatten();
                 // A non-pending record only means configured/attempted, not
                 // that an Agent actually read or accepted the rules.
-                member.rules_pending = !space.load_wake(&member.target.id).is_ok_and(|s|
-                    s.rules_version >= crate::group_context::GROUP_RULES_VERSION);
+                let wake = space.load_wake(&member.target.id).ok();
+                member.consultation = wake.as_ref().and_then(|s| s.coordination);
+                member.rules_pending = wake
+                    .is_none_or(|s| s.rules_version < crate::group_context::GROUP_RULES_VERSION);
             }
-            Ok(members)
+            Ok((members, coordination))
         }
         #[cfg(not(unix))]
         {
@@ -889,14 +1060,16 @@ impl App {
         }
     }
 
-    fn cache_members(chat: &mut Chat, result: anyhow::Result<Vec<Member>>) {
+    fn cache_members(chat: &mut Chat, result: anyhow::Result<(Vec<Member>, bool)>) {
         chat.members_checked = Some(Instant::now());
         match result {
-            Ok(members) => {
+            Ok((members, coordination)) => {
+                chat.coordination_available = coordination;
                 chat.members = members;
                 chat.member_error = None;
             }
             Err(err) => {
+                chat.coordination_available = false;
                 chat.members.clear();
                 chat.member_error = Some(format!("{err}"));
             }
@@ -918,20 +1091,54 @@ impl App {
             chat.goal_receipts = (|| {
                 let goal = chat.messages.iter().rev().find(|m| m.is_user_goal())?;
                 let space = Space::open(&key.root, key.context).ok()?;
-                let labels = goal.to.iter().map(|target| {
-                    let live = chat.members.iter().any(|m| m.target.id == target.id);
-                    let replied = chat.messages.iter().any(|m| m.from == target.id && m.re == Some(goal.seq));
-                    let fetched = space.goal_fetched(&target.id, crate::group_space::GoalIdentity { seq: goal.seq, at: goal.at }).unwrap_or(false);
-                    let observation = space.goal_wake_observation(&target.id).ok().flatten()
-                        .filter(|o| o.seq == goal.seq && o.at == goal.at);
-                    let claim = space.load_wake(&target.id).ok().is_some_and(|s| s.claimed >= goal.seq);
-                    let label = if replied { "reply" } else if fetched { "fetched" }
-                        else if let Some(o) = observation { o.status.label() }
-                        else if claim { "receipt unknown" } else { "pending" };
-                    let availability = if chat.member_error.is_some() { "availability unknown / " }
-                        else if !live { "not connected / " } else { "" };
-                    format!("{}: {availability}{label}", target.name)
-                }).collect();
+                let labels = goal
+                    .to
+                    .iter()
+                    .map(|target| {
+                        let live = chat.members.iter().any(|m| m.target.id == target.id);
+                        let replied = chat
+                            .messages
+                            .iter()
+                            .any(|m| m.from == target.id && m.re == Some(goal.seq));
+                        let fetched = space
+                            .goal_fetched(
+                                &target.id,
+                                crate::group_space::GoalIdentity {
+                                    seq: goal.seq,
+                                    at: goal.at,
+                                },
+                            )
+                            .unwrap_or(false);
+                        let observation = space
+                            .goal_wake_observation(&target.id)
+                            .ok()
+                            .flatten()
+                            .filter(|o| o.seq == goal.seq && o.at == goal.at);
+                        let claim = space
+                            .load_wake(&target.id)
+                            .ok()
+                            .is_some_and(|s| s.claimed >= goal.seq);
+                        let label = if replied {
+                            "reply"
+                        } else if fetched {
+                            "fetched"
+                        } else if let Some(o) = observation {
+                            o.status.label()
+                        } else if claim {
+                            "receipt unknown"
+                        } else {
+                            "pending"
+                        };
+                        let availability = if chat.member_error.is_some() {
+                            "availability unknown / "
+                        } else if !live {
+                            "not connected / "
+                        } else {
+                            ""
+                        };
+                        format!("{}: {availability}{label}", target.name)
+                    })
+                    .collect();
                 Some((goal.seq, goal.at, labels))
             })();
         }
@@ -941,6 +1148,9 @@ impl App {
     /// Confirm the last actually rendered keyboard or mouse ID against a
     /// fresh live member snapshot. Never substitute a different candidate.
     fn confirm_group_mention(&mut self, selected_id: Option<String>) {
+        if !self.refresh_shared_groups() {
+            return;
+        }
         let Some(key) = self.group_chat_key() else {
             return;
         };
@@ -960,12 +1170,32 @@ impl App {
     }
 
     pub(super) fn group_chat_send(&mut self, goal: bool) {
+        if !self.refresh_shared_groups() {
+            return;
+        }
         let Some(key) = self.group_chat_key() else {
+            self.session.status = "Group changed or was deleted. Original draft kept.".into();
             return;
         };
+        let current = self.shared_placement_exists(&key.root, key.group, key.context);
         let Some(chat) = self.desktop.group_chat.chats.get_mut(&key) else {
             return;
         };
+        // Even a quiet post must not use a deleted/recreated placement's old
+        // draft. Peer membership is resolved separately against the same
+        // registry; exact retry recipients are never silently changed.
+        match current {
+            Ok(true) => (),
+            Ok(false) => {
+                chat.error =
+                    Some("Group changed or was deleted. Draft kept in original Group.".into());
+                return;
+            }
+            Err(error) => {
+                chat.error = Some(format!("Cannot confirm Group: {error}. Draft kept."));
+                return;
+            }
+        }
         let text = chat.draft.value().trim().to_owned();
         if text.is_empty() {
             return;
@@ -987,11 +1217,13 @@ impl App {
                 return;
             }
         };
-        match Space::open(&key.root, key.context)
-            .and_then(|space| space.append_user_message(text, targets, goal, Some(request)))
-        {
+        match Space::open(&key.root, key.context).and_then(|space| {
+            space.append_user_post(text, targets, goal, Some(request), chat.quote_id())
+        }) {
             Ok(_) => {
                 chat.draft.reset();
+                chat.draft_id = DRAFT_ID.fetch_add(1, Ordering::Relaxed);
+                chat.clear_quote();
                 chat.key = None;
                 chat.mention_selected = None;
                 chat.mention_dismissed = None;
@@ -1010,11 +1242,55 @@ impl App {
         }
     }
 
+    /// Identity of the visible Group draft, used to authorize an outer paste.
+    pub(super) fn group_chat_draft_id(&mut self) -> Option<u64> {
+        self.group_chat_mut().map(|chat| chat.draft_id)
+    }
+
+    /// Completes an outer image paste only into the draft it was requested for.
+    pub(super) fn group_chat_paste_image(
+        &mut self,
+        draft_id: u64,
+        mime: &'static str,
+        data: Vec<u8>,
+    ) {
+        let payload = crate::embedded_terminal::clipboard_bridge::Payload::from_image(mime, data);
+        let current = self.typing_owner() == input_router::KeyOwner::GroupChat;
+        let status = match (
+            self.group_chat_mut()
+                .filter(|c| current && c.draft_id == draft_id),
+            payload,
+        ) {
+            (Some(chat), Ok(payload)) => {
+                if let Some((mime, bytes)) = payload.image_bytes() {
+                    chat.insert_image(mime, bytes);
+                }
+                return;
+            }
+            (None, _) => "Group draft changed; image was not pasted",
+            (_, Err(_)) => "Clipboard image is not a PNG or JPEG up to 4 MiB",
+        };
+        self.session.status = status.into();
+    }
+
     pub(super) fn group_chat_paste(&mut self, text: &str) -> bool {
         let Some(chat) = self.group_chat_mut() else {
             return false;
         };
-        chat.insert(text);
+        if text.is_empty() {
+            // Some terminals (notably Windows Terminal) signal an explicit
+            // image paste with an empty bracketed-paste event. The local
+            // desktop clipboard is available in WSLg; on an SSH host it
+            // may not be. Only read an image for this user paste gesture.
+            let clipboard = crate::embedded_terminal::clipboard_bridge::Payload::native(true);
+            if let Some((mime, bytes)) = clipboard.image_bytes() {
+                chat.insert_image(mime, bytes);
+            } else {
+                chat.error = Some("Clipboard image unavailable in this session".into());
+            }
+        } else {
+            chat.insert(text);
+        }
         true
     }
 
@@ -1055,6 +1331,17 @@ impl App {
                 return;
             }
         }
+        if let Some(chat) = self.group_chat_mut().filter(|c| c.selection.active()) {
+            match (key.code, key.modifiers) {
+                (KeyCode::Char('c' | 'C'), m) if m.contains(KeyModifiers::CONTROL) => {
+                    return chat.copy_selection()
+                }
+                (KeyCode::Char('r'), KeyModifiers::CONTROL) => return chat.quote_selection(),
+                (KeyCode::Esc, KeyModifiers::NONE) => return chat.selection.clear(),
+                (KeyCode::PageUp | KeyCode::PageDown, _) => (),
+                _ => chat.selection.clear(),
+            }
+        }
         match (key.code, key.modifiers) {
             (KeyCode::Enter, KeyModifiers::NONE) => {
                 self.group_chat_send(false);
@@ -1065,6 +1352,9 @@ impl App {
                 return;
             }
             (KeyCode::Esc, KeyModifiers::NONE) => {
+                if let Some(chat) = self.group_chat_mut().filter(|c| c.quote.is_some()) {
+                    return chat.clear_quote();
+                }
                 if !self.agent_session_ids().is_empty() {
                     self.close_group_chat();
                     self.select_agent_session();
@@ -1110,9 +1400,17 @@ impl App {
             (KeyCode::Char('v' | 'V'), mods)
                 if mods.contains(KeyModifiers::CONTROL) && !mods.contains(KeyModifiers::ALT) =>
             {
-                match arboard::Clipboard::new().and_then(|mut cb| cb.get_text()) {
-                    Ok(text) => chat.insert(&text),
-                    Err(err) => chat.error = Some(format!("Could not paste clipboard: {err}")),
+                // A user gesture reads the native clipboard once. An image
+                // becomes a saved file path; otherwise plain text is pasted.
+                let clipboard = crate::embedded_terminal::clipboard_bridge::Payload::native(true);
+                if let Some((mime, bytes)) = clipboard.image_bytes() {
+                    chat.insert_image(mime, bytes);
+                } else if let Some(text) =
+                    clipboard.text().and_then(|t| std::str::from_utf8(t).ok())
+                {
+                    chat.insert(text);
+                } else {
+                    chat.error = Some("Could not paste clipboard: no text or image".into());
                 }
             }
             (KeyCode::Char(ch), mods)
@@ -1146,6 +1444,26 @@ impl App {
             return false;
         };
         let p = Position::new(mouse.column, mouse.row);
+        match mouse.kind {
+            MouseEventKind::Down(MouseButton::Left) => {
+                if chat.quote.is_some() && chat.remove_quote.contains(p) {
+                    chat.clear_quote();
+                    return true;
+                }
+                if chat.selection.active() && chat.selection.copy.contains(p) {
+                    chat.copy_selection();
+                    return true;
+                }
+                if chat.selection.active() && chat.selection.quote.contains(p) {
+                    chat.quote_selection();
+                    return true;
+                }
+                chat.selection.clear();
+            }
+            MouseEventKind::Drag(MouseButton::Left) if chat.drag_body(p, false) => return true,
+            MouseEventKind::Up(MouseButton::Left) if chat.drag_body(p, true) => return true,
+            _ => (),
+        }
         let send = chat.send.contains(p);
         let goal = chat.goal.contains(p);
         if chat.mention_popup().is_some() {
@@ -1174,6 +1492,8 @@ impl App {
                         .map(|(_, id)| *id)
                     {
                         chat.toggle_message(id);
+                    } else {
+                        chat.select_body(p);
                     }
                 }
                 _ => {}
@@ -1209,6 +1529,13 @@ mod tests {
         assert!(app.create_agent_group("Test"));
         let group = app.terminals.group_id(&root, "Test").unwrap();
         app.open_group_chat(group);
+        let key = KeyEvent::new(KeyCode::F(1), KeyModifiers::NONE);
+        assert_eq!(app.key_owner(key), input_router::KeyOwner::GroupChat);
+        app.session.help_open = true;
+        assert_eq!(app.key_owner(key), input_router::KeyOwner::Help);
+        assert_eq!(app.typing_owner(), input_router::KeyOwner::Help);
+        app.session.help_open = false;
+        assert_eq!(app.key_owner(key), app.typing_owner());
         assert!(app.handle_paste("half"));
         let mut arrival =
             embedded_terminal::EmbeddedTerminal::start(&root, 80, 12, app.terminal_notify.clone())
@@ -1231,10 +1558,134 @@ mod tests {
         assert_eq!(app.typing_owner(), input_router::KeyOwner::Terminal);
     }
 
+    #[tokio::test]
+    async fn outer_image_paste_inserts_only_a_path_into_its_exact_draft() {
+        let png =
+            b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR\0\0\0\x01\0\0\0\x01\x08\x06\0\0\0\0\0\0\0".to_vec();
+        let dir = tempfile::tempdir().unwrap();
+        let root = terminal_sessions::TerminalSessions::root_key(dir.path());
+        let mut app = create_workspace_at(ColorMode::Ansi16, root.clone());
+        app.workspace_storage = None;
+        app.switch_desktop(desktop::Desktop::Agent);
+        assert!(app.create_agent_group("A"));
+        assert!(app.create_agent_group("B"));
+        let (a, b) = (
+            app.terminals.group_id(&root, "A").unwrap(),
+            app.terminals.group_id(&root, "B").unwrap(),
+        );
+        app.open_group_chat(a);
+        let draft_a = app.group_chat_draft_id().unwrap();
+
+        // Not an image: rejected, draft untouched.
+        app.group_chat_paste_image(draft_a, "image/png", b"not png".to_vec());
+        assert_eq!(app.group_chat_mut().unwrap().draft.value(), "");
+
+        app.group_chat_paste_image(draft_a, "image/png", png.clone());
+        let path = app.group_chat_mut().unwrap().draft.value().to_owned();
+        assert!(
+            path.starts_with('/') && path.ends_with(".png") && !path.contains(char::is_whitespace)
+        );
+        assert_eq!(std::fs::read(&path).unwrap(), png);
+
+        // Another Group's draft never receives A's authorization.
+        app.open_group_chat(b);
+        app.group_chat_paste_image(draft_a, "image/png", png.clone());
+        assert_eq!(app.group_chat_mut().unwrap().draft.value(), "");
+        assert!(app.session.status.contains("draft changed"));
+        app.open_group_chat(a);
+
+        // Sending replaces the draft id: the old authorization is stale.
+        app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        assert_ne!(app.group_chat_draft_id(), Some(draft_a));
+        app.group_chat_paste_image(draft_a, "image/png", png.clone());
+        assert_eq!(app.group_chat_mut().unwrap().draft.value(), "");
+        let sent = Space::open(&root, a).unwrap().all().unwrap();
+        assert_eq!(sent.len(), 1);
+        assert_eq!(sent[0].text, path);
+        std::fs::remove_file(path).unwrap();
+        // A path pasted in the middle of unspaced text must remain readable.
+        app.group_chat_paste("前后");
+        app.group_chat_mut().unwrap().set_cursor(1, false);
+        let draft_id = app.group_chat_draft_id().unwrap();
+        app.group_chat_paste_image(draft_id, "image/png", png.clone());
+        let draft = app.group_chat_mut().unwrap().draft.value().to_owned();
+        let path = draft
+            .strip_prefix("前 ")
+            .unwrap()
+            .strip_suffix(" 后")
+            .unwrap();
+        assert_eq!(std::fs::read(path).unwrap(), png);
+        std::fs::remove_file(path).unwrap();
+    }
+    #[tokio::test]
+    #[ignore = "needs an isolated X11 display (xvfb-run); writes a synthetic image to its clipboard"]
+    async fn native_ctrl_v_saves_clipboard_image_path_and_keeps_text_paste() {
+        let (w, h) = (3usize, 2usize);
+        let pixels: Vec<u8> = (0..w * h)
+            .flat_map(|i| [i as u8 * 40, 120, 200, 255])
+            .collect();
+        let mut clipboard = arboard::Clipboard::new().unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let root = terminal_sessions::TerminalSessions::root_key(dir.path());
+        let mut app = create_workspace_at(ColorMode::Ansi16, root.clone());
+        app.workspace_storage = None;
+        app.switch_desktop(desktop::Desktop::Agent);
+        assert!(app.create_agent_group("A"));
+        let group = app.terminals.group_id(&root, "A").unwrap();
+        app.open_group_chat(group);
+        let ctrl_v = KeyEvent::new(KeyCode::Char('v'), KeyModifiers::CONTROL);
+
+        clipboard.set_text("plain 文本").unwrap();
+        app.handle_key(ctrl_v);
+        assert_eq!(app.group_chat_mut().unwrap().draft.value(), "plain 文本");
+
+        clipboard
+            .set_image(arboard::ImageData {
+                width: w,
+                height: h,
+                bytes: pixels.into(),
+            })
+            .unwrap();
+        app.handle_key(ctrl_v);
+        let draft = app.group_chat_mut().unwrap().draft.value().to_owned();
+        let path = draft.strip_prefix("plain 文本 ").unwrap();
+        assert!(path.starts_with('/') && path.ends_with(".png"), "{draft}");
+        let bytes = std::fs::read(path).unwrap();
+        assert!(bytes.starts_with(b"\x89PNG\r\n\x1a\n"));
+        assert!(Space::open(&root, group).unwrap().all().unwrap().is_empty());
+        // A terminal can deliver a real image gesture as an empty paste
+        // rather than as the Ctrl+V key. Resolve the same local clipboard.
+        assert!(app.handle_paste(""));
+        let next = app.group_chat_mut().unwrap().draft.value().to_owned();
+        let second = next
+            .strip_prefix(&draft)
+            .unwrap()
+            .strip_prefix(' ')
+            .unwrap();
+        assert!(second.starts_with('/') && second.ends_with(".png"));
+        assert_ne!(second, path);
+        assert_eq!(std::fs::read(second).unwrap(), bytes);
+        // Non-empty bracketed paste must not read the image clipboard.
+        assert!(app.handle_paste(" regular text"));
+        assert_eq!(
+            app.group_chat_mut().unwrap().draft.value(),
+            format!("{next} regular text")
+        );
+        clipboard
+            .set_text("do not inject this text from an empty event")
+            .unwrap();
+        let before = app.group_chat_mut().unwrap().draft.value().to_owned();
+        assert!(app.handle_paste(""));
+        assert_eq!(app.group_chat_mut().unwrap().draft.value(), before);
+        std::fs::remove_file(second).unwrap();
+        std::fs::remove_file(path).unwrap();
+    }
     #[test]
     fn unconfirmed_send_freezes_targets_and_key_until_text_changes() {
-        let mut chat = Chat::default();
-        chat.draft = Input::new("goal".into());
+        let mut chat = Chat {
+            draft: Input::new("goal".into()),
+            ..Default::default()
+        };
         let old = distinct_handles(vec![Target {
             id: "a".into(),
             name: "Alice".into(),
@@ -1254,6 +1705,118 @@ mod tests {
         assert_eq!(second.0[0].id, "b");
         assert_ne!(first.1, second.1);
     }
+    #[test]
+    fn coordination_requires_host_support_and_matching_turn_evidence() {
+        use crate::group_space::coordination::Round;
+        let dir = tempfile::tempdir().unwrap();
+        let space = Space::open(dir.path(), 1).unwrap();
+        let target = Target {
+            id: "n".into(),
+            name: "Nova".into(),
+        };
+        let members = distinct_handles(vec![target.clone()]);
+        let mut chat = Chat::default();
+        assert!(chat.prepare_send("@Nova hello", &members, false).is_ok());
+        chat.key = None;
+        assert!(chat.prepare_send("@ALL hello", &members, false).is_err());
+        let post = space
+            .append_user_message("@all hello".into(), vec![target], false, None)
+            .unwrap()
+            .entry;
+        let mut round = None;
+        Round::observe(&mut round, &post);
+        let round = round.unwrap();
+        chat.members = members;
+        let status = |chat: &Chat| chat.round_status(&round, post.at);
+        assert!(status(&chat).contains("unavailable"));
+        chat.coordination_available = true;
+        let claim = round.phase("n", post.at).unwrap();
+        let mut old = claim;
+        old.at -= 1;
+        chat.members[0].consultation = Some(old);
+        assert!(status(&chat).contains("no reminder recorded"));
+        chat.members[0].consultation = Some(claim);
+        assert!(status(&chat).contains("reminder attempted"));
+        assert!(chat
+            .round_status(&round, post.at + 120_000)
+            .contains("Incomplete"));
+    }
+
+    #[test]
+    fn human_all_is_a_recipient_scope_not_a_goal_or_agent_alias() {
+        assert_eq!(mention_tokens("@A@B；@C/@D"), ["A", "B", "C", "D"]);
+        assert!(mention_at_cursor("@A@", 3).is_some());
+        assert!(mention_tokens("https://example.test/@all").is_empty());
+        let members = distinct_handles(vec![
+            Target {
+                id: "a".into(),
+                name: "all".into(),
+            },
+            Target {
+                id: "b".into(),
+                name: "Bob".into(),
+            },
+        ]);
+        assert_ne!(members[0].handle.to_lowercase(), ALL_MENTION_HANDLE);
+        let colliding = distinct_handles(vec![
+            members[0].target.clone(),
+            Target {
+                id: "c".into(),
+                name: "all-a".into(),
+            },
+        ]);
+        assert_eq!(colliding[1].handle, "all-a");
+        assert_ne!(colliding[0].handle.to_lowercase(), "all-a");
+        assert_eq!(
+            resolve_targets(&format!("@{}", colliding[0].handle), &colliding, false).unwrap(),
+            vec![members[0].target.clone()]
+        );
+        let direct = resolve_targets(&format!("@{}", members[0].handle), &members, false).unwrap();
+        assert_eq!(direct, vec![members[0].target.clone()]);
+        let all = resolve_targets("@ALL @Bob @all", &members, false).unwrap();
+        assert_eq!(
+            all,
+            members.iter().map(|m| m.target.clone()).collect::<Vec<_>>()
+        );
+        assert!(resolve_targets("@all @unknown", &members, false).is_err());
+        assert!(resolve_targets("@all", &[], false).is_err());
+        assert!(resolve_targets("> @all\nname@all.example", &members, false)
+            .unwrap()
+            .is_empty());
+        let mut chat = Chat {
+            members: members.clone(),
+            draft: Input::new("@all".into()).with_cursor(4),
+            ..Default::default()
+        };
+        let popup = chat.mention_popup().unwrap();
+        assert_eq!(popup.items[popup.selected].target.id, ALL_MENTION_ID);
+        assert!(chat.accept_mention(Some(ALL_MENTION_ID)));
+        assert_eq!(chat.draft.value(), "@all ");
+        assert!(chat.selected_mentions.is_empty());
+        assert!(chat
+            .prepare_send("@all ", &members, false)
+            .unwrap_err()
+            .to_string()
+            .contains("runtime"));
+        assert!(chat.key.is_none());
+        assert_eq!(chat.draft.value(), "@all ");
+        chat.coordination_available = true;
+        let first = chat.prepare_send("@all ", &members, false).unwrap();
+        chat.coordination_available = false;
+        let next = distinct_handles(vec![Target {
+            id: "c".into(),
+            name: "Charlie".into(),
+        }]);
+        assert_eq!(chat.prepare_send("@all ", &next, false).unwrap(), first);
+        assert!(chat.prepare_send("@all ", &next, true).is_err());
+    }
+
+    #[test]
+    fn quoted_mentions_are_inert() {
+        assert_eq!(mention_tokens("> @Atlas\n> 请@Bob\n@Alice"), vec!["Alice"]);
+        assert!(mention_at_cursor("> @Atlas", 8).is_none());
+    }
+
     #[test]
     fn mentions_resolve_by_unique_names_not_email_or_substrings() {
         let members = distinct_handles(vec![
@@ -1283,21 +1846,24 @@ mod tests {
     }
     #[test]
     fn mention_popup_filters_selects_and_keeps_identity_across_rename() {
-        let mut chat = Chat::default();
-        chat.members = distinct_handles(vec![
-            Target {
-                id: "a".into(),
-                name: "Codex".into(),
-            },
-            Target {
-                id: "b".into(),
-                name: "Droid".into(),
-            },
-        ]);
+        let mut chat = Chat {
+            members: distinct_handles(vec![
+                Target {
+                    id: "a".into(),
+                    name: "Codex".into(),
+                },
+                Target {
+                    id: "b".into(),
+                    name: "Droid".into(),
+                },
+            ]),
+            ..Default::default()
+        };
         chat.insert("请@");
         let popup = chat.mention_popup().unwrap();
         assert_eq!(popup.query, "");
-        assert_eq!(popup.items.len(), 2);
+        assert_eq!(popup.items.len(), 3);
+        assert_eq!(popup.items[2].target.id, ALL_MENTION_ID);
         chat.choose_relative(1);
         assert_eq!(chat.mention_popup().unwrap().selected, 1);
         chat.mark_mention_rendered(Some("b".into()));
@@ -1332,17 +1898,19 @@ mod tests {
 
     #[test]
     fn popup_esc_filters_and_completes_token_at_cursor_without_sending() {
-        let mut chat = Chat::default();
-        chat.members = distinct_handles(vec![
-            Target {
-                id: "a".into(),
-                name: "Codex".into(),
-            },
-            Target {
-                id: "b".into(),
-                name: "Droid".into(),
-            },
-        ]);
+        let mut chat = Chat {
+            members: distinct_handles(vec![
+                Target {
+                    id: "a".into(),
+                    name: "Codex".into(),
+                },
+                Target {
+                    id: "b".into(),
+                    name: "Droid".into(),
+                },
+            ]),
+            ..Default::default()
+        };
         chat.insert("前@Dr");
         assert_eq!(chat.mention_popup().unwrap().items[0].target.id, "b");
         assert!(chat.dismiss_mention());
@@ -1367,8 +1935,10 @@ mod tests {
 
     #[test]
     fn multiline_composer_maps_unicode_graphemes_and_mouse_to_char_positions() {
-        let mut chat = Chat::default();
-        chat.composer = Rect::new(10, 20, 4, 2);
+        let mut chat = Chat {
+            composer: Rect::new(10, 20, 4, 2),
+            ..Default::default()
+        };
         chat.insert("A界B\n中e\u{301}");
         let view = chat.composer_view(4, 2);
         assert_eq!(view.lines, ["A界B", "中e\u{301}"]);
@@ -1409,6 +1979,100 @@ mod tests {
         assert_eq!(chat.offset, Some(5));
         assert_eq!(chat.draft.value(), "draft");
     }
+    const IMG_A: &str = "/tmp/forge-group-images-1000/group-AbC123xyz.png";
+    const IMG_B: &str = "/tmp/forge-group-images-1000/group-Zz9.jpg";
+    fn image_chat(width: u16) -> (Chat, String) {
+        let mut chat = Chat {
+            composer: Rect::new(4, 10, width, 4),
+            ..Default::default()
+        };
+        let text = format!("前 {IMG_A} @Atlas {IMG_B} 后");
+        chat.insert(&text);
+        (chat, text)
+    }
+    fn chars(text: &str) -> usize {
+        text.chars().count()
+    }
+
+    #[test]
+    fn composer_shows_labels_with_real_text_and_matching_cursor_columns() {
+        let (chat, text) = image_chat(40);
+        let view = chat.composer_view(40, 4);
+        assert_eq!(view.lines, ["前 [Image #1] @Atlas [Image #2] 后"]);
+        assert_eq!(view.marks, [vec![4..14, 22..32]]);
+        // The cursor is after the last character: 2 + 1 + 10 + 1 + 6 + 1 + 10 + 1 + 2 cells.
+        assert_eq!(view.cursor_col, 34);
+        assert_eq!(chat.draft.value(), text);
+        assert!(!chat.draft.value().contains("[Image"));
+
+        // At a width that wraps, a label is never split and the stops follow it.
+        let wrapped = composer_rows(&text, 14);
+        assert_eq!(
+            wrapped.iter().map(|r| r.text.as_str()).collect::<Vec<_>>(),
+            ["前 [Image #1] ", "@Atlas ", "[Image #2] 后"]
+        );
+        let flat: String = wrapped.iter().map(|r| r.text.as_str()).collect();
+        assert_eq!(flat, image_label::flat(&text));
+        // Too narrow for the label: the real path is shown and wrapped.
+        let tiny = composer_rows(&text, 8);
+        assert!(tiny.iter().all(|r| r.marks.is_empty()));
+        let joined: String = tiny.iter().map(|r| r.text.as_str()).collect();
+        assert_eq!(joined, text);
+    }
+
+    #[test]
+    fn cursor_click_and_delete_treat_an_image_label_as_one_block() {
+        let (mut chat, text) = image_chat(40);
+        let start = chars("前 ");
+        let end = start + chars(IMG_A);
+        // Left/Right step over the whole label.
+        chat.set_cursor(start, false);
+        chat.move_horizontal(true);
+        assert_eq!(chat.draft.cursor(), end);
+        chat.move_horizontal(false);
+        assert_eq!(chat.draft.cursor(), start);
+        // A cursor request inside the path snaps to the nearer edge.
+        chat.set_cursor(start + 3, false);
+        assert_eq!(chat.draft.cursor(), start);
+        chat.set_cursor(end - 2, false);
+        assert_eq!(chat.draft.cursor(), end);
+        // Mouse: columns 3..13 of the row are the label.
+        chat.click_composer(Position::new(chat.composer.x + 4, chat.composer.y));
+        assert_eq!(chat.draft.cursor(), start);
+        chat.click_composer(Position::new(chat.composer.x + 11, chat.composer.y));
+        assert_eq!(chat.draft.cursor(), end);
+        // Home/End and vertical keep working on projected columns.
+        chat.move_line_edge(true);
+        assert_eq!(chat.draft.cursor(), chars(&text));
+        // Backspace after the label and Delete before it remove the entire path.
+        chat.set_cursor(end, false);
+        chat.erase_grapheme(false);
+        assert_eq!(chat.draft.value(), text.replacen(IMG_A, "", 1));
+        let (mut chat, text) = image_chat(40);
+        chat.set_cursor(start, false);
+        chat.erase_grapheme(true);
+        assert_eq!(chat.draft.value(), text.replacen(IMG_A, "", 1));
+        assert!(!chat.draft.value().contains("group-AbC"));
+        // Text beside the label is edited one grapheme at a time.
+        let (mut chat, _) = image_chat(40);
+        chat.set_cursor(start, false);
+        chat.erase_grapheme(false);
+        assert_eq!(chat.draft.value(), format!("前{IMG_A} @Atlas {IMG_B} 后"));
+    }
+
+    #[test]
+    fn narrow_composer_falls_back_to_the_real_path_for_editing() {
+        let (mut chat, _) = image_chat(8);
+        let start = chars("前 ");
+        chat.set_cursor(start + 3, false);
+        assert_eq!(chat.draft.cursor(), start + 3);
+        chat.erase_grapheme(false);
+        assert_eq!(
+            chars(chat.draft.value()),
+            chars(&format!("前 {IMG_A} @Atlas {IMG_B} 后")) - 1
+        );
+    }
+
     #[test]
     fn rendered_candidate_identity_survives_reorder_and_cannot_fall_back_after_exit() {
         let mut chat = Chat::default();
@@ -1440,8 +2104,10 @@ mod tests {
             Some("a")
         );
 
-        let mut chat = Chat::default();
-        chat.members = distinct_handles(vec![target("a", "Atlas"), target("b", "Boreal")]);
+        let mut chat = Chat {
+            members: distinct_handles(vec![target("a", "Atlas"), target("b", "Boreal")]),
+            ..Default::default()
+        };
         chat.insert("@");
         chat.mark_mention_rendered(Some("a".into()));
         chat.mention_hits.push(clicked);

@@ -12,8 +12,42 @@ const MAX_BYTES: usize = 4 * 1024 * 1024;
 const MAX_REQUESTS: usize = 8;
 const TTL: Duration = Duration::from_secs(8);
 
+// Query MIME types before reading. A clipboard provider may allow only one
+// data read. Bound both the wait for the owner and the bytes buffered by Forge.
+#[cfg(target_os = "linux")]
+fn wl_paste(args: &[&str], limit: usize) -> Option<Vec<u8>> {
+    use std::process::{Command, Stdio};
+    let mut child = Command::new("timeout")
+        .args(["-s", "KILL", "0.5", "wl-paste"])
+        .args(args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .ok()?;
+    let mut bytes = Vec::new();
+    let read = child
+        .stdout
+        .take()?
+        .take(limit as u64 + 1)
+        .read_to_end(&mut bytes);
+    let status = child.wait().ok()?;
+    (status.success() && read.is_ok() && bytes.len() <= limit).then_some(bytes)
+}
+
+#[cfg(target_os = "linux")]
+fn linux_image(read: impl Fn(&[&str], usize) -> Option<Vec<u8>>) -> Option<Payload> {
+    let types = read(&["--list-types"], 4096)?;
+    let types = std::str::from_utf8(&types).ok()?;
+    let mime = ["image/png", "image/jpeg"]
+        .into_iter()
+        .find(|mime| types.lines().any(|line| line == *mime))?;
+    let data = read(&["--no-newline", "--type", mime], MAX_BYTES)?;
+    Payload::from_image(mime, data).ok()
+}
+
 #[derive(Default)]
-pub(super) struct Payload {
+pub(crate) struct Payload {
     text: Option<Vec<u8>>,
     image: Option<(&'static str, Vec<u8>)>,
 }
@@ -23,8 +57,14 @@ impl Payload {
     }
 
     // Only called by a user paste gesture, not by a child OSC request.
-    pub(super) fn native() -> Self {
-        let Ok(mut clipboard) = arboard::Clipboard::new() else {
+    pub(crate) fn native(_prefer_image: bool) -> Self {
+        #[cfg(target_os = "linux")]
+        if _prefer_image {
+            if let Some(image) = linux_image(wl_paste) {
+                return image;
+            }
+        }
+        let Ok(mut clipboard) = crate::host_clipboard::try_open_native().ok_or(()) else {
             return Self::default();
         };
         let text = clipboard
@@ -52,10 +92,13 @@ impl Payload {
         Self { text, image }
     }
 
-    pub(super) fn image_bytes(&self) -> Option<(&'static str, &[u8])> {
+    pub(crate) fn image_bytes(&self) -> Option<(&'static str, &[u8])> {
         self.image.as_ref().map(|(mime, b)| (*mime, b.as_slice()))
     }
-    pub(super) fn from_image(mime: &'static str, data: Vec<u8>) -> io::Result<Self> {
+    pub(crate) fn text(&self) -> Option<&[u8]> {
+        self.text.as_deref()
+    }
+    pub(crate) fn from_image(mime: &'static str, data: Vec<u8>) -> io::Result<Self> {
         if data.len() > MAX_BYTES
             || !match mime {
                 "image/png" => data.starts_with(b"\x89PNG\r\n\x1a\n"),
@@ -283,6 +326,35 @@ fn packet(out: &mut Vec<u8>, id: &str, status: &str, data: Option<(&str, &[u8])>
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn image_offer_reads_only_one_supported_type_and_validates_bytes() {
+        for (types, mime, bytes) in [
+            (
+                "image/jpeg\nimage/png\n",
+                "image/png",
+                &b"\x89PNG\r\n\x1a\nabc"[..],
+            ),
+            ("image/jpeg\n", "image/jpeg", &b"\xff\xd8\xffabc"[..]),
+        ] {
+            let payload = linux_image(|args, limit| {
+                if args == ["--list-types"] {
+                    return Some(types.as_bytes().to_vec());
+                }
+                assert_eq!(args, ["--no-newline", "--type", mime]);
+                assert_eq!(limit, MAX_BYTES);
+                Some(bytes.to_vec())
+            })
+            .unwrap();
+            assert_eq!(payload.image_bytes(), Some((mime, bytes)));
+        }
+        assert!(linux_image(|args, _| {
+            assert_eq!(args, ["--list-types"]);
+            Some(b"text/plain\n".to_vec())
+        })
+        .is_none());
+        assert!(linux_image(|_, _| Some(b"image/png\n".to_vec())).is_none());
+    }
     #[test]
     fn kitty_grant_list_then_one_read_and_deny() {
         let mut b = Bridge::default();

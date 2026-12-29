@@ -91,6 +91,8 @@ with tempfile.TemporaryDirectory(prefix="forge-open-") as directory:
     home = base / "forge-home"
 
     with Session(base, sub.relative_to(base), home) as session:
+        session.see(b"AGENT SESSIONS")
+        session.send(b"\x1b[1;4D")
         session.see(b"inside-only.txt")
         assert b"outside-only.txt" not in session.output
         session.send(b"\x11")

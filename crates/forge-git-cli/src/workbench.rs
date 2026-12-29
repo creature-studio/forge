@@ -1,11 +1,16 @@
 use super::*;
 use std::path::PathBuf;
+mod history;
+mod workflow;
+pub use history::HistorySearch;
+pub use workflow::GitPlan;
 #[cfg(test)]
 mod tests;
 
 #[derive(Clone, Debug)]
 pub enum GitQuery {
     History(Option<String>),
+    SearchHistory(Box<HistorySearch>),
     HistoryPage {
         path: Option<String>,
         skip: usize,
@@ -22,10 +27,19 @@ pub enum GitQuery {
         new_path: Option<String>,
     },
     Branches,
+    RemoteBranches,
+    Integration(String),
+    InteractiveRebase(String),
+    Operations,
+    Reflog,
+    Recover(String),
+    UndoCommit,
+    Summary(String),
     BranchDiff(String),
     Stashes,
     StashDiff(String),
     Conflicts,
+    ConflictReview(String),
     Worktrees,
     Sync,
     /// Select the remote for publishing a local branch that has no upstream.
@@ -34,6 +48,7 @@ pub enum GitQuery {
 
 #[derive(Clone, Debug)]
 pub struct GitItem {
+    pub plan: Option<Box<GitPlan>>,
     pub id: String,
     pub label: String,
     /// Historical path for a file revision, otherwise an affected file/worktree path.
@@ -42,6 +57,7 @@ pub struct GitItem {
 
 #[derive(Clone, Debug)]
 pub enum GitAction {
+    Execute(Box<GitPlan>),
     CreateBranch(String),
     SwitchBranch(String),
     RenameBranch {
@@ -440,44 +456,12 @@ impl CliWriteBackend {
     ) -> Result<(Vec<GitItem>, String), GitWriteError> {
         let mut items = Vec::new();
         let detail;
-        let (query, skip) = match query {
-            GitQuery::HistoryPage { path, skip } => (GitQuery::History(path), skip),
-            other => (other, 0),
-        };
         match query {
-            GitQuery::History(path) => {
-                let mut args = strings(&[
-                    "--literal-pathspecs",
-                    "log",
-                    "-200",
-                    "--date=short",
-                    "--format=%x1e%H%x00%h  %ad  %s  — %an%x00",
-                ]);
-                args.push(format!("--skip={skip}"));
-                if let Some(path) = &path {
-                    args.extend(strings(&["--follow", "--name-only", "-z", "--", path]));
-                }
-                let text = self.text(repo, args).await?;
-                for record in text.split('\x1e').skip(1) {
-                    let mut fields = record.split('\0');
-                    let id = fields.next().unwrap_or_default().trim().to_owned();
-                    let label = fields.next().unwrap_or_default().trim().to_owned();
-                    let historical = fields
-                        .find(|p| !p.trim_matches('\n').is_empty())
-                        .map(|p| p.trim_start_matches('\n').to_owned());
-                    if !id.is_empty() {
-                        items.push(GitItem {
-                            id,
-                            label,
-                            path: if path.is_some() {
-                                historical.or_else(|| path.clone())
-                            } else {
-                                None
-                            },
-                        });
-                    }
-                }
-                detail = format!("Commits {}–{} · [ newer / ] older · Enter details · Space pin version · D compare pinned → selected · C cherry-pick · R revert",skip+1,skip+items.len());
+            GitQuery::History(_) | GitQuery::HistoryPage { .. } | GitQuery::SearchHistory(_) => {
+                let search = query.history().expect("history query");
+                let (rows, older) = self.history_page(repo, &search).await?;
+                detail = search.description(rows.len(), older);
+                items = rows;
             }
             GitQuery::Commit(oid) => {
                 detail = self
@@ -514,6 +498,7 @@ impl CliWriteBackend {
                     .await?;
                 for path in files.split('\0').filter(|p| !p.is_empty()) {
                     items.push(GitItem {
+                        plan: None,
                         id: oid.clone(),
                         label: path.into(),
                         path: Some(path.into()),
@@ -605,18 +590,27 @@ impl CliWriteBackend {
                 }
                 detail = self.text(repo, args).await?;
             }
+            GitQuery::RemoteBranches => return self.remote_branches(repo).await,
+            GitQuery::Integration(target) => return self.integration(repo, &target).await,
+            GitQuery::InteractiveRebase(first) => return self.rebase_series(repo, &first).await,
+            GitQuery::Operations => return self.operations(repo).await,
+            GitQuery::Reflog => return self.reflog(repo).await,
+            GitQuery::Recover(oid) => return self.recovery(repo, Some(oid)).await,
+            GitQuery::UndoCommit => return self.recovery(repo, None).await,
+            GitQuery::Summary(path) => return self.change_summary(repo, &path).await,
             GitQuery::Branches => {
-                let text = self.text(repo, strings(&["for-each-ref", "--format=%(refname:short)%00%(HEAD) %(refname:short)  %(upstream:track)  %(subject)", "refs/heads/"])).await?;
+                let text = self.text(repo, strings(&["for-each-ref", "--format=%(refname:lstrip=2)%00%(HEAD) %(refname:lstrip=2)  %(upstream:track)  %(subject)", "refs/heads/"])).await?;
                 for line in text.lines() {
                     if let Some((id, label)) = line.split_once('\0') {
                         items.push(GitItem {
+                            plan: None,
                             id: id.into(),
                             label: label.into(),
                             path: None,
                         });
                     }
                 }
-                detail = "Enter switch · A create · r rename · X delete (merged only) · D diff against HEAD".into();
+                detail = "I compare / merge / rebase · R remote branches · D diff against HEAD\nEnter switch · A create · r rename · X delete (merged only)".into();
             }
             GitQuery::BranchDiff(branch) => {
                 detail = self
@@ -641,6 +635,7 @@ impl CliWriteBackend {
                 for line in text.lines() {
                     if let Some((id, label)) = line.split_once('\0') {
                         items.push(GitItem {
+                            plan: None,
                             id: id.into(),
                             label: label.into(),
                             path: None,
@@ -666,6 +661,7 @@ impl CliWriteBackend {
                     )
                     .await?;
             }
+            GitQuery::ConflictReview(path) => return self.conflict_review(repo, path).await,
             GitQuery::Conflicts => {
                 let text = self
                     .text(
@@ -675,12 +671,13 @@ impl CliWriteBackend {
                     .await?;
                 for path in text.split('\0').filter(|p| !p.is_empty()) {
                     items.push(GitItem {
+                        plan: None,
                         id: path.into(),
                         label: path.into(),
                         path: Some(path.into()),
                     });
                 }
-                detail = "Enter preview · e $EDITOR · o use ours · t use theirs · s mark resolved (stage) · : recovery commands".into();
+                detail = "V three-way review · Enter edit · e $EDITOR · o use ours · t use theirs · s mark resolved (stage) · O Git operations".into();
             }
             GitQuery::Worktrees => {
                 let text = self
@@ -693,6 +690,7 @@ impl CliWriteBackend {
                             items.push(item);
                         }
                         current = Some(GitItem {
+                            plan: None,
                             id: path.into(),
                             label: path.into(),
                             path: Some(path.into()),
@@ -719,6 +717,7 @@ impl CliWriteBackend {
                         .lines()
                         .filter(|r| !r.trim().is_empty())
                         .map(|remote| GitItem {
+                            plan: None,
                             id: remote.to_owned(),
                             label: format!("Remote: {remote}"),
                             path: None,
@@ -754,11 +753,13 @@ impl CliWriteBackend {
                     && !untracked.contains("...")
                     && !untracked.contains("No commits yet")
                     && !untracked.contains("Initial commit");
-                detail = format!("{status}\nLast FETCH_HEAD update: {last}\n\nF fetch · p pull --ff-only · {}\nRemote errors remain visible here and in the footer.",
+                let operation = workflow::progress(fetch_path.parent().unwrap_or(repo))?
+                    .map(|step| format!("{} in progress · O continue / abort\n", step.command))
+                    .unwrap_or_default();
+                detail = format!("{status}\n{operation}Last FETCH_HEAD update: {last}\n\nF fetch · p pull --ff-only · {}\nI compare upstream · O Git operations\nRemote errors remain visible here and in the footer.",
                     if publish { "P Publish Branch (choose remote, confirm)" }
                     else { "P push" });
             }
-            GitQuery::HistoryPage { .. } => unreachable!(),
         }
         Ok((items, detail))
     }
@@ -777,6 +778,7 @@ impl CliWriteBackend {
             other => other,
         };
         let summary = match &action {
+            GitAction::Execute(plan) => return self.execute_plan(repo, plan).await,
             GitAction::CreateBranch(name) => format!("Created branch {name}"),
             GitAction::SwitchBranch(name) => format!("Switched to branch {name}"),
             GitAction::RenameBranch { old, new } => format!("Renamed branch {old} to {new}"),
@@ -820,6 +822,7 @@ impl CliWriteBackend {
         let is_stash_pop = matches!(&action, GitAction::PopStash(_));
         let mut args;
         match action {
+            GitAction::Execute(_) => unreachable!(),
             GitAction::CreateBranch(name) => {
                 self.text(repo, strings(&["check-ref-format", "--branch", &name]))
                     .await?;

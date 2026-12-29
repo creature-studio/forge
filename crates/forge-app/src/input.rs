@@ -26,10 +26,24 @@ fn orchestrator_profile_supported(
 /// continuation only if its original Group and saved/live descriptor survive.
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum GroupLaunchAction {
-    Fresh { group: u64, name: String, index: usize },
-    Saved { index: usize, expected: Box<embedded_terminal::RestorableTab> },
-    Offline { hit: u64, expected: Box<embedded_terminal::RestorableTab> },
-    Relaunch { id: u64, restart: bool, expected: Box<embedded_terminal::RestorableTab> },
+    Fresh {
+        group: u64,
+        name: String,
+        index: usize,
+    },
+    Saved {
+        index: usize,
+        expected: Box<embedded_terminal::RestorableTab>,
+    },
+    Offline {
+        hit: u64,
+        expected: Box<embedded_terminal::RestorableTab>,
+    },
+    Relaunch {
+        id: u64,
+        restart: bool,
+        expected: Box<embedded_terminal::RestorableTab>,
+    },
 }
 
 #[derive(Clone, PartialEq, Eq)]
@@ -42,7 +56,9 @@ struct GroupLaunchKey {
 
 pub(super) struct PendingGroupLaunch {
     key: GroupLaunchKey,
-    result: std::sync::Arc<std::sync::Mutex<Option<anyhow::Result<embedded_terminal::shell::ShellProfile>>>>,
+    result: std::sync::Arc<
+        std::sync::Mutex<Option<anyhow::Result<embedded_terminal::shell::ShellProfile>>>,
+    >,
 }
 
 pub(super) struct ReadyGroupLaunch {
@@ -51,7 +67,8 @@ pub(super) struct ReadyGroupLaunch {
 }
 
 fn native_group_codex(profile: &embedded_terminal::shell::ShellProfile) -> bool {
-    cfg!(unix) && profile.is_agent
+    cfg!(unix)
+        && profile.is_agent
         && embedded_terminal::shell::agent_name(&profile.command) == Some("Codex")
 }
 
@@ -88,11 +105,12 @@ impl App {
 
     fn toggle_terminal_panel(&mut self) {
         if self.agent_desktop()
-            && (self.active_group_chat().is_some() || self
-                .terminals
-                .active
-                .as_ref()
-                .is_some_and(|t| t.is_visible()))
+            && (self.active_group_chat().is_some()
+                || self
+                    .terminals
+                    .active
+                    .as_ref()
+                    .is_some_and(|t| t.is_visible()))
         {
             self.switch_desktop(desktop::Desktop::Files);
             return;
@@ -351,10 +369,17 @@ impl App {
     }
 
     pub(super) fn choose_group_agent_profile(&mut self, root: PathBuf, id: u64, index: usize) {
+        if !self.refresh_shared_groups() {
+            return;
+        }
         if root != terminal_sessions::TerminalSessions::root_key(self.files.root()) {
             return;
         }
-        let Some((name, context_id)) = self.terminals.group(&root, id).map(|g| (g.name.clone(), g.context_id())) else {
+        let Some((name, context_id)) = self
+            .terminals
+            .group(&root, id)
+            .map(|g| (g.name.clone(), g.context_id()))
+        else {
             return;
         };
         let Some(mut profile) = self
@@ -366,29 +391,47 @@ impl App {
         else {
             return;
         };
-        if self.defer_group_codex(&root, context_id, &profile, GroupLaunchAction::Fresh {
-            group: id, name: name.clone(), index,
-        }) {
+        if self.defer_group_codex(
+            &root,
+            context_id,
+            &profile,
+            GroupLaunchAction::Fresh {
+                group: id,
+                name: name.clone(),
+                index,
+            },
+        ) {
             return;
         }
-        let (context_binding, native_rules) = match self.prepare_group_context_profile(&root, context_id, &mut profile) {
-            Ok(link) => link,
-            Err(error) => {
-                self.session.status = format!("Group context: {error:#}");
-                return;
-            }
-        };
+        let (context_binding, native_rules) =
+            match self.prepare_group_context_profile(&root, context_id, &mut profile) {
+                Ok(link) => link,
+                Err(error) => {
+                    self.session.status = format!("Group context: {error:#}");
+                    return;
+                }
+            };
         if self.open_terminal_with_options(Some(&profile), None, None, Some(&name), None) {
             if let Some(term) = self.terminals.active.as_mut() {
                 if native_rules {
-                    if let Err(error) = Self::record_native_group_rules(&root, context_id, term.persistent_id()) {
+                    if let Err(error) =
+                        Self::record_native_group_rules(&root, context_id, term.persistent_id())
+                    {
                         self.session.status = format!("Agent launched but not joined: cannot record native Group rules: {error:#}");
                         return;
                     }
                 }
                 term.context_binding = context_binding;
-                let id = term.id;
-                self.set_session_group(id, &name);
+                // The Group placement was selected by immutable ID above;
+                // the shared transaction rejects a concurrent deletion or
+                // replacement. Do not re-resolve the name to a new Group.
+                let term_id = term.id;
+                if !self.terminals.set_group(&root, term_id, Some(name.clone()))
+                    || !self.save_workspace_state()
+                {
+                    self.session.status =
+                        "Agent launched; Group changed before binding, refresh and retry".into();
+                }
             }
         } else {
             self.session.status =
@@ -406,12 +449,18 @@ impl App {
         profile: &embedded_terminal::shell::ShellProfile,
         action: GroupLaunchAction,
     ) -> bool {
-        let key = GroupLaunchKey { root: root.to_path_buf(), context, profile: profile.clone(), action };
+        let key = GroupLaunchKey {
+            root: root.to_path_buf(),
+            context,
+            profile: profile.clone(),
+            action,
+        };
         if let Some(ready) = &self.group_launch_ready {
             if ready.key == key {
                 return false;
             }
-            self.session.status = "Group launch changed while checking Codex; retry Add Agent".into();
+            self.session.status =
+                "Group launch changed while checking Codex; retry Add Agent".into();
             return true;
         }
         if !native_group_codex(profile) {
@@ -432,36 +481,52 @@ impl App {
         let worker_result = result.clone();
         let worker_key = key.clone();
         let notify = self.terminal_notify.clone();
-        let spawned = std::thread::Builder::new().name("forge-group-launch".into()).spawn(move || {
-            let mut configured = worker_key.profile;
-            let outcome = (|| {
-                crate::group_context_launch::configure(&mut configured, &worker_key.root, worker_key.context, &path)?;
-                Ok(configured)
-            })();
-            if let Ok(mut slot) = worker_result.lock() {
-                *slot = Some(outcome);
-            }
-            notify.notify_one();
-        });
+        let spawned = std::thread::Builder::new()
+            .name("forge-group-launch".into())
+            .spawn(move || {
+                let mut configured = worker_key.profile;
+                let outcome = (|| {
+                    crate::group_context_launch::configure(
+                        &mut configured,
+                        &worker_key.root,
+                        worker_key.context,
+                        &path,
+                    )?;
+                    Ok(configured)
+                })();
+                if let Ok(mut slot) = worker_result.lock() {
+                    *slot = Some(outcome);
+                }
+                notify.notify_one();
+            });
         if let Err(error) = spawned {
-            self.session.status = format!("Cannot check Codex configuration: {error}; no Agent launched. Retry.");
+            self.session.status =
+                format!("Cannot check Codex configuration: {error}; no Agent launched. Retry.");
             return true;
         }
         self.group_launch_pending = Some(PendingGroupLaunch { key, result });
-        self.session.status = "Checking Codex Group configuration (no Agent or model turn launched)…".into();
+        self.session.status =
+            "Checking Codex Group configuration (no Agent or model turn launched)…".into();
         true
     }
 
     pub(super) fn group_launch_is_ready(&self) -> bool {
-        self.group_launch_pending.as_ref().is_some_and(|p|
-            p.result.lock().is_ok_and(|slot| slot.is_some()))
+        self.group_launch_pending
+            .as_ref()
+            .is_some_and(|p| p.result.lock().is_ok_and(|slot| slot.is_some()))
     }
 
     pub(super) fn poll_group_launch(&mut self) {
-        let result = self.group_launch_pending.as_ref()
+        let result = self
+            .group_launch_pending
+            .as_ref()
             .and_then(|p| p.result.lock().ok()?.take());
-        let Some(result) = result else { return; };
-        let Some(pending) = self.group_launch_pending.take() else { return; };
+        let Some(result) = result else {
+            return;
+        };
+        let Some(pending) = self.group_launch_pending.take() else {
+            return;
+        };
         let key = pending.key;
         let configured = match result {
             Ok(profile) => profile,
@@ -472,7 +537,9 @@ impl App {
                 return;
             }
         };
-        if self.session.should_quit || key.root != terminal_sessions::TerminalSessions::root_key(self.files.root()) {
+        if self.session.should_quit
+            || key.root != terminal_sessions::TerminalSessions::root_key(self.files.root())
+        {
             self.session.status = "Group launch canceled: workspace changed or closing".into();
             return;
         }
@@ -481,30 +548,44 @@ impl App {
             return;
         }
         let unchanged = match &key.action {
-            GroupLaunchAction::Fresh { group, name, .. } =>
-                self.terminals.group(&key.root, *group).is_some_and(|g|
-                    g.name == *name && g.context_id() == key.context),
-            GroupLaunchAction::Saved { index, expected } =>
-                self.terminals.saved_tabs(&key.root).get(*index) == Some(expected.as_ref()),
-            GroupLaunchAction::Offline { hit, expected } =>
-                self.terminals.saved_tabs(&key.root).iter().any(|tab|
-                    tab.offline_hit() == Some(*hit) && tab == expected.as_ref()),
-            GroupLaunchAction::Relaunch { id, expected, .. } =>
-                self.terminals.get(*id).is_some_and(|tab|
-                    tab.workspace_origin() == Some(key.root.as_path()) && tab.recovery_descriptor(false) == **expected),
+            GroupLaunchAction::Fresh { group, name, .. } => self
+                .terminals
+                .group(&key.root, *group)
+                .is_some_and(|g| g.name == *name && g.context_id() == key.context),
+            GroupLaunchAction::Saved { index, expected } => {
+                self.terminals.saved_tabs(&key.root).get(*index) == Some(expected.as_ref())
+            }
+            GroupLaunchAction::Offline { hit, expected } => self
+                .terminals
+                .saved_tabs(&key.root)
+                .iter()
+                .any(|tab| tab.offline_hit() == Some(*hit) && tab == expected.as_ref()),
+            GroupLaunchAction::Relaunch { id, expected, .. } => {
+                self.terminals.get(*id).is_some_and(|tab| {
+                    tab.workspace_origin() == Some(key.root.as_path())
+                        && tab.recovery_descriptor(false) == **expected
+                })
+            }
         };
         if !unchanged {
-            self.session.status = "Group launch canceled: original Group or session changed; retry".into();
+            self.session.status =
+                "Group launch canceled: original Group or session changed; retry".into();
             return;
         }
         let root = key.root.clone();
         let action = key.action.clone();
         self.group_launch_ready = Some(ReadyGroupLaunch { key, configured });
         match action {
-            GroupLaunchAction::Fresh { group, index, .. } => self.choose_group_agent_profile(root, group, index),
-            GroupLaunchAction::Saved { index, .. } => self.apply_saved_terminal_action(root, ContextAction::RestoreTerminal(index)),
+            GroupLaunchAction::Fresh { group, index, .. } => {
+                self.choose_group_agent_profile(root, group, index)
+            }
+            GroupLaunchAction::Saved { index, .. } => {
+                self.apply_saved_terminal_action(root, ContextAction::RestoreTerminal(index))
+            }
             GroupLaunchAction::Offline { hit, .. } => self.restart_offline_group_agent(hit),
-            GroupLaunchAction::Relaunch { id, restart, .. } => self.relaunch_agent_session(id, restart),
+            GroupLaunchAction::Relaunch { id, restart, .. } => {
+                self.relaunch_agent_session(id, restart)
+            }
         }
         // One shot even when the existing continuation rejected a name,
         // capacity or identity. Do not reuse a configuration check on retry.
@@ -517,8 +598,12 @@ impl App {
         tab: &embedded_terminal::RestorableTab,
         action: GroupLaunchAction,
     ) -> bool {
-        let Some(context) = tab.context_binding.id() else { return false; };
-        if tab.runtime_id.is_some() { return false; }
+        let Some(context) = tab.context_binding.id() else {
+            return false;
+        };
+        if tab.runtime_id.is_some() {
+            return false;
+        }
         match self.resolve_terminal_descriptor_profile(tab) {
             Ok(Some(profile)) => self.defer_group_codex(root, context, &profile, action),
             Ok(None) => false,
@@ -537,21 +622,37 @@ impl App {
         profile: &mut embedded_terminal::shell::ShellProfile,
     ) -> anyhow::Result<(crate::group_context::Binding, bool)> {
         use crate::group_context::Binding;
-        if !profile.is_agent { return Ok((Binding::Unbound, false)); }
+        if !profile.is_agent {
+            return Ok((Binding::Unbound, false));
+        }
         let path = crate::group_context::ensure_file(root, id)?;
         let native_rules = if native_group_codex(profile) {
-            let ready = self.group_launch_ready.take()
-                .filter(|ready| ready.key.root == root && ready.key.context == id && ready.key.profile == *profile)
-                .ok_or_else(|| anyhow::anyhow!("Codex Group configuration not verified; retry explicit launch"))?;
+            let ready = self
+                .group_launch_ready
+                .take()
+                .filter(|ready| {
+                    ready.key.root == root
+                        && ready.key.context == id
+                        && ready.key.profile == *profile
+                })
+                .ok_or_else(|| {
+                    anyhow::anyhow!("Codex Group configuration not verified; retry explicit launch")
+                })?;
             *profile = ready.configured;
             true
-        } else { match crate::group_context_launch::configure(profile, root, id, &path) {
-            Ok(()) => true,
-            Err(error) => {
-                self.notify(forge_ui::ToastLevel::Warning, "Shared context not auto-injected", error.to_string());
-                false
+        } else {
+            match crate::group_context_launch::configure(profile, root, id, &path) {
+                Ok(()) => true,
+                Err(error) => {
+                    self.notify(
+                        forge_ui::ToastLevel::Warning,
+                        "Shared context not auto-injected",
+                        error.to_string(),
+                    );
+                    false
+                }
             }
-        }};
+        };
         // The binding is independent of provider-native discovery.
         if let Some(path) = path.to_str() {
             profile.env.insert("FORGE_CONTEXT_FILE".into(), path.into());
@@ -561,11 +662,17 @@ impl App {
 
     // Called before the new binding is saved. A native carrier already supplies
     // the rules, so the runtime must not inject a second startup turn.
-    fn record_native_group_rules(root: &Path, group: u64, runtime: Option<&str>) -> anyhow::Result<()> {
+    fn record_native_group_rules(
+        root: &Path,
+        group: u64,
+        runtime: Option<&str>,
+    ) -> anyhow::Result<()> {
         // A local, nonpersistent terminal does not participate in the runtime
         // wake pump. A persistent launch must durably record its native rules
         // before its binding is published.
-        let Some(id) = runtime else { return Ok(()); };
+        let Some(id) = runtime else {
+            return Ok(());
+        };
         let space = crate::group_space::Space::open(root, group)?;
         let mut state = space.load_wake(id)?;
         state.rules_version = crate::group_context::GROUP_RULES_VERSION;
@@ -977,8 +1084,6 @@ impl App {
         self.shell_profiles = None;
         self.shell_discovery = None;
         self.open_terminal_config_editor(path);
-        self.session.status =
-            "Edit [terminal.profiles]; agent = true marks custom agents; save to reload".into();
     }
 
     /// Only called on an explicit Terminal open. Failure leaves the
@@ -1191,7 +1296,10 @@ impl App {
         let mut labels = std::collections::HashMap::new();
         let key = terminal_sessions::TerminalSessions::root_key(&root);
         for (index, tab) in self.terminals.saved_tabs(&root).iter().enumerate() {
-            if matches!(self.terminals.dormant_kind(&key, tab), terminal_sessions::DormantKind::Stale | terminal_sessions::DormantKind::Offline) {
+            if matches!(
+                self.terminals.dormant_kind(&key, tab),
+                terminal_sessions::DormantKind::Stale | terminal_sessions::DormantKind::Offline
+            ) {
                 continue;
             }
             let action = ContextAction::RestoreTerminal(index);
@@ -1267,9 +1375,16 @@ impl App {
             }
             ContextAction::RestoreTerminal(index) => {
                 if let Some(tab) = self.terminals.saved_tabs(&root).get(index).cloned() {
-                    if self.defer_restored_group_codex(&root, &tab, GroupLaunchAction::Saved {
-                        index, expected: Box::new(tab.clone()),
-                    }) { return; }
+                    if self.defer_restored_group_codex(
+                        &root,
+                        &tab,
+                        GroupLaunchAction::Saved {
+                            index,
+                            expected: Box::new(tab.clone()),
+                        },
+                    ) {
+                        return;
+                    }
                 }
                 let Some(tab) = self.terminals.take_saved(&root, index) else {
                     return;
@@ -1392,26 +1507,44 @@ impl App {
 
     pub(super) fn restart_offline_group_agent(&mut self, hit: u64) {
         #[cfg(not(unix))]
-        { let _ = hit; }
+        {
+            let _ = hit;
+        }
         #[cfg(unix)]
         {
             let root = terminal_sessions::TerminalSessions::root_key(self.files.root());
-            let mut matched = self.terminals.saved_tabs(&root).iter()
-                .enumerate().filter(|(_, tab)| tab.offline_hit() == Some(hit));
-            let Some((index, old)) = matched.next() else { return; };
-            if matched.next().is_some() { return; }
+            let mut matched = self
+                .terminals
+                .saved_tabs(&root)
+                .iter()
+                .enumerate()
+                .filter(|(_, tab)| tab.offline_hit() == Some(hit));
+            let Some((index, old)) = matched.next() else {
+                return;
+            };
+            if matched.next().is_some() {
+                return;
+            }
             let old = old.clone();
             let mut replacement = old.clone();
             replacement.runtime_id = None;
             replacement.history = None;
-            if self.defer_restored_group_codex(&root, &replacement, GroupLaunchAction::Offline {
-                hit, expected: Box::new(old.clone()),
-            }) { return; }
+            if self.defer_restored_group_codex(
+                &root,
+                &replacement,
+                GroupLaunchAction::Offline {
+                    hit,
+                    expected: Box::new(old.clone()),
+                },
+            ) {
+                return;
+            }
             let old_id = old.runtime_id.as_deref().expect("offline runtime identity");
             // Serialize against normal CLI and UI Agent naming operations.
             let _name_lock = match forge_config::user_directory()
                 .ok_or_else(|| anyhow::anyhow!("Forge home unavailable"))
-                .and_then(|home| forge_runtime::agent_name::NameLock::acquire(&home)) {
+                .and_then(|home| forge_runtime::agent_name::NameLock::acquire(&home))
+            {
                 Ok(lock) => lock,
                 Err(error) => {
                     self.offline_agent_error(format!("Cannot start offline Agent: {error}"));
@@ -1429,13 +1562,18 @@ impl App {
             };
             self.terminals.set_runtime_listing(Some(&runtime));
             if runtime.iter().any(|session| session.id == old_id) {
-                self.offline_agent_error("Original Agent is still retained; reconnect instead".into());
+                self.offline_agent_error(
+                    "Original Agent is still retained; reconnect instead".into(),
+                );
                 return;
             }
             if !embedded_terminal::EmbeddedTerminal::persistent_enabled(
-                self.config.terminal_persistence, true,
+                self.config.terminal_persistence,
+                true,
             ) {
-                self.offline_agent_error("Enable persistent Agent sessions to start this offline member".into());
+                self.offline_agent_error(
+                    "Enable persistent Agent sessions to start this offline member".into(),
+                );
                 return;
             }
             let group = old.sidebar_group.as_deref();
@@ -1463,7 +1601,9 @@ impl App {
                             term.persistent_id() == Some(session.id.as_str()) &&
                             term.context_binding.id().is_some() && term.sidebar_group.as_deref() != group)));
             if conflict {
-                self.offline_agent_error("Cannot start offline Agent: name is already in use".into());
+                self.offline_agent_error(
+                    "Cannot start offline Agent: name is already in use".into(),
+                );
                 return;
             }
             // Keep the old descriptor until a successful, distinct persistent
@@ -1472,32 +1612,59 @@ impl App {
                 self.offline_agent_error(format!("Cannot start offline Agent: {error}"));
                 return;
             }
-            let new_id = self.terminals.active.as_ref().filter(|term|
-                term.is_agent() && term.context_binding == old.context_binding &&
-                term.sidebar_rank == old.sidebar_rank && term.sidebar_group == old.sidebar_group &&
-                term.effective_agent_name() == Some(old.display_name()) &&
-                !term.disconnected() && !term.ended.load(std::sync::atomic::Ordering::Acquire))
-                .and_then(|term| term.persistent_id()).filter(|id| *id != old_id).map(str::to_owned);
+            let new_id = self
+                .terminals
+                .active
+                .as_ref()
+                .filter(|term| {
+                    term.is_agent()
+                        && term.context_binding == old.context_binding
+                        && term.sidebar_rank == old.sidebar_rank
+                        && term.sidebar_group == old.sidebar_group
+                        && term.effective_agent_name() == Some(old.display_name())
+                        && !term.disconnected()
+                        && !term.ended.load(std::sync::atomic::Ordering::Acquire)
+                })
+                .and_then(|term| term.persistent_id())
+                .filter(|id| *id != old_id)
+                .map(str::to_owned);
             let Some(new_id) = new_id else {
-                self.offline_agent_error("New Agent identity unverified; offline record retained".into());
+                self.offline_agent_error(
+                    "New Agent identity unverified; offline record retained".into(),
+                );
                 return;
             };
             match embedded_terminal::EmbeddedTerminal::persistent_sessions() {
-                Ok(sessions) if sessions.iter().any(|session| session.id == new_id &&
-                    session.workspace.as_deref() == Some(root.as_path()) &&
-                    session.profile_id == old.profile_id && session.is_agent &&
-                    session.pid.is_some() && session.exit_code.is_none() && session.eof != Some(true)) => {}
+                Ok(sessions)
+                    if sessions.iter().any(|session| {
+                        session.id == new_id
+                            && session.workspace.as_deref() == Some(root.as_path())
+                            && session.profile_id == old.profile_id
+                            && session.is_agent
+                            && session.pid.is_some()
+                            && session.exit_code.is_none()
+                            && session.eof != Some(true)
+                    }) => {}
                 _ => {
-                    self.offline_agent_error("New Agent is not confirmed running; offline record retained".into());
+                    self.offline_agent_error(
+                        "New Agent is not confirmed running; offline record retained".into(),
+                    );
                     return;
                 }
             }
             if let Err(error) = self.persist_offline_replacement(&root, old_id, &new_id) {
-                self.offline_agent_error(format!("Agent started, but offline replacement was not saved: {error}"));
+                self.offline_agent_error(format!(
+                    "Agent started, but offline replacement was not saved: {error}"
+                ));
                 self.session.persistence_error = Some(self.session.status.clone());
                 return;
             }
-            if let Some(index) = self.terminals.saved_tabs(&root).iter().position(|tab| tab == &old) {
+            if let Some(index) = self
+                .terminals
+                .saved_tabs(&root)
+                .iter()
+                .position(|tab| tab == &old)
+            {
                 self.terminals.take_saved(&root, index);
                 self.terminals.mark_reattached(&root, old_id);
             }
@@ -1554,9 +1721,17 @@ impl App {
             tab.session_alias = None;
             tab.agent_name = None;
         }
-        if self.defer_restored_group_codex(&root, &tab, GroupLaunchAction::Relaunch {
-            id, restart, expected: Box::new(expected),
-        }) { return; }
+        if self.defer_restored_group_codex(
+            &root,
+            &tab,
+            GroupLaunchAction::Relaunch {
+                id,
+                restart,
+                expected: Box::new(expected),
+            },
+        ) {
+            return;
+        }
         if let Err(error) = self.restore_terminal_descriptor(&tab, true) {
             self.session.status = format!("Cannot launch replacement: {error}");
             return;
@@ -1678,7 +1853,8 @@ impl App {
         let mut context_binding = crate::group_context::Binding::Unbound;
         let mut native_rules = false;
         if let (Some(id), Some(profile)) = (tab.context_binding.id(), profile.as_mut()) {
-            (context_binding, native_rules) = self.prepare_group_context_profile(&root, id, profile)?;
+            (context_binding, native_rules) =
+                self.prepare_group_context_profile(&root, id, profile)?;
         }
         let explicit_name = tab
             .agent_name
@@ -1723,9 +1899,10 @@ impl App {
         Ok(())
     }
 
-    fn resolve_terminal_descriptor_profile(&self, tab: &embedded_terminal::RestorableTab)
-        -> anyhow::Result<Option<embedded_terminal::shell::ShellProfile>>
-    {
+    fn resolve_terminal_descriptor_profile(
+        &self,
+        tab: &embedded_terminal::RestorableTab,
+    ) -> anyhow::Result<Option<embedded_terminal::shell::ShellProfile>> {
         let directory = tab.directory();
         // A persisted record never provides executable, arguments, or env.
         // Resolve the exact profile against current user configuration.
@@ -1739,7 +1916,10 @@ impl App {
             let mut profile = embedded_terminal::shell::resolve_default(&config, &profiles)?
                 .ok_or_else(|| anyhow::anyhow!("Saved profile is unavailable"))?;
             anyhow::ensure!(&profile.id == id, "Saved profile is unavailable");
-            anyhow::ensure!(tab.context_binding.id().is_none() || profile.is_agent, "Saved Group Agent profile is unavailable");
+            anyhow::ensure!(
+                tab.context_binding.id().is_none() || profile.is_agent,
+                "Saved Group Agent profile is unavailable"
+            );
             profile.cwd = Some(directory.to_path_buf());
             Some(profile)
         } else {
@@ -1798,13 +1978,14 @@ impl App {
             None
         };
         #[cfg(unix)]
-        let (live_count, runtime_sessions) = match embedded_terminal::EmbeddedTerminal::persistent_sessions() {
-            Ok(runtime) => (self.terminals.live_process_count(&runtime), runtime),
-            Err(error) => {
-                self.session.status = format!("Cannot discover runtime capacity: {error}");
-                return false;
-            }
-        };
+        let (live_count, runtime_sessions) =
+            match embedded_terminal::EmbeddedTerminal::persistent_sessions() {
+                Ok(runtime) => (self.terminals.live_process_count(&runtime), runtime),
+                Err(error) => {
+                    self.session.status = format!("Cannot discover runtime capacity: {error}");
+                    return false;
+                }
+            };
         #[cfg(not(unix))]
         let live_count = self.terminals.live_count();
         if live_count >= self.config.max_live_sessions.clamp(1, 64) {
@@ -2094,36 +2275,24 @@ impl App {
         }
         #[cfg(not(test))]
         {
-            let native = copy_path_clipboard(text).is_ok();
-            let osc52 = if native {
-                false
-            } else {
-                crossterm::execute!(
-                    std::io::stdout(),
-                    crossterm::clipboard::CopyToClipboard::to_clipboard_from(text)
-                )
-                .is_ok()
-            };
-            self.show_terminal_copy_notice(
-                if native {
-                    "Copied to clipboard"
-                } else if osc52 {
-                    "Copy sent to clipboard"
-                } else {
-                    "Clipboard unavailable"
-                },
-                !native && !osc52,
-            );
-            self.session.status = if native {
-                format!("Copied {} terminal characters", text.chars().count())
-            } else if osc52 {
-                format!(
-                    "Terminal copied via OSC 52 ({} chars)",
-                    text.chars().count()
-                )
-            } else {
-                "Terminal clipboard unavailable".into()
-            };
+            match host_clipboard::copy_text(text) {
+                host_clipboard::CopyOutcome::Native => {
+                    self.show_terminal_copy_notice("Copied to clipboard", false);
+                    self.session.status =
+                        format!("Copied {} terminal characters", text.chars().count());
+                }
+                host_clipboard::CopyOutcome::Osc52 => {
+                    self.show_terminal_copy_notice("Copy sent to clipboard", false);
+                    self.session.status = format!(
+                        "Terminal copied via OSC 52 ({} chars)",
+                        text.chars().count()
+                    );
+                }
+                host_clipboard::CopyOutcome::Unavailable => {
+                    self.show_terminal_copy_notice("Clipboard unavailable", true);
+                    self.session.status = "Terminal clipboard unavailable".into();
+                }
+            }
         }
         #[cfg(test)]
         {
@@ -2205,7 +2374,8 @@ impl App {
         // Esc followed by mouse movement/release must not finish a stale
         // Files/Git Activity Bar click.
         self.session.activity_pressed = None;
-        if self.editing.in_preview && self.modal_owner() == Some(input_router::KeyOwner::Editor)
+        if self.editing.in_preview
+            && self.modal_owner() == Some(input_router::KeyOwner::Editor)
             && !self.editing.exit_confirmation()
             && matches!(key.code, KeyCode::F(1) | KeyCode::F(2))
             && key.modifiers.is_empty()
@@ -2221,13 +2391,15 @@ impl App {
         }
         // These explicit host shortcuts are also available when a document
         // has the caret. They do not feed control sequences into the text.
-        if self.editing.in_preview && self.modal_owner() == Some(input_router::KeyOwner::Editor)
+        if self.editing.in_preview
+            && self.modal_owner() == Some(input_router::KeyOwner::Editor)
             && !self.editing.exit_confirmation()
             && !self.keys.explicit_editor_binding(key)
         {
             let ctrl_shift = KeyModifiers::CONTROL | KeyModifiers::SHIFT;
             match (key.code, key.modifiers) {
-                (KeyCode::F(8), KeyModifiers::NONE) | (KeyCode::Char('`'), KeyModifiers::CONTROL) => {
+                (KeyCode::F(8), KeyModifiers::NONE)
+                | (KeyCode::Char('`'), KeyModifiers::CONTROL) => {
                     self.toggle_terminal_panel();
                     return;
                 }
@@ -2331,7 +2503,7 @@ impl App {
                         .contains(KeyModifiers::CONTROL | KeyModifiers::SHIFT)
                         && matches!(key.code, KeyCode::Char('v' | 'V'))
                     {
-                        if let Ok(text) = arboard::Clipboard::new().and_then(|mut cb| cb.get_text())
+                        if let host_clipboard::ReadOutcome::Text(text) = host_clipboard::read_text()
                         {
                             let _ = term.paste(&text);
                         }
@@ -2500,16 +2672,22 @@ impl App {
                         .as_ref()
                         .is_some_and(|t| t.is_visible()) =>
                 {
-                    let pasted = arboard::Clipboard::new().and_then(|mut cb| cb.get_text());
-                    match pasted {
-                        Ok(text) => {
+                    match host_clipboard::read_text() {
+                        host_clipboard::ReadOutcome::Text(text) => {
                             if let Some(term) = &mut self.terminals.active {
                                 if let Err(error) = term.paste(&text) {
                                     self.session.status = format!("Paste failed: {error}");
                                 }
                             }
                         }
-                        Err(e) => self.session.status = format!("Clipboard unavailable: {e}"),
+                        host_clipboard::ReadOutcome::Empty => {
+                            self.session.status = "Clipboard is empty".into();
+                        }
+                        host_clipboard::ReadOutcome::Unavailable => {
+                            self.session.status =
+                                "Host clipboard unavailable · use terminal Paste (Shift+Insert / right-click)"
+                                    .into();
+                        }
                     }
                     return;
                 }
@@ -2780,7 +2958,11 @@ impl App {
             {
                 self.layout_state.adjust_sidebar(2);
             }
-            KeyCode::F(3) => { if self.markdown_available() { self.open_preview_editor(); } },
+            KeyCode::F(3) => {
+                if self.markdown_available() {
+                    self.open_preview_editor();
+                }
+            }
             KeyCode::F(6) => self.open_blame_popup(),
             KeyCode::F(7) if self.session.focus == PaneFocus::Preview => {
                 if !self.close_inline_peek() {
@@ -2793,6 +2975,10 @@ impl App {
             KeyCode::Char('f' | 'F') if key.modifiers.contains(KeyModifiers::CONTROL) => {
                 if key.modifiers.contains(KeyModifiers::SHIFT) {
                     self.open_tools(tools::PanelKind::Content);
+                } else if self.session.focus == PaneFocus::Preview
+                    && matches!(self.preview_state.preview_mode, PreviewMode::Diff)
+                {
+                    self.open_diff_find();
                 } else if !self.in_git_sidebar()
                     && matches!(self.preview_state.preview_mode, PreviewMode::File)
                     && self
@@ -2995,9 +3181,7 @@ impl App {
                 } else {
                     self.session.focus = PaneFocus::List;
                     if self.in_git_sidebar() {
-                        self.scm.cancel_transfer();
-                        self.scm.follow_selection = true;
-                        self.scm.scm_selected = 0;
+                        self.scm.select_by_user(0);
                         self.request_diff_for_scm_selection();
                     } else {
                         self.navigation.cancel_reveal();
@@ -3016,9 +3200,8 @@ impl App {
                 } else {
                     self.session.focus = PaneFocus::List;
                     if self.in_git_sidebar() {
-                        self.scm.cancel_transfer();
-                        self.scm.follow_selection = true;
-                        self.scm.scm_selected = self.scm_rows().len().saturating_sub(1);
+                        self.scm
+                            .select_by_user(self.scm_rows().len().saturating_sub(1));
                         self.request_diff_for_scm_selection();
                         self.maybe_page_history();
                     } else {
@@ -3090,16 +3273,6 @@ impl App {
             MouseEventKind::ScrollUp => self.scroll_help(-3),
             _ => {}
         }
-    }
-
-    /// Resolve Activity Bar buttons at painted coordinates. Prefer the shared
-    /// hit targets, falling back to the same layout rectangles while a frame
-    /// is being rebuilt. Pointer motion never calls the action itself.
-    fn activity_at(&self, column: u16, row: u16) -> Option<ActivityAction> {
-        let point = ratatui::layout::Position::new(column, row);
-        self.activity_hits
-            .action_at(column, row)
-            .or_else(|| HitGeometry::new(&self.layout_state.geometry).activity(point))
     }
 
     pub(super) fn pointer_capture(&self) -> Option<input_router::PointerCapture> {
@@ -3328,9 +3501,14 @@ impl App {
                 match action {
                     forge_ui::ToastAction::Dismiss(id) => self.session.toasts.dismiss(id),
                     forge_ui::ToastAction::Copy(text) => {
-                        self.session.status = match copy_path_clipboard(&text) {
-                            Ok(()) => "Notification copied".into(),
-                            Err(err) => format!("Clipboard unavailable: {err}"),
+                        self.session.status = match host_clipboard::copy_text(&text) {
+                            host_clipboard::CopyOutcome::Native => "Notification copied".into(),
+                            host_clipboard::CopyOutcome::Osc52 => {
+                                "Notification copied via terminal (OSC 52)".into()
+                            }
+                            host_clipboard::CopyOutcome::Unavailable => {
+                                "Clipboard unavailable".into()
+                            }
                         };
                     }
                     forge_ui::ToastAction::Background => {}
@@ -3341,7 +3519,8 @@ impl App {
         // Inline editors are not modal surfaces for status-bar actions.
         if self.layout_state.geometry.git_sync_status.contains(point)
             && (self.modal_owner().is_none()
-                || (self.editing.in_preview && self.modal_owner() == Some(input_router::KeyOwner::Editor)
+                || (self.editing.in_preview
+                    && self.modal_owner() == Some(input_router::KeyOwner::Editor)
                     && !self.editing.exit_confirmation()))
         {
             match mouse.kind {
@@ -3360,16 +3539,36 @@ impl App {
         // focus for navigation clicks, while retaining drag/release ownership.
         if self.editing.in_preview && !self.navigation_modal_open() {
             let nav_hit = self.layout_state.geometry.list.contains(point)
-                || self.workspace_tab_hits.action_at(mouse.column, mouse.row).is_some()
-                || self.desktop_hits.action_at(mouse.column, mouse.row).is_some()
+                || self
+                    .workspace_tab_hits
+                    .action_at(mouse.column, mouse.row)
+                    .is_some()
+                || self
+                    .desktop_hits
+                    .action_at(mouse.column, mouse.row)
+                    .is_some()
                 || self.menu_hits.action_at(mouse.column, mouse.row).is_some()
-                || self.activity_at(mouse.column, mouse.row).is_some();
-            if nav_hit && matches!(mouse.kind, MouseEventKind::Down(_) | MouseEventKind::ScrollUp | MouseEventKind::ScrollDown) {
+                || self
+                    .activity_hits
+                    .action_at(mouse.column, mouse.row)
+                    .is_some();
+            if nav_hit
+                && matches!(
+                    mouse.kind,
+                    MouseEventKind::Down(_) | MouseEventKind::ScrollUp | MouseEventKind::ScrollDown
+                )
+            {
                 self.session.focus = PaneFocus::List;
             } else if self.layout_state.geometry.preview.contains(point)
                 && self.modal_owner().is_none()
-                && matches!(mouse.kind, MouseEventKind::Down(MouseButton::Left) | MouseEventKind::ScrollUp
-                    | MouseEventKind::ScrollDown | MouseEventKind::ScrollLeft | MouseEventKind::ScrollRight)
+                && matches!(
+                    mouse.kind,
+                    MouseEventKind::Down(MouseButton::Left)
+                        | MouseEventKind::ScrollUp
+                        | MouseEventKind::ScrollDown
+                        | MouseEventKind::ScrollLeft
+                        | MouseEventKind::ScrollRight
+                )
             {
                 if mouse.kind == MouseEventKind::Down(MouseButton::Left) {
                     self.session.focus = PaneFocus::Preview;
@@ -3389,7 +3588,7 @@ impl App {
         }
         if matches!(mouse.kind, MouseEventKind::Moved) {
             if let Some(pressed) = self.session.activity_pressed {
-                if self.activity_at(mouse.column, mouse.row) != Some(pressed) {
+                if self.activity_hits.action_at(mouse.column, mouse.row) != Some(pressed) {
                     self.session.activity_pressed = None;
                 }
             }
@@ -3405,6 +3604,15 @@ impl App {
             self.commit_file_links.hover_at(mouse.column, mouse.row);
             if let Some(menu) = self.session.context_menu.as_mut() {
                 menu.hover_at(mouse.column, mouse.row);
+            }
+            if self
+                .tools
+                .panel
+                .as_ref()
+                .is_some_and(|panel| panel.is_menu_dropdown())
+            {
+                self.handle_tools_mouse(mouse);
+                return;
             }
             // Preserve xterm mouse-tracking for an embedded PTY, but it owns
             // its own focus; motion alone cannot focus it or the workspace.
@@ -3484,7 +3692,9 @@ impl App {
                         }
                     } else if matches!(mouse.kind, MouseEventKind::Down(MouseButton::Right)) {
                         let action = match action {
-                            desktop::AgentAction::ToggleGroup(id) => desktop::AgentAction::Group(id),
+                            desktop::AgentAction::ToggleGroup(id) => {
+                                desktop::AgentAction::Group(id)
+                            }
                             other => other,
                         };
                         self.open_agent_context(action, mouse.column, mouse.row);
@@ -3537,14 +3747,15 @@ impl App {
         if !modal {
             match mouse.kind {
                 MouseEventKind::Down(MouseButton::Left) => {
-                    self.session.activity_pressed = self.activity_at(mouse.column, mouse.row);
+                    self.session.activity_pressed =
+                        self.activity_hits.action_at(mouse.column, mouse.row);
                     if self.session.activity_pressed.is_some() {
                         return;
                     }
                 }
                 MouseEventKind::Up(MouseButton::Left) => {
                     if let Some(pressed) = self.session.activity_pressed.take() {
-                        if self.activity_at(mouse.column, mouse.row) == Some(pressed) {
+                        if self.activity_hits.action_at(mouse.column, mouse.row) == Some(pressed) {
                             if pressed != ActivityAction::Terminal {
                                 self.focus_workspace_input();
                             }
@@ -3785,7 +3996,9 @@ impl App {
                 }
                 return; // the overlay is opaque to clicks/scroll, not just paint
             }
-            if mouse.kind == MouseEventKind::Down(MouseButton::Left) { self.blur_find_input(); }
+            if mouse.kind == MouseEventKind::Down(MouseButton::Left) {
+                self.blur_find_input();
+            }
         }
         if matches!(mouse.kind, MouseEventKind::Down(MouseButton::Left))
             && !self.inline_popup_contains(mouse.column, mouse.row)
@@ -3812,7 +4025,11 @@ impl App {
         let col = mouse.column;
         let row = mouse.row;
         if mouse.kind == MouseEventKind::Down(MouseButton::Right)
-            && self.layout_state.geometry.git_sync_status.contains((col, row).into())
+            && self
+                .layout_state
+                .geometry
+                .git_sync_status
+                .contains((col, row).into())
         {
             self.open_remote_sync_menu(col, row);
             return;
@@ -3953,9 +4170,7 @@ impl App {
                     }) = self.git_row_hit(point, &rows)
                     {
                         let same = flat == self.scm.scm_selected;
-                        self.scm.scm_selected = flat;
-                        self.scm.cancel_transfer();
-                        self.scm.follow_selection = true;
+                        self.scm.select_by_user(flat);
                         if pinned {
                             // Clicking a sticky title navigates to its real
                             // location; it must not collapse the subtree.
@@ -4088,8 +4303,10 @@ impl App {
 
                         // An untitled tab or a different pinned document may
                         // be shown while the same sidebar row remains selected.
-                        let row_not_displayed = !is_dir && self.files.visible.get(index).is_some_and(|r|
-                            self.workspace_document() != Some(r.entry.path.as_path()));
+                        let row_not_displayed = !is_dir
+                            && self.files.visible.get(index).is_some_and(|r| {
+                                self.workspace_document() != Some(r.entry.path.as_path())
+                            });
                         if index != self.files.selected || row_not_displayed {
                             self.files.selected = index;
                             self.request_preview_for_selection();
@@ -4276,21 +4493,17 @@ impl App {
         }
         #[cfg(not(test))]
         {
-            let native = copy_path_clipboard(&text).is_ok();
-            let terminal = crossterm::execute!(
-                std::io::stdout(),
-                crossterm::clipboard::CopyToClipboard::to_clipboard_from(&text)
-            )
-            .is_ok();
-            self.session.status = if native {
-                format!("Copied {} characters to clipboard", text.chars().count())
-            } else if terminal {
-                format!(
+            self.session.status = match host_clipboard::copy_text(&text) {
+                host_clipboard::CopyOutcome::Native => {
+                    format!("Copied {} characters to clipboard", text.chars().count())
+                }
+                host_clipboard::CopyOutcome::Osc52 => format!(
                     "Sent {} characters via terminal clipboard (OSC 52)",
                     text.chars().count()
-                )
-            } else {
-                "Clipboard unavailable in this terminal".into()
+                ),
+                host_clipboard::CopyOutcome::Unavailable => {
+                    "Clipboard unavailable in this terminal".into()
+                }
             };
         }
         #[cfg(test)]
@@ -4458,15 +4671,12 @@ impl App {
     }
 
     pub(super) fn move_scm(&mut self, delta: isize) {
-        self.scm.cancel_transfer();
-        self.scm.follow_selection = true;
-        let len = self.scm_rows().len();
-        if len == 0 {
-            return;
-        }
-        let next = (self.scm.scm_selected as isize + delta).clamp(0, (len as isize) - 1) as usize;
-        if next != self.scm.scm_selected {
-            self.scm.scm_selected = next;
+        let current = self.scm.scm_selected;
+        let next = current
+            .saturating_add_signed(delta)
+            .min(self.scm_rows().len().saturating_sub(1));
+        self.scm.select_by_user(next);
+        if next != current {
             self.request_diff_for_scm_selection();
             self.maybe_page_history();
         }
@@ -5223,8 +5433,22 @@ changed
         let mut app = create_workspace_at(ColorMode::Ansi16, dir.path().to_path_buf());
         let files = Rect::new(1, 2, 3, 1);
         let git = Rect::new(1, 4, 3, 1);
-        app.layout_state.geometry.files_tab = files;
-        app.layout_state.geometry.git_tab = git;
+        let mut terminal =
+            ratatui::Terminal::new(ratatui::backend::TestBackend::new(5, 6)).unwrap();
+        terminal
+            .draw(|frame| {
+                for (rect, action) in [(files, ActivityAction::Files), (git, ActivityAction::Git)] {
+                    app.activity_hits.draw_text(
+                        frame,
+                        rect,
+                        action,
+                        " · ",
+                        Default::default(),
+                        Default::default(),
+                    );
+                }
+            })
+            .unwrap();
         let event = |kind, column, row| MouseEvent {
             kind,
             column,

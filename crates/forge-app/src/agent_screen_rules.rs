@@ -172,7 +172,7 @@ fn opencode_panel(rows: &[String]) -> (bool, bool) {
         .take(3)
         .any(|r| {
             let r = r.trim().to_ascii_lowercase();
-            r.starts_with(|c| matches!(c, '⬝' | '■'))
+            r.starts_with(['⬝', '■'])
                 && r.contains("esc interrupt")
                 && (r.contains("ctrl+p commands") || r.contains("shift+tab agents"))
         });

@@ -92,6 +92,153 @@ pub fn cleanup(owner: ImageOwner, path: &Path) {
     imp::cleanup(owner, path)
 }
 
+/// Image files that outlive the paste, for a path that is sent as Group chat
+/// text and read later by same-user agents. They are deliberately not bound to
+/// a Codex process: nothing here is removed when a PTY or Forge session ends.
+/// Retention is bounded by age and count; the oldest files are evicted first.
+pub const SHARED_MAX_AGE_SECS: u64 = 7 * 24 * 60 * 60;
+pub const SHARED_MAX_FILES: usize = 64;
+
+pub fn stage_shared(mime: &str, bytes: &[u8]) -> io::Result<PathBuf> {
+    let (name, suffix) = match mime {
+        "image/png" => ("image.png", ".png"),
+        "image/jpeg" => ("image.jpg", ".jpg"),
+        _ => return Err(invalid()),
+    };
+    if bytes.is_empty() || bytes.len() > MAX_IMAGE_BYTES || !signature(name, bytes) {
+        return Err(invalid());
+    }
+    shared::stage(suffix, bytes)
+}
+
+const SHARED_DIR_PREFIX: &str = "forge-group-images-";
+const SHARED_FILE_PREFIX: &str = "group-";
+
+/// Whether `path` has exactly the shape of a file written by `stage_shared`:
+/// a safe absolute path ending in `forge-group-images-<uid>/group-<name>.png|jpg`.
+/// A pure string check for presentation; it proves nothing about the file.
+pub fn is_shared_image_path(path: &str) -> bool {
+    if !safe_path(path) {
+        return false;
+    }
+    let parts: Vec<_> = path[1..].split('/').collect();
+    if parts.len() < 2 || parts.iter().any(|p| matches!(*p, "" | "." | "..")) {
+        return false;
+    }
+    let uid = parts[parts.len() - 2].strip_prefix(SHARED_DIR_PREFIX);
+    let stem = parts[parts.len() - 1]
+        .strip_prefix(SHARED_FILE_PREFIX)
+        .and_then(|name| {
+            name.strip_suffix(".png")
+                .or_else(|| name.strip_suffix(".jpg"))
+        });
+    uid.is_some_and(|u| !u.is_empty() && u.bytes().all(|c| c.is_ascii_digit()))
+        && stem.is_some_and(|s| {
+            !s.is_empty()
+                && s.bytes()
+                    .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'-' | b'_'))
+        })
+}
+
+#[cfg(unix)]
+mod shared {
+    use super::*;
+    use std::fs;
+    use std::io::Write;
+    use std::os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt};
+    use std::time::{Duration, SystemTime};
+
+    const PREFIX: &str = SHARED_FILE_PREFIX;
+
+    fn directory(base: &Path) -> io::Result<PathBuf> {
+        // SAFETY: geteuid takes no arguments and cannot invalidate memory.
+        let uid = unsafe { libc::geteuid() };
+        let dir = fs::canonicalize(base)?.join(format!("{SHARED_DIR_PREFIX}{uid}"));
+        if !dir.to_str().is_some_and(safe_path) {
+            return Err(invalid());
+        }
+        match fs::DirBuilder::new().mode(0o700).create(&dir) {
+            Ok(()) => {}
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {}
+            Err(e) => return Err(e),
+        }
+        // symlink_metadata: a planted symlink or foreign directory is never used.
+        let meta = fs::symlink_metadata(&dir)?;
+        if !meta.is_dir() || meta.uid() != uid || meta.mode() & 0o7777 != 0o700 {
+            return Err(invalid());
+        }
+        Ok(dir)
+    }
+
+    fn sweep(dir: &Path) -> io::Result<()> {
+        let mut kept = Vec::new();
+        for entry in fs::read_dir(dir)? {
+            let entry = entry?;
+            let name = entry.file_name();
+            if !name.to_str().is_some_and(|n| n.starts_with(PREFIX)) {
+                continue;
+            }
+            let Ok(meta) = fs::symlink_metadata(entry.path()) else {
+                continue;
+            };
+            if !meta.is_file() {
+                continue;
+            }
+            let modified = meta.modified().unwrap_or(SystemTime::UNIX_EPOCH);
+            let stale = SystemTime::now()
+                .duration_since(modified)
+                .is_ok_and(|age| age > Duration::from_secs(SHARED_MAX_AGE_SECS));
+            if stale {
+                let _ = fs::remove_file(entry.path());
+            } else {
+                kept.push((modified, entry.path()));
+            }
+        }
+        // Leave room for the file about to be written.
+        kept.sort();
+        let excess = (kept.len() + 1).saturating_sub(SHARED_MAX_FILES);
+        for (_, path) in kept.into_iter().take(excess) {
+            let _ = fs::remove_file(path);
+        }
+        Ok(())
+    }
+
+    pub(super) fn stage(suffix: &str, bytes: &[u8]) -> io::Result<PathBuf> {
+        stage_in(&std::env::temp_dir(), suffix, bytes)
+    }
+
+    pub(super) fn stage_in(base: &Path, suffix: &str, bytes: &[u8]) -> io::Result<PathBuf> {
+        let dir = directory(base)?;
+        sweep(&dir)?;
+        // tempfile creates the file exclusively with mode 0600.
+        let mut file = tempfile::Builder::new()
+            .prefix(PREFIX)
+            .suffix(suffix)
+            .rand_bytes(16)
+            .tempfile_in(&dir)?;
+        file.write_all(bytes)?;
+        file.as_file().sync_all()?;
+        debug_assert_eq!(
+            file.as_file().metadata()?.permissions().mode() & 0o777,
+            0o600
+        );
+        let (_, path) = file.keep().map_err(|e| e.error)?;
+        if !path.to_str().is_some_and(safe_path) {
+            let _ = fs::remove_file(&path);
+            return Err(invalid());
+        }
+        Ok(path)
+    }
+}
+
+#[cfg(not(unix))]
+mod shared {
+    use super::*;
+    pub(super) fn stage(_: &str, _: &[u8]) -> io::Result<PathBuf> {
+        Err(invalid())
+    }
+}
+
 pub fn bracketed_path(owner: ImageOwner, path: &Path) -> io::Result<Vec<u8>> {
     if !validate_staged(owner, path) {
         return Err(invalid());
@@ -137,7 +284,7 @@ mod imp {
     use std::io::{Read, Write};
     use std::os::fd::{AsRawFd, FromRawFd};
     use std::os::unix::ffi::OsStrExt;
-    use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+    use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
     use std::time::{Duration, SystemTime};
 
     fn uid() -> u32 {
@@ -435,6 +582,7 @@ mod imp {
         let rootpath = root()?;
         let dir = tempfile::Builder::new()
             .prefix(&prefix(owner))
+            .permissions(fs::Permissions::from_mode(0o700))
             .rand_bytes(12)
             .tempdir_in(&rootpath)?;
         // Disarm TempDir's recursive destructor immediately. Cleanup only
@@ -665,6 +813,107 @@ mod tests {
         drop(image);
         assert!(!path.exists());
         assert!(!path.parent().unwrap().exists());
+    }
+    #[test]
+    fn shared_path_grammar_matches_only_staged_files() {
+        let tmp = tempfile::tempdir().unwrap();
+        let staged = shared::stage_in(tmp.path(), ".png", &png()).unwrap();
+        let staged = staged.to_str().unwrap();
+        assert!(is_shared_image_path(staged), "{staged}");
+        for ok in [
+            "/tmp/forge-group-images-1000/group-a_B-9.png",
+            "/x/forge-group-images-0/group-Q.jpg",
+        ] {
+            assert!(is_shared_image_path(ok), "{ok}");
+        }
+        for no in [
+            "",
+            "group-a.png",
+            "/tmp/group-a.png",
+            "/tmp/forge-group-images-1000/image.png",
+            "/tmp/forge-group-images-1000/group-.png",
+            "/tmp/forge-group-images-1000/group-a.gif",
+            "/tmp/forge-group-images-1000/group-a.png.txt",
+            "/tmp/forge-group-images-/group-a.png",
+            "/tmp/forge-group-images-1x/group-a.png",
+            "/tmp/forge-group-images-1000/sub/group-a.png/",
+            "/tmp/forge-group-images-1000/../group-a.png",
+            "/tmp/forge-group-images-1000/group-a b.png",
+            "~/forge-group-images-1000/group-a.png",
+        ] {
+            assert!(!is_shared_image_path(no), "{no}");
+        }
+    }
+
+    #[test]
+    fn shared_image_is_private_durable_and_bounded() {
+        use std::os::unix::fs::PermissionsExt;
+        let tmp = tempfile::tempdir().unwrap();
+        let stage = |bytes: &[u8]| shared::stage_in(tmp.path(), ".png", bytes);
+        let path = stage(&png()).unwrap();
+        assert!(path.to_str().is_some_and(safe_path));
+        assert_eq!(
+            fs::metadata(&path).unwrap().permissions().mode() & 0o7777,
+            0o600
+        );
+        assert_eq!(
+            fs::metadata(path.parent().unwrap())
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o7777,
+            0o700
+        );
+        assert_eq!(fs::read(&path).unwrap(), png());
+        // Codex-owner cleanup never removes a shared image.
+        cleanup(owner(), &path);
+        assert!(path.exists());
+        assert!(stage_shared("text/plain", &png()).is_err());
+        assert!(stage_shared("image/png", b"not an image at all, but long enough......").is_err());
+        assert!(stage_shared("image/jpeg", &[0; MAX_IMAGE_BYTES + 1]).is_err());
+
+        // Stale files are swept on the next stage; fresh ones stay.
+        let old =
+            std::time::SystemTime::now() - std::time::Duration::from_secs(SHARED_MAX_AGE_SECS + 60);
+        fs::File::options()
+            .write(true)
+            .open(&path)
+            .unwrap()
+            .set_modified(old)
+            .unwrap();
+        let next = stage(&png()).unwrap();
+        assert!(!path.exists() && next.exists());
+
+        // The count cap evicts the oldest and never an unrelated file.
+        let dir = next.parent().unwrap().to_owned();
+        let other = dir.join("keep.txt");
+        fs::write(&other, "x").unwrap();
+        for _ in 0..SHARED_MAX_FILES + 8 {
+            stage(&png()).unwrap();
+        }
+        let count = fs::read_dir(&dir)
+            .unwrap()
+            .filter(|e| {
+                e.as_ref()
+                    .unwrap()
+                    .file_name()
+                    .to_str()
+                    .unwrap()
+                    .starts_with("group-")
+            })
+            .count();
+        assert_eq!(count, SHARED_MAX_FILES);
+        assert!(other.exists());
+
+        // A symlinked or wrongly permitted store is refused.
+        fs::set_permissions(&dir, fs::Permissions::from_mode(0o755)).unwrap();
+        assert!(stage(&png()).is_err());
+        fs::set_permissions(&dir, fs::Permissions::from_mode(0o700)).unwrap();
+        let link = tempfile::tempdir().unwrap();
+        let moved = link.path().join("real");
+        fs::rename(&dir, &moved).unwrap();
+        symlink(&moved, &dir).unwrap();
+        assert!(stage(&png()).is_err());
     }
     #[test]
     fn invalid_inputs_unknown_profiles_and_control_characters() {

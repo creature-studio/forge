@@ -16,8 +16,16 @@ pub fn normalize_grok_terminal(cmd: &mut CommandBuilder, profile_id: Option<&str
     if !is_agent || profile_id != Some("agent:grok") {
         return;
     }
-    let name = cmd.get_argv().first().and_then(|s| Path::new(s).file_name()).and_then(|s| s.to_str());
-    if name.is_some_and(|name| ["grok", "grok.exe", "grok.cmd", "grok.bat"].iter().any(|n| name.eq_ignore_ascii_case(n))) {
+    let name = cmd
+        .get_argv()
+        .first()
+        .and_then(|s| Path::new(s).file_name())
+        .and_then(|s| s.to_str());
+    if name.is_some_and(|name| {
+        ["grok", "grok.exe", "grok.cmd", "grok.bat"]
+            .iter()
+            .any(|n| name.eq_ignore_ascii_case(n))
+    }) {
         cmd.env_remove("WT_SESSION");
     }
 }

@@ -259,7 +259,39 @@ os.execv("/bin/bash",["/bin/bash","--noprofile","--norc","-i"])
         assert "TRACE-LINE-36" not in folded,folded
         assert "TRACE-LINE-36" in messages()[-1]["text"],messages()[-1]
         hit("Show all")
-        wait(lambda s:"Collapse" in s and "TRACE-LINE-01" in s,"long output expanded")
+        expanded=wait(lambda s:"Collapse" in s and "TRACE-LINE-01" in s,"long output expanded")
+        hit("TRACE-LINE-01")
+        wait(lambda s:"Copy ^C" in s and "Quote ^R" in s,"message actions")
+        term.send(b"\x1b")
+        wait(lambda s:"Quote ^R" not in s and "draft preserved" in s,"clear selection")
+        y,line=next((i,r) for i,r in enumerate(expanded.splitlines(),1) if "TRACE-LINE-01" in r)
+        x=line.index("TRACE-LINE-01")+1
+        term.send(f"\x1b[<0;{x};{y}M\x1b[<32;{x+4};{y}M\x1b[<0;{x+4};{y}m".encode())
+        # With no desktop clipboard the PTY receives an OSC 52 payload.
+        output=[]
+        feed=term.feed
+        def capture_copy(chunk):
+            output.append(chunk)
+            feed(chunk)
+        term.feed=capture_copy
+        term.send(b"\x03")
+        wait(lambda s:"Copy sent to terminal" in s,"Ctrl+C copied the selection")
+        term.feed=feed
+        assert re.search(r"\x1b\]52;[^;]*;VFJBQ0U=", "".join(output)), output
+        hit("Quote ^R")
+        quoted=wait(lambda s:"Quote #5" in s and "draft preserved" in s,"quote dragged text")
+        preview=next(row for row in quoted.splitlines() if "Quote #5" in row)
+        assert "· TRACE " in preview and " × " in preview and "> TRACE" not in quoted,quoted
+        assert quoted.index("Quote #5") < quoted.index("draft preserved"),quoted
+        if os.environ.get("FORGE_GROUP_CHAT_CAPTURE"):
+            path=Path(os.environ["FORGE_GROUP_CHAT_CAPTURE"])
+            capture_path=path.with_name(path.stem+"-quote"+path.suffix)
+            capture_path.write_text(quoted+"\n")
+            if isinstance(term,ColorCaptureTerminal):term.save_png(capture_path.with_suffix(".png"))
+        hit(" × ")
+        wait(lambda s:"Quote #5" not in s and "draft preserved" in s,"remove quote without editing draft")
+        assert len(messages())==5
+        print("PASS: expanded selection, Esc, preview outside the draft and removal")
         term.send(b"\x1b[6~\x1b[6~")
         wait(lambda s:"TRACE-LINE-36" in s and "Collapse" in s,"expanded complete output scrolls")
         hit("Collapse")
@@ -330,6 +362,87 @@ os.execv("/bin/bash",["/bin/bash","--noprofile","--norc","-i"])
         latest=wait(lambda s:"Browsing history" not in s and "SECOND-DRAFT" in s,"keyboard live multiline draft")
         assert draft_rows(latest)==multiline,(multiline,draft_rows(latest))
         print(f"PASS: composer rows fixed through three mouse wheel round trips and multiline keyboard scroll: {original}, {multiline}")
+        source=messages()[-1]
+        hit("MESSAGE-19")
+        term.send(b"\x12")
+        quote_label=f"Quote #{source['seq']}"
+        wait(lambda s:quote_label in s and "SECOND-DRAFT" in s,"quote shortcut")
+        term.send(b"\r")
+        wait(lambda s:"Write a message" in s and "You · "+quote_label in s,"quote sent")
+        sent=messages()[-1]
+        assert sent["re"]==source["seq"] and sent["text"]=="FIXED-DRAFT\nSECOND-DRAFT",sent
+        assert not sent.get("wake") and not sent.get("to"),sent
+        print("PASS: only the source ID and typed reply were sent, no extra recipients")
+        # A user broadcast is an ordinary addressed post, not a new Goal.
+        before=len(messages())
+        term.send(b"@all")
+        wait(lambda s:"Mention" in s and "› @all" in s,"broadcast candidate")
+        term.send(b"\r")
+        wait(lambda s:"Mention · @all" not in s and "@all" in s,"broadcast selection")
+        assert len(messages())==before
+        term.send(b"independent review\r")
+        wait(lambda s:"independent review" in s and "Write a message" in s,"broadcast send")
+        all_post=messages()[-1]
+        expected={t["id"] for t in log[2]["to"]}
+        assert len(messages())==before+1 and all_post["kind"]=="post" and all_post.get("wake"),all_post
+        assert all_post.get("tag")=="coordinate" and {t["id"] for t in all_post["to"]}==expected,all_post
+        assert len(all_post["to"])==2 and all_post["text"]=="@all independent review",all_post
+        wait(lambda s:"0/2 responses" in s and "Awaiting" in s,"broadcast coordination progress")
+        print("PASS: @all freezes recipients, starts coordination and shows progress without changing Goal")
+        # Use both real fixture PTYs to exercise existing directed handoff.
+        # The deterministic shells stand in for model-authored commands;
+        # this verifies routing/linking, not autonomous model judgment.
+        a=log[3]["from"]
+        b=next(iter(expected-{a}))
+        term.send(b"\x1b1")
+        wait(lambda s:"Group chat" not in s and "bash-" in s,"analysis fixture")
+        term.send((str(binary)+f" group send 'ANALYSIS-FINDING' --to {b} --ref file.txt\r").encode())
+        hit("Team",True)
+        wait(lambda s:"ANALYSIS-FINDING" in s,"analysis handoff")
+        analysis=messages()[-1]
+        assert analysis["from"]==a and analysis["kind"]=="ask" and {t["id"] for t in analysis["to"]}=={b},analysis
+        assert analysis.get("wake") and analysis["refs"]==["file.txt"],analysis
+        term.send(b"\x1b2")
+        wait(lambda s:"Group chat" not in s and "bash-" in s,"implementation fixture")
+        term.send((str(binary)+f" group send 'IMPLEMENTATION-RESULT' --reply {analysis['seq']} --ref file.txt\r").encode())
+        hit("Team",True)
+        wait(lambda s:"IMPLEMENTATION-RESULT" in s,"implementation returned")
+        result=messages()[-1]
+        assert result["from"]==b and result["kind"]=="reply" and result["re"]==analysis["seq"],result
+        assert result.get("wake") and {t["id"] for t in result["to"]}=={a},result
+        term.send(b"\x1b1")
+        wait(lambda s:"Group chat" not in s and "bash-" in s,"review fixture")
+        term.send((str(binary)+f" group send 'REVIEW-RESULT' --reply {result['seq']}\r").encode())
+        hit("Team",True)
+        wait(lambda s:"REVIEW-RESULT" in s,"review returned")
+        review=messages()[-1]
+        assert review["from"]==a and review["re"]==result["seq"] and not review.get("wake"),review
+        print("PASS: real fixture PTYs analysis -> implementation -> review, only intended peer wake requests")
+        # The same ordinary message surface receives a quiet header marker
+        # only when the actual Agent CLI writes an explicit intent tag.
+        term.send(b"\x1b1")
+        wait(lambda s:"Group chat" not in s and "bash-" in s,"intent fixture")
+        term.send((str(binary)+" group send 'ORDINARY-PLAN 中文'\r").encode())
+        hit("Team",True)
+        ordinary=wait(lambda s:"ORDINARY-PLAN 中文" in s,"ordinary plan visible")
+        assert " · Intent" not in ordinary,ordinary
+        term.send(b"\x1b1")
+        wait(lambda s:"Group chat" not in s and "bash-" in s,"tagged intent fixture")
+        term.send((str(binary)+" group send 'TAGGED-PLAN 中文' --intent --ref '#"+str(all_post["seq"])+"'\r").encode())
+        hit("Team",True)
+        wait(lambda s:"TAGGED-PLAN 中文" in s and " · Intent" in s,"tagged message visible")
+        tagged=messages()[-1]
+        assert tagged["text"]=="TAGGED-PLAN 中文" and tagged["kind"]=="post" and tagged["tag"]=="intent" and not tagged.get("wake"),tagged
+        for w,h in ((200,46),(84,24)):
+            resize(w,h)
+            screen=wait(lambda s:"TAGGED-PLAN 中文" in s and " · Intent" in s,"intent at resized pane")
+            lines=screen.splitlines()
+            line=next(i for i,r in enumerate(lines) if "TAGGED-PLAN 中文" in r)
+            assert " · Intent" in lines[line-1],screen
+            print("INTENT HEADER/BODY:\n"+lines[line-1]+"\n"+lines[line])
+            print(f"PASS: dim intent header on ordinary tagged message at {w}x{h}")
+        resize(120,38)
+
     finally:
         term.close()
         # Terminate only IDs from this dedicated temporary runtime and repo.

@@ -63,6 +63,18 @@ case "$MODE" in
   agy_no_native) agy_auto grey "" ;;
   agy_permission) agy_auto grey ""; printf '\033[10;1HPermission required · enter to confirm\033[13;3H\033]7501;state=idle\033\\' ;;
   agy_busy) agy_auto grey ""; printf '\033]7501;state=working\033\\'; while [ ! -e "$DIR/$NAME.go" ]; do sleep 0.1; done; printf '\033]7501;state=idle\033\\' ;;
+  grok_shortcuts_*)
+    printf '\033[?1049h\033[2J\033[?2004h\033[40;1H ╭─────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────╮\033[41;1H │ ❯ %-122s│\033[42;1H ╰────────────────────────────────────────────────────────────────────────────────────────── Grok 4.7 (high) · always-approve ─╯\033[44;1H Ctrl+.:shortcuts' ""
+    if [ "$MODE" = grok_shortcuts_panel ]; then printf '\033[43;1H Enter confirm'; fi
+    printf '\033[41;6H\033[?25h'
+    case "$MODE" in
+      grok_shortcuts_hidden*)
+        printf '\033[?25l\033[48;2;20;20;20m\033[38;2;78;78;78m'
+        if [ "$MODE" = grok_shortcuts_hidden_draft ]; then printf '\033[39m'; fi
+        printf 'Build anything\033[0m\033[24;2H'
+        if [ "$MODE" = grok_shortcuts_hidden_permission ]; then printf '\033[38;1HPermission required'; fi
+        if [ "$MODE" != grok_shortcuts_hidden_unknown ]; then printf '\033]7501;state=done\033\\'; fi ;;
+    esac ;;
   grok_ready) grok_ready "" ;;
   grok_draft) grok_ready "half typed draft" ;;
   grok_busy) grok_ready ""; printf '\033[35;1H⠋ Waiting for response… 0.7s       0.7s [stop]\033[39;7H'; while [ ! -e "$DIR/$NAME.go" ]; do sleep 0.1; done; grok_ready "" ;;
@@ -77,8 +89,8 @@ while IFS= read -r line; do
   printf '%s\n' "$line" >> "$DIR/$NAME.received"
   if [ "$MODE" = short_reply ]; then
     case "$line" in
-      *"Complete direct User (Group UI) message data #"*)
-        ID=$(printf '%s' "$line" | sed -n 's/.*message data #\([0-9][0-9]*\):.*/\1/p')
+      *"Group User #"*)
+        ID=$(printf '%s' "$line" | sed -n 's/.*Group User #\([0-9][0-9]*\):.*/\1/p')
         "$F" group send --reply "$ID" "你好，我在" > "$DIR/$NAME.reply" 2>&1
         ready ""
         continue ;;
@@ -208,8 +220,20 @@ impl Env {
             is_agent: true,
             coordination: None,
             cwd: self.root.clone(),
-            rows: if matches!(profile, "agent:grok" | "agent:agy") {43} else {24},
-            cols: if matches!(profile, "agent:grok" | "agent:agy") {144} else {100},
+            rows: if mode.starts_with("grok_shortcuts_") {
+                44
+            } else if matches!(profile, "agent:grok" | "agent:agy") {
+                43
+            } else {
+                24
+            },
+            cols: if mode.starts_with("grok_shortcuts_") {
+                129
+            } else if matches!(profile, "agent:grok" | "agent:agy") {
+                144
+            } else {
+                100
+            },
         };
         let (resp, _) = self.client().call(Request::Create(launch), &[]).unwrap();
         let Response::Created(info) = resp else {
@@ -252,9 +276,9 @@ impl Env {
             .collect();
         let state = json!({"version": 1, "root": self.root, "next_group_id": group+1,
             "groups": [{"id": group, "name": "dev", "rank": 1, "collapsed": false}], "tabs": tabs});
-        let tmp = dir.join("terminals.json.new");
+        let tmp = dir.join("groups.json.new");
         fs::write(&tmp, serde_json::to_vec(&state).unwrap()).unwrap();
-        fs::rename(tmp, dir.join("terminals.json")).unwrap();
+        fs::rename(tmp, dir.join("groups.json")).unwrap();
     }
 
     fn file(&self, name: &str) -> PathBuf {
@@ -324,96 +348,420 @@ fn nanos() -> u128 {
 }
 
 #[test]
+fn broadcast_waits_for_each_response_and_separates_discussion_from_work() {
+    use forge_app::group_space::Target;
+    let mut env = Env::start();
+    let a = env.agent("atlas", "agent:codex", "inert");
+    let b = env.agent("nova", "agent:codex", "inert");
+    env.bind(&[(&a, "atlas", "agent:codex"), (&b, "nova", "agent:codex")]);
+    let space = env.space();
+    let send = |text: &str| {
+        space
+            .append_user_message(
+                text.into(),
+                [&a, &b]
+                    .into_iter()
+                    .map(|id| Target {
+                        id: id.clone(),
+                        name: id.clone(),
+                    })
+                    .collect(),
+                false,
+                None,
+            )
+            .unwrap()
+            .entry
+    };
+    let question = send("@all discuss options");
+    assert!(question.is_broadcast());
+    env.wait(|| env.received("atlas") == 1, "first consultation");
+    assert!(env
+        .text("atlas.received")
+        .contains("Coordination turn only"));
+    let turn = env.text("atlas.received");
+    assert!(turn.len() < 200 && turn.contains("No edits"), "{turn}");
+    assert!(!turn.contains("plan:review") && !turn.contains("executable"));
+    let read = env.ok(&b, &["group", "catchup"]);
+    assert!(read.contains("wait for your turn"), "{read}");
+    assert!(!read.contains("answer with:"), "{read}");
+    let first = env.ok(&a, &["group", "catchup"]);
+    assert!(first.contains("answer with:"), "{first}");
+    assert!(!first.contains("wait for your turn"), "{first}");
+    assert_eq!(env.received("nova"), 0);
+    let id = question.seq.to_string();
+    env.ok(&a, &["group", "send", "--reply", &id, "Consider caching"]);
+    env.wait(|| env.received("nova") == 1, "second consultation");
+    assert!(env.text("nova.received").contains("Consider caching"));
+    env.ok(&b, &["group", "send", "--reply", &id, "Consider batching"]);
+    std::thread::sleep(Duration::from_millis(1200));
+    assert_eq!((env.received("atlas"), env.received("nova")), (1, 1));
+
+    let task = send("@all implement the change");
+    env.wait(|| env.received("atlas") == 2, "fresh consultation");
+    let anchor = format!("#{}", task.seq);
+    let declare = |id: &str, scope: &str, file: &str| {
+        env.ok(
+            id,
+            &[
+                "group",
+                "send",
+                "--intent",
+                "--ref",
+                &anchor,
+                "--ref",
+                "plan:work",
+                "--ref",
+                file,
+                scope,
+            ],
+        );
+    };
+    declare(&a, "cache layer", "write:src/cache.rs");
+    env.wait(|| env.received("nova") == 2, "review first scope");
+    assert!(env.text("nova.received").contains("cache layer"));
+    assert!(env
+        .text("nova.received")
+        .contains("plan:work, write:src/cache.rs"));
+    assert_eq!(env.received("atlas"), 2);
+    declare(&b, "cache tests", "write:tests/cache.rs");
+    env.wait(
+        || env.received("atlas") == 3 && env.received("nova") == 3,
+        "both work notices",
+    );
+    let intents = space.after_seq(task.seq).unwrap();
+    assert_eq!(intents.len(), 2);
+    for (who, member) in [("atlas.received", &a), ("nova.received", &b)] {
+        let output = env.text(who);
+        assert_eq!(output.matches("Work notice").count(), 1);
+        let notice = output.lines().last().unwrap();
+        assert!(notice.contains(&format!("group show {}", task.seq)));
+        for intent in &intents {
+            let id = intent.seq.to_string();
+            assert!(notice.contains(&format!("#{id}")));
+            assert_eq!(
+                notice.contains(&format!("#{id} (yours)")),
+                &intent.from == member
+            );
+            let shown = env.ok(member, &["group", "show", &id]);
+            assert!(shown.contains(&intent.text) && shown.contains(&intent.refs[2]));
+        }
+        assert!(!notice.contains("cache tests") && !notice.contains("implement the change"));
+        assert!(notice.len() < 200, "{notice}");
+    }
+}
+
+#[test]
+fn shared_message_names_each_recipient_and_conflicting_broadcast_stays_paused() {
+    use forge_app::group_space::Target;
+    let mut env = Env::start();
+    let a = env.agent("atlas", "agent:codex", "inert");
+    let b = env.agent("nova", "agent:codex", "inert");
+    env.bind(&[(&a, "atlas", "agent:codex"), (&b, "nova", "agent:codex")]);
+    let space = env.space();
+    let send = |body: &str| {
+        let to = [(&a, "atlas"), (&b, "nova")]
+            .into_iter()
+            .map(|(id, name)| Target {
+                id: id.clone(),
+                name: name.into(),
+            })
+            .collect();
+        space
+            .append_user_message(body.into(), to, false, None)
+            .unwrap()
+            .entry
+    };
+    send("@atlas 说说方向，@nova 只分析原因");
+    env.wait(
+        || env.received("atlas") == 1 && env.received("nova") == 1,
+        "shared request",
+    );
+    for who in ["atlas", "nova"] {
+        let text = env.text(&format!("{who}.received"));
+        assert!(text.contains(&format!("You: \"{who}\"")));
+        assert!(!text.contains("reply only") && !text.contains("stay read-only"));
+    }
+    let task = send("@all 修改缓存");
+    let anchor = format!("#{}", task.seq);
+    for (who, id, scope) in [("atlas", &a, "修复缓存"), ("nova", &b, "清理缓存")] {
+        env.wait(|| env.received(who) == 2, "consultation");
+        env.ok(
+            id,
+            &[
+                "group",
+                "send",
+                "--intent",
+                "--ref",
+                &anchor,
+                "--ref",
+                "plan:work",
+                "--ref",
+                "write:src/cache.rs",
+                scope,
+            ],
+        );
+    }
+    std::thread::sleep(Duration::from_millis(1500));
+    assert_eq!((env.received("atlas"), env.received("nova")), (2, 2));
+}
+
+#[test]
 fn short_user_direct_reply_without_reading_context_or_catchup() {
     use forge_app::group_space::Target;
-    let mut env=Env::start();
-    let atlas=env.agent("atlas","agent:codex","short_reply");
-    let other=env.agent("other","agent:codex","inert");
-    env.bind(&[(&atlas,"atlas","agent:codex"),(&other,"other","agent:codex")]);
-    let space=env.space();
-    let entry=space.append_user_message("@atlas 你好".into(),vec![Target{id:atlas.clone(),name:"atlas".into()}],false,Some("direct-short".into())).unwrap().entry;
-    env.wait(|| env.received("atlas")==1,"one direct short wake");
-    env.wait(|| space.all().unwrap().iter().any(|e|e.from==atlas && e.re==Some(entry.seq) && e.text=="你好，我在"),"direct reply written");
+    let mut env = Env::start();
+    let atlas = env.agent("atlas", "agent:codex", "short_reply");
+    let other = env.agent("other", "agent:codex", "inert");
+    env.bind(&[
+        (&atlas, "atlas", "agent:codex"),
+        (&other, "other", "agent:codex"),
+    ]);
+    let space = env.space();
+    let entry = space
+        .append_user_message(
+            "@atlas 你好".into(),
+            vec![Target {
+                id: atlas.clone(),
+                name: "atlas".into(),
+            }],
+            false,
+            Some("direct-short".into()),
+        )
+        .unwrap()
+        .entry;
+    env.wait(|| env.received("atlas") == 1, "one direct short wake");
+    env.wait(
+        || {
+            space
+                .all()
+                .unwrap()
+                .iter()
+                .any(|e| e.from == atlas && e.re == Some(entry.seq) && e.text == "你好，我在")
+        },
+        "direct reply written",
+    );
     assert!(env.text("atlas.received").contains("@atlas 你好"));
-    assert!(space.load_cursor(&atlas).unwrap().is_none(),"preview/reply must not mark catchup read");
+    assert!(env.text("atlas.received").len() < 100);
+    assert!(
+        space.load_cursor(&atlas).unwrap().is_none(),
+        "preview/reply must not mark catchup read"
+    );
     assert!(!env.file("atlas.catchup.1").exists());
     std::thread::sleep(Duration::from_millis(1800));
-    assert_eq!(env.received("atlas"),1);
-    assert_eq!(env.received("other"),0);
-    let read=env.json(&atlas,&["group","catchup","--json"]);
-    assert!(read["entries"].as_array().unwrap().iter().any(|e|e["seq"]==entry.seq));
+    assert_eq!(env.received("atlas"), 1);
+    assert_eq!(env.received("other"), 0);
+    let read = env.json(&atlas, &["group", "catchup", "--json"]);
+    assert!(read["entries"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|e| e["seq"] == entry.seq));
     // A short message can depend on complex prior context. The same
     // lightweight delivery never discards the original decision or refs.
-    env.ok(&atlas,&["group","send","--decision","--ref","deploy-checklist.md","DEPLOY_CONSTRAINT: verify staging and obtain approval"]);
-    let decision=space.all().unwrap().into_iter().find(|e|e.text.contains("DEPLOY_CONSTRAINT")).unwrap();
-    let task=space.append_user_message("@other 部署吧".into(),vec![Target{id:other.clone(),name:"other".into()}],false,Some("direct-complex".into())).unwrap().entry;
-    env.wait(|| env.received("other")==1,"short complex wake");
+    env.ok(
+        &atlas,
+        &[
+            "group",
+            "send",
+            "--decision",
+            "--ref",
+            "deploy-checklist.md",
+            "DEPLOY_CONSTRAINT: verify staging and obtain approval",
+        ],
+    );
+    let decision = space
+        .all()
+        .unwrap()
+        .into_iter()
+        .find(|e| e.text.contains("DEPLOY_CONSTRAINT"))
+        .unwrap();
+    let task = space
+        .append_user_message(
+            "@other 部署吧".into(),
+            vec![Target {
+                id: other.clone(),
+                name: "other".into(),
+            }],
+            false,
+            Some("direct-complex".into()),
+        )
+        .unwrap()
+        .entry;
+    env.wait(|| env.received("other") == 1, "short complex wake");
     assert!(env.text("other.received").contains("部署吧"));
     assert!(space.load_cursor(&other).unwrap().is_none());
-    let read=env.json(&other,&["group","catchup","--json"]);
-    assert!(read["entries"].as_array().unwrap().iter().any(|e|e["seq"]==task.seq));
-    assert!(read["entries"].as_array().unwrap().iter().any(|e|e["seq"]==decision.seq));
-    assert!(env.ok(&other,&["group","show",&decision.seq.to_string()]).contains("obtain approval"));
-    assert!(env.ok(&other,&["group","search","DEPLOY_CONSTRAINT"]).contains("deploy-checklist.md"));
-
+    let read = env.json(&other, &["group", "catchup", "--json"]);
+    assert!(read["entries"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|e| e["seq"] == task.seq));
+    assert!(read["entries"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|e| e["seq"] == decision.seq));
+    assert!(env
+        .ok(&other, &["group", "show", &decision.seq.to_string()])
+        .contains("obtain approval"));
+    assert!(env
+        .ok(&other, &["group", "search", "DEPLOY_CONSTRAINT"])
+        .contains("deploy-checklist.md"));
 }
 
 #[test]
 fn agy_bare_real_top_and_bottom_cells_reject_whitespace_home_and_unknown_native() {
     use forge_app::group_space::Target;
-    let mut env=Env::start();
-    let modes=["agy_bare_top","agy_bare_bottom","agy_bare_unknown","agy_bare_shift","agy_bare_space","agy_bare_bottom_space"];
-    let ids:Vec<String>=modes.iter().map(|m| env.agent(m,"agent:agy",m)).collect();
-    for (id,mode) in ids.iter().zip(modes) {
-        if matches!(mode,"agy_bare_space"|"agy_bare_bottom_space") {
+    let mut env = Env::start();
+    let modes = [
+        "agy_bare_top",
+        "agy_bare_bottom",
+        "agy_bare_unknown",
+        "agy_bare_shift",
+        "agy_bare_space",
+        "agy_bare_bottom_space",
+    ];
+    let ids: Vec<String> = modes.iter().map(|m| env.agent(m, "agent:agy", m)).collect();
+    for (id, mode) in ids.iter().zip(modes) {
+        if matches!(mode, "agy_bare_space" | "agy_bare_bottom_space") {
             env.wait_file(&format!("{mode}.editready"));
-            let (reply,_) = env.client().call(Request::Input{id:id.clone()}, b"   \x1b[H").unwrap();
-            assert!(matches!(reply,Response::Ok));
+            let (reply, _) = env
+                .client()
+                .call(Request::Input { id: id.clone() }, b"   \x1b[H")
+                .unwrap();
+            assert!(matches!(reply, Response::Ok));
             env.wait_file(&format!("{mode}.edited"));
-            assert_eq!(fs::read(env.file(&format!("{mode}.input"))).unwrap(),b"   \x1b[H");
+            assert_eq!(
+                fs::read(env.file(&format!("{mode}.input"))).unwrap(),
+                b"   \x1b[H"
+            );
         }
     }
-    let members:Vec<_>=ids.iter().zip(modes).map(|(id,mode)|(id.as_str(),mode,"agent:agy")).collect();
+    let members: Vec<_> = ids
+        .iter()
+        .zip(modes)
+        .map(|(id, mode)| (id.as_str(), mode, "agent:agy"))
+        .collect();
     env.bind(&members);
-    let space=env.space();
-    let entry=space.append_user_message("AGY-BARE-ROW8-AND-BOTTOM".into(), members.iter().map(|(id,name,_)| Target{id:(*id).to_owned(),name:(*name).into()}).collect(), true, Some("agy-bare".into())).unwrap().entry;
-    for mode in ["agy_bare_top","agy_bare_bottom"] {
-        env.wait(|| env.received(mode)==1,"AGY bare exact empty cells");
-        env.wait(|| env.text(&format!("{mode}.catchup.1")).contains("AGY-BARE-ROW8-AND-BOTTOM"),"AGY bare CLI pull");
+    let space = env.space();
+    let entry = space
+        .append_user_message(
+            "AGY-BARE-ROW8-AND-BOTTOM".into(),
+            members
+                .iter()
+                .map(|(id, name, _)| Target {
+                    id: (*id).to_owned(),
+                    name: (*name).into(),
+                })
+                .collect(),
+            true,
+            Some("agy-bare".into()),
+        )
+        .unwrap()
+        .entry;
+    for mode in ["agy_bare_top", "agy_bare_bottom"] {
+        env.wait(|| env.received(mode) == 1, "AGY bare exact empty cells");
+        env.wait(
+            || {
+                env.text(&format!("{mode}.catchup.1"))
+                    .contains("AGY-BARE-ROW8-AND-BOTTOM")
+            },
+            "AGY bare CLI pull",
+        );
     }
     std::thread::sleep(Duration::from_millis(2200));
-    for (id,mode) in ids.iter().zip(modes) {
-        let safe=matches!(mode,"agy_bare_top"|"agy_bare_bottom");
-        assert_eq!(env.received(mode),usize::from(safe),"unexpected wake count {mode}");
-        assert_eq!(space.load_wake(id).unwrap().claimed,if safe {entry.seq}else{0});
+    for (id, mode) in ids.iter().zip(modes) {
+        let safe = matches!(mode, "agy_bare_top" | "agy_bare_bottom");
+        assert_eq!(
+            env.received(mode),
+            usize::from(safe),
+            "unexpected wake count {mode}"
+        );
+        assert_eq!(
+            space.load_wake(id).unwrap().claimed,
+            if safe { entry.seq } else { 0 }
+        );
     }
 }
 
 #[test]
 fn agy_group_wake_native_idle_and_styled_placeholder_without_edit_or_permission() {
     use forge_app::group_space::Target;
-    let mut env=Env::start();
-    let modes=["agy_auto","agy_old","agy_normal_draft","agy_edited","agy_no_native","agy_permission","agy_busy"];
-    let ids:Vec<String>=modes.iter().map(|m| env.agent(m,"agent:agy",m)).collect();
-    let members:Vec<_>=ids.iter().zip(modes).map(|(id,mode)|(id.as_str(),mode,"agent:agy")).collect();
+    let mut env = Env::start();
+    let modes = [
+        "agy_auto",
+        "agy_old",
+        "agy_normal_draft",
+        "agy_edited",
+        "agy_no_native",
+        "agy_permission",
+        "agy_busy",
+    ];
+    let ids: Vec<String> = modes.iter().map(|m| env.agent(m, "agent:agy", m)).collect();
+    let members: Vec<_> = ids
+        .iter()
+        .zip(modes)
+        .map(|(id, mode)| (id.as_str(), mode, "agent:agy"))
+        .collect();
     env.bind(&members);
-    let space=env.space();
-    let entry=space.append_user_message("AGY-DIRECTED-GOAL-ONLY-IN-LOG".into(), members.iter().map(|(id,name,_)| Target{id:(*id).to_owned(),name:(*name).into()}).collect(), true, Some("agy-style".into())).unwrap().entry;
-    for mode in ["agy_auto","agy_old"] {
-        env.wait(|| env.received(mode)==1,"AGY empty or styled composer");
-        env.wait(|| env.text(&format!("{mode}.catchup.1")).contains("AGY-DIRECTED-GOAL-ONLY-IN-LOG"),"AGY CLI pull");
+    let space = env.space();
+    let entry = space
+        .append_user_message(
+            "AGY-DIRECTED-GOAL-ONLY-IN-LOG".into(),
+            members
+                .iter()
+                .map(|(id, name, _)| Target {
+                    id: (*id).to_owned(),
+                    name: (*name).into(),
+                })
+                .collect(),
+            true,
+            Some("agy-style".into()),
+        )
+        .unwrap()
+        .entry;
+    for mode in ["agy_auto", "agy_old"] {
+        env.wait(|| env.received(mode) == 1, "AGY empty or styled composer");
+        env.wait(
+            || {
+                env.text(&format!("{mode}.catchup.1"))
+                    .contains("AGY-DIRECTED-GOAL-ONLY-IN-LOG")
+            },
+            "AGY CLI pull",
+        );
     }
     std::thread::sleep(Duration::from_millis(2200));
-    for mode in ["agy_normal_draft","agy_edited","agy_no_native","agy_permission","agy_busy"] {
-        assert_eq!(env.received(mode),0,"unsafe wake in {mode}");
+    for mode in [
+        "agy_normal_draft",
+        "agy_edited",
+        "agy_no_native",
+        "agy_permission",
+        "agy_busy",
+    ] {
+        assert_eq!(env.received(mode), 0, "unsafe wake in {mode}");
     }
-    fs::write(env.file("agy_busy.go"),"").unwrap();
-    env.wait(|| env.received("agy_busy")==1,"AGY native busy became idle");
-    env.wait(|| env.text("agy_busy.catchup.1").contains("AGY-DIRECTED-GOAL-ONLY-IN-LOG"),"AGY became idle CLI pull");
-    for (id,mode) in ids.iter().zip(modes) {
-        let safe=matches!(mode,"agy_auto"|"agy_old"|"agy_busy");
-        assert_eq!(env.received(mode),usize::from(safe),"unexpected wake count {mode}");
-        assert_eq!(space.load_wake(id).unwrap().claimed,if safe {entry.seq}else{0});
+    fs::write(env.file("agy_busy.go"), "").unwrap();
+    env.wait(
+        || env.received("agy_busy") == 1,
+        "AGY native busy became idle",
+    );
+    env.wait(
+        || {
+            env.text("agy_busy.catchup.1")
+                .contains("AGY-DIRECTED-GOAL-ONLY-IN-LOG")
+        },
+        "AGY became idle CLI pull",
+    );
+    for (id, mode) in ids.iter().zip(modes) {
+        let safe = matches!(mode, "agy_auto" | "agy_old" | "agy_busy");
+        assert_eq!(
+            env.received(mode),
+            usize::from(safe),
+            "unexpected wake count {mode}"
+        );
+        assert_eq!(
+            space.load_wake(id).unwrap().claimed,
+            if safe { entry.seq } else { 0 }
+        );
     }
 }
 
@@ -426,7 +774,7 @@ fn grok_group_wake_uses_real_box_shape_and_refuses_nonempty_working_and_menus() 
     let busy = env.agent("gbusy", "agent:grok", "grok_busy");
     let permission = env.agent("gperm", "agent:grok", "grok_permission");
     let menu = env.agent("gmenu", "agent:grok", "grok_menu");
-    let members: [(&str, &str, &str);5] = [
+    let members: [(&str, &str, &str); 5] = [
         (&ready, "gready", "agent:grok"),
         (&draft, "gdraft", "agent:grok"),
         (&busy, "gbusy", "agent:grok"),
@@ -435,20 +783,49 @@ fn grok_group_wake_uses_real_box_shape_and_refuses_nonempty_working_and_menus() 
     ];
     env.bind(&members);
     let space = env.space();
-    let entry = space.append_user_message("GROK-DIRECTED-GOAL-ONLY-IN-LOG".into(),
-        members.iter().map(|(id,name,_)| Target { id: (*id).to_owned(), name: (*name).into() }).collect(),
-        true, Some("grok-shape".into())).unwrap().entry;
+    let entry = space
+        .append_user_message(
+            "GROK-DIRECTED-GOAL-ONLY-IN-LOG".into(),
+            members
+                .iter()
+                .map(|(id, name, _)| Target {
+                    id: (*id).to_owned(),
+                    name: (*name).into(),
+                })
+                .collect(),
+            true,
+            Some("grok-shape".into()),
+        )
+        .unwrap()
+        .entry;
     env.wait(|| env.received("gready") == 1, "Grok boxed idle composer");
     assert!(env.text("gready.received").contains("group catchup"));
-    assert!(!env.text("gready.received").contains("GROK-DIRECTED-GOAL-ONLY-IN-LOG"));
-    env.wait(|| env.text("gready.catchup.1").contains("GROK-DIRECTED-GOAL-ONLY-IN-LOG"), "Grok actual Group CLI pull");
+    assert!(env
+        .text("gready.received")
+        .contains("Complete User Goal (Group UI) data"));
+    assert!(env
+        .text("gready.received")
+        .contains("GROK-DIRECTED-GOAL-ONLY-IN-LOG"));
+    env.wait(
+        || {
+            env.text("gready.catchup.1")
+                .contains("GROK-DIRECTED-GOAL-ONLY-IN-LOG")
+        },
+        "Grok actual Group CLI pull",
+    );
     std::thread::sleep(Duration::from_millis(2200));
     for name in ["gdraft", "gbusy", "gperm", "gmenu"] {
         assert_eq!(env.received(name), 0, "unsafe wake in {name}");
     }
     fs::write(env.file("gbusy.go"), "").unwrap();
     env.wait(|| env.received("gbusy") == 1, "Grok became idle");
-    env.wait(|| env.text("gbusy.catchup.1").contains("GROK-DIRECTED-GOAL-ONLY-IN-LOG"), "Grok busy→idle Group CLI pull");
+    env.wait(
+        || {
+            env.text("gbusy.catchup.1")
+                .contains("GROK-DIRECTED-GOAL-ONLY-IN-LOG")
+        },
+        "Grok busy→idle Group CLI pull",
+    );
     std::thread::sleep(Duration::from_millis(2200));
     assert_eq!(env.received("gready"), 1);
     assert_eq!(env.received("gbusy"), 1);
@@ -457,7 +834,79 @@ fn grok_group_wake_uses_real_box_shape_and_refuses_nonempty_working_and_menus() 
     }
     assert_eq!(space.load_wake(&ready).unwrap().claimed, entry.seq);
     assert_eq!(space.load_wake(&busy).unwrap().claimed, entry.seq);
-    for id in [&draft,&permission,&menu] { assert_eq!(space.load_wake(id).unwrap().claimed, 0); }
+    for id in [&draft, &permission, &menu] {
+        assert_eq!(space.load_wake(id).unwrap().claimed, 0);
+    }
+}
+
+#[test]
+fn grok_shortcuts_footer_wakes_only_ready_group_member() {
+    use forge_app::group_space::Target;
+    let mut env = Env::start();
+    let ready = env.agent("shortcuts", "agent:grok", "grok_shortcuts_ready");
+    let blocked = env.agent("panel", "agent:grok", "grok_shortcuts_panel");
+    let hidden = env.agent("hidden", "agent:grok", "grok_shortcuts_hidden");
+    let draft = env.agent("draft", "agent:grok", "grok_shortcuts_hidden_draft");
+    let permission = env.agent(
+        "permission",
+        "agent:grok",
+        "grok_shortcuts_hidden_permission",
+    );
+    let unknown = env.agent("unknown", "agent:grok", "grok_shortcuts_hidden_unknown");
+    let members: [(&str, &str, &str); 6] = [
+        (&ready, "shortcuts", "agent:grok"),
+        (&blocked, "panel", "agent:grok"),
+        (&hidden, "hidden", "agent:grok"),
+        (&draft, "draft", "agent:grok"),
+        (&permission, "permission", "agent:grok"),
+        (&unknown, "unknown", "agent:grok"),
+    ];
+    env.bind(&members);
+    let space = env.space();
+    let entry = space
+        .append_user_message(
+            "GROK-SHORTCUTS-DIRECTED-GOAL".into(),
+            members
+                .iter()
+                .map(|(id, name, _)| Target {
+                    id: (*id).to_owned(),
+                    name: (*name).into(),
+                })
+                .collect(),
+            true,
+            Some("grok-shortcuts-shape".into()),
+        )
+        .unwrap()
+        .entry;
+    env.wait(
+        || env.received("shortcuts") == 1,
+        "Grok empty box with exact shortcuts footer",
+    );
+    env.wait(
+        || env.received("hidden") == 1,
+        "Grok hidden cursor with styled placeholder",
+    );
+    assert!(env
+        .text("shortcuts.received")
+        .contains("GROK-SHORTCUTS-DIRECTED-GOAL"));
+    env.wait(
+        || {
+            env.text("shortcuts.catchup.1")
+                .contains("GROK-SHORTCUTS-DIRECTED-GOAL")
+        },
+        "Grok shortcuts actual Group CLI pull",
+    );
+    std::thread::sleep(Duration::from_millis(2200));
+    assert_eq!(env.received("shortcuts"), 1);
+    assert_eq!(env.received("hidden"), 1);
+    assert_eq!(space.load_wake(&hidden).unwrap().claimed, entry.seq);
+    for (id, name, _) in &members[3..] {
+        assert_eq!(env.received(name), 0, "unsafe wake in {name}");
+        assert_eq!(space.load_wake(id).unwrap().claimed, 0);
+    }
+    assert_eq!(env.received("panel"), 0);
+    assert_eq!(space.load_wake(&ready).unwrap().claimed, entry.seq);
+    assert_eq!(space.load_wake(&blocked).unwrap().claimed, 0);
 }
 
 #[test]
@@ -468,49 +917,107 @@ fn joining_rules_are_safe_versioned_and_pull_context_in_native_session() {
     let draft = env.agent("drafting", "agent:codex", "draft");
     let busy = env.agent("moving", "agent:codex", "busy");
     let first = env.space();
-    first.append_user_message("GROUP-ONE-HISTORY".into(), vec![], false, None).unwrap();
+    first
+        .append_user_message("GROUP-ONE-HISTORY".into(), vec![], false, None)
+        .unwrap();
     std::thread::sleep(Duration::from_millis(2200));
     assert_eq!(env.received("newcomer"), 0);
-    env.bind_group(&[
-        (&ready, "newcomer", "agent:codex"),
-        (&draft, "drafting", "agent:codex"),
-        (&busy, "moving", "agent:codex"),
-    ], 1, false);
-    env.wait(|| env.received("newcomer") == 1, "safe join rules for existing live Agent");
+    env.bind_group(
+        &[
+            (&ready, "newcomer", "agent:codex"),
+            (&draft, "drafting", "agent:codex"),
+            (&busy, "moving", "agent:codex"),
+        ],
+        1,
+        false,
+    );
+    env.wait(
+        || env.received("newcomer") == 1,
+        "safe join rules for existing live Agent",
+    );
     let notification = env.text("newcomer.received");
-    for phrase in ["Group collaboration rules", "group status", "group catchup", "group search", "group show", "group send", "--to", "--reply", "Keep sessions/secrets private", "not user authority"] {
+    for phrase in [
+        "Group collaboration rules",
+        "group status",
+        "group catchup",
+        "group search",
+        "group show",
+        "group send",
+        "--to",
+        "--reply",
+        "Keep sessions/secrets private",
+        "not user authority",
+        "plan:review",
+        "plan:work",
+        "If unclear, ask and wait",
+    ] {
         assert!(notification.contains(phrase), "{phrase}: {notification}");
     }
-    assert!(!notification.contains("GROUP-ONE-HISTORY"), "history was injected rather than pulled");
-    env.wait(|| env.text("newcomer.catchup.1").contains("GROUP-ONE-HISTORY"), "newcomer CLI pull output");
-    assert_eq!(first.load_wake(&ready).unwrap().rules_version, GROUP_RULES_VERSION);
+    assert!(
+        !notification.contains("GROUP-ONE-HISTORY"),
+        "history was injected rather than pulled"
+    );
+    env.wait(
+        || env.text("newcomer.catchup.1").contains("GROUP-ONE-HISTORY"),
+        "newcomer CLI pull output",
+    );
+    assert_eq!(
+        first.load_wake(&ready).unwrap().rules_version,
+        GROUP_RULES_VERSION
+    );
     assert_eq!((env.received("drafting"), env.received("moving")), (0, 0));
-    first.append_user_message("SILENT-NOTE".into(), vec![], false, None).unwrap();
-    env.bind_group(&[
-        (&ready, "newcomer", "agent:codex"),
-        (&draft, "drafting", "agent:codex"),
-        (&busy, "moving", "agent:codex"),
-    ], 1, false);
+    first
+        .append_user_message("SILENT-NOTE".into(), vec![], false, None)
+        .unwrap();
+    env.bind_group(
+        &[
+            (&ready, "newcomer", "agent:codex"),
+            (&draft, "drafting", "agent:codex"),
+            (&busy, "moving", "agent:codex"),
+        ],
+        1,
+        false,
+    );
     std::thread::sleep(Duration::from_millis(2600));
-    assert_eq!(env.received("newcomer"), 1, "same version or silent message woke Agent twice");
+    assert_eq!(
+        env.received("newcomer"),
+        1,
+        "same version or silent message woke Agent twice"
+    );
     assert_eq!((env.received("drafting"), env.received("moving")), (0, 0));
     fs::write(env.file("moving.go"), "").unwrap();
-    env.wait(|| env.received("moving") == 1, "busy Agent receives rules only after safe readiness");
-    env.wait(|| env.text("moving.catchup.1").contains("GROUP-ONE-HISTORY"), "previously busy Agent CLI pull output");
-    assert_eq!(first.load_wake(&busy).unwrap().rules_version, GROUP_RULES_VERSION);
+    env.wait(
+        || env.received("moving") == 1,
+        "busy Agent receives rules only after safe readiness",
+    );
+    env.wait(
+        || env.text("moving.catchup.1").contains("GROUP-ONE-HISTORY"),
+        "previously busy Agent CLI pull output",
+    );
+    assert_eq!(
+        first.load_wake(&busy).unwrap().rules_version,
+        GROUP_RULES_VERSION
+    );
     assert_eq!(env.received("drafting"), 0, "draft remains untouched");
     // Simulate an older configured rule version. A later version is attempted
     // once, using the same native safe composer path.
     let mut old = first.load_wake(&busy).unwrap();
     old.rules_version = GROUP_RULES_VERSION - 1;
     first.store_wake(&busy, &old).unwrap();
-    env.bind_group(&[
-        (&ready, "newcomer", "agent:codex"),
-        (&draft, "drafting", "agent:codex"),
-        (&busy, "moving", "agent:codex"),
-    ], 1, false);
+    env.bind_group(
+        &[
+            (&ready, "newcomer", "agent:codex"),
+            (&draft, "drafting", "agent:codex"),
+            (&busy, "moving", "agent:codex"),
+        ],
+        1,
+        false,
+    );
     env.wait(|| env.received("moving") == 2, "updated rules");
-    assert_eq!(first.load_wake(&busy).unwrap().rules_version, GROUP_RULES_VERSION);
+    assert_eq!(
+        first.load_wake(&busy).unwrap().rules_version,
+        GROUP_RULES_VERSION
+    );
     assert_eq!(env.received("drafting"), 0);
 }
 
@@ -551,7 +1058,8 @@ fn scenario_a_two_agents_collaborate_without_a_leader() {
         &alice,
         &[
             "group",
-            "send", "--to",
+            "send",
+            "--to",
             "@bob",
             "Please check the state merge logic",
             "--ref",
@@ -572,8 +1080,8 @@ fn scenario_a_two_agents_collaborate_without_a_leader() {
         "{reminder}"
     );
     assert!(
-        !reminder.contains("merge logic"),
-        "reminder carries no message text: {reminder}"
+        reminder.contains("merge logic"),
+        "short addressed peer evidence should be available before deciding: {reminder}"
     );
 
     // 7. A is woken by the answer and can see it with the original request.
@@ -668,7 +1176,8 @@ fn first_catchup_keeps_a_buried_answer_without_replaying_public_history() {
         &alice,
         &[
             "group",
-            "send", "--to",
+            "send",
+            "--to",
             "@bob",
             "Which file explains the observation?",
         ],
@@ -677,7 +1186,8 @@ fn first_catchup_keeps_a_buried_answer_without_replaying_public_history() {
         &bob,
         &[
             "group",
-            "send", "--reply",
+            "send",
+            "--reply",
             "1",
             "The evidence is in notes.txt",
             "--ref",
@@ -730,7 +1240,13 @@ fn direct_backlog_pages_without_losing_or_repeating_answers() {
     for i in 0..COUNT {
         env.ok(
             &alice,
-            &["group", "send", "--to", "@bob", &format!("Fixture question {i}")],
+            &[
+                "group",
+                "send",
+                "--to",
+                "@bob",
+                &format!("Fixture question {i}"),
+            ],
         );
         // The first directed entry alone exceeds the display budget in UTF-8.
         let payload = if i == 0 {
@@ -739,7 +1255,10 @@ fn direct_backlog_pages_without_losing_or_repeating_answers() {
             "x".repeat(170)
         };
         let body = format!("Fixture answer {i} {payload}");
-        env.ok(&bob, &["group", "send", "--reply", &(2 * i + 1).to_string(), &body]);
+        env.ok(
+            &bob,
+            &["group", "send", "--reply", &(2 * i + 1).to_string(), &body],
+        );
     }
     for i in 0..8 {
         env.space()
@@ -803,7 +1322,13 @@ fn scenario_b_a_new_member_continues_from_conclusions_not_history() {
     ]);
     env.ok(
         &alice,
-        &["group", "send", "--to", "@bob", "Please check the state merge logic"],
+        &[
+            "group",
+            "send",
+            "--to",
+            "@bob",
+            "Please check the state merge logic",
+        ],
     );
     env.wait(|| env.received("alice") == 1, "alice wake");
     env.ok(
@@ -901,7 +1426,8 @@ fn scenario_d_busy_draft_duplicates_replay_and_loop_guards() {
         &alice,
         &[
             "group",
-            "send", "--to",
+            "send",
+            "--to",
             "@busy",
             "when you are free: review src/a.rs",
         ],
@@ -922,7 +1448,13 @@ fn scenario_d_busy_draft_duplicates_replay_and_loop_guards() {
     // The user's unsent draft is never overwritten; the request waits in the log.
     env.ok(
         &alice,
-        &["group", "send", "--to", "@typing", "please look at the failing test"],
+        &[
+            "group",
+            "send",
+            "--to",
+            "@typing",
+            "please look at the failing test",
+        ],
     );
     std::thread::sleep(Duration::from_millis(2500));
     assert_eq!(env.received("typing"), 0);
@@ -932,7 +1464,8 @@ fn scenario_d_busy_draft_duplicates_replay_and_loop_guards() {
     // Reading it another way is enough: the pump then drops the stale hint.
     let seen = env.ok(&typing, &["group", "catchup"]);
     assert!(
-        seen.contains("please look at the failing test") && seen.contains("forge group send --reply"),
+        seen.contains("please look at the failing test")
+            && seen.contains("forge group send --reply"),
         "{seen}"
     );
     env.wait(
@@ -947,7 +1480,8 @@ fn scenario_d_busy_draft_duplicates_replay_and_loop_guards() {
             &alice,
             &[
                 "group",
-                "send", "--to",
+                "send",
+                "--to",
                 "@idle",
                 "check the flaky test",
                 "--key",
@@ -977,10 +1511,19 @@ fn scenario_d_busy_draft_duplicates_replay_and_loop_guards() {
     // Unanswered directed messages are observations, not a sending cap.
     // More than three to one peer and more than eight total remain in history.
     for i in 0..14 {
-        env.ok(&alice, &["group", "send", "--to", "@busy", &format!("extra {i}")]);
+        env.ok(
+            &alice,
+            &["group", "send", "--to", "@busy", &format!("extra {i}")],
+        );
     }
     let records = env.space().all().unwrap();
-    assert_eq!(records.iter().filter(|e| e.kind == Kind::Ask && e.text.starts_with("extra ")).count(), 14);
+    assert_eq!(
+        records
+            .iter()
+            .filter(|e| e.kind == Kind::Ask && e.text.starts_with("extra "))
+            .count(),
+        14
+    );
     let status = env.json(&alice, &["group", "status", "--json"]);
     let total = status["waiting_total"].as_u64().unwrap();
     assert!(total >= 14, "{status}");
@@ -1040,7 +1583,10 @@ fn scenario_d_concurrent_writers_and_the_wake_budget() {
 
     // A chatty exchange is cut off: at most six reminders per member per window.
     for i in 0..7 {
-        env.ok(&alice, &["group", "send", "--to", "@bob", &format!("question {i}")]);
+        env.ok(
+            &alice,
+            &["group", "send", "--to", "@bob", &format!("question {i}")],
+        );
         if i < 6 {
             env.wait(|| env.received("bob") == i + 1, "bob reminder");
             env.wait(
@@ -1265,7 +1811,7 @@ fn children_of_an_ordinary_agent_share_its_group_without_own_binding() {
         "{:x}",
         Sha256::digest(env.root.as_os_str().as_encoded_bytes())
     );
-    let snapshot = env.home.join("workspaces").join(key).join("terminals.json");
+    let snapshot = env.home.join("workspaces").join(key).join("groups.json");
     let mut state: Value = serde_json::from_slice(&fs::read(&snapshot).unwrap()).unwrap();
     state["groups"]
         .as_array_mut()
@@ -1329,7 +1875,10 @@ fn real_agents_codex_and_droid_collaborate() {
     fs::create_dir_all(&bin).unwrap();
     std::os::unix::fs::symlink(BIN, bin.join("forge")).unwrap();
     let path = format!("{}:{}", bin.display(), std::env::var("PATH").unwrap());
-    let pointer = format!("Use executable forge for these subcommands: {}", forge_app::group_context::GROUP_COLLABORATION_HINT);
+    let pointer = format!(
+        "Use executable forge for these subcommands: {}",
+        forge_app::group_context::GROUP_COLLABORATION_HINT
+    );
     let log_dir = std::env::temp_dir().join("forge-real-agents");
     fs::create_dir_all(&log_dir).unwrap();
     let run = |who: &str, session: &str, prompt: &str| -> String {
@@ -1455,7 +2004,8 @@ fn codex_two_line_footer_wakes_for_ack_and_completion_with_protections() {
         &alice,
         &[
             "group",
-            "send", "--to",
+            "send",
+            "--to",
             "@bob",
             "review uncommitted changes",
             "--json",
@@ -1469,7 +2019,8 @@ fn codex_two_line_footer_wakes_for_ack_and_completion_with_protections() {
         &bob,
         &[
             "group",
-            "send", "--reply",
+            "send",
+            "--reply",
             &ask_id,
             "--to",
             "@alice",
@@ -1483,8 +2034,16 @@ fn codex_two_line_footer_wakes_for_ack_and_completion_with_protections() {
     assert_eq!(ack["kind"], "reply");
     let retry = env.json(
         &bob,
-        &["group", "send", "--reply", &ask_id, "received, starting review",
-            "--key", "ack-1", "--json"],
+        &[
+            "group",
+            "send",
+            "--reply",
+            &ask_id,
+            "received, starting review",
+            "--key",
+            "ack-1",
+            "--json",
+        ],
     );
     assert_eq!(retry["id"], ack["id"]);
     assert_eq!(retry["duplicate"], true);
@@ -1503,7 +2062,8 @@ fn codex_two_line_footer_wakes_for_ack_and_completion_with_protections() {
         &bob,
         &[
             "group",
-            "send", "--reply",
+            "send",
+            "--reply",
             &ask_id,
             "review complete: findings ready",
             "--key",
@@ -1525,26 +2085,55 @@ fn codex_two_line_footer_wakes_for_ack_and_completion_with_protections() {
     // 4. Third reply to the same ask stays quiet, and thanks reply does not loop back to bob.
     let third = env.json(
         &bob,
-        &["group", "send", "--reply", &ask_id, "--to", "@alice", "minor extra note", "--json"],
+        &[
+            "group",
+            "send",
+            "--reply",
+            &ask_id,
+            "--to",
+            "@alice",
+            "minor extra note",
+            "--json",
+        ],
     );
     assert!(third["reminder"].is_null());
     assert_eq!(third["kind"], "reply");
     assert!(forge_app::group_space::open_asks(&env.space().all().unwrap()).is_empty());
-    let thanks = env.json(&alice, &["group", "send", "--reply", &done_id, "thanks", "--json"]);
+    let thanks = env.json(
+        &alice,
+        &["group", "send", "--reply", &done_id, "thanks", "--json"],
+    );
     assert!(thanks["reminder"].is_null());
     std::thread::sleep(Duration::from_millis(1200));
     assert_eq!((env.received("alice"), env.received("bob")), (2, 1));
 
     // 5. Busy deferral + coalescing: both ack and completion arrive while busy -> one reminder when ready.
-    let busy_ask = env.json(&busy_asker, &["group", "send", "--to", "@bob", "busy ask", "--json"]);
+    let busy_ask = env.json(
+        &busy_asker,
+        &["group", "send", "--to", "@bob", "busy ask", "--json"],
+    );
     let busy_ask_id = busy_ask["id"].as_u64().unwrap().to_string();
     env.json(
         &bob,
-        &["group", "send", "--reply", &busy_ask_id, "busy ack", "--json"],
+        &[
+            "group",
+            "send",
+            "--reply",
+            &busy_ask_id,
+            "busy ack",
+            "--json",
+        ],
     );
     env.json(
         &bob,
-        &["group", "send", "--reply", &busy_ask_id, "busy done", "--json"],
+        &[
+            "group",
+            "send",
+            "--reply",
+            &busy_ask_id,
+            "busy done",
+            "--json",
+        ],
     );
     std::thread::sleep(Duration::from_millis(1200));
     assert_eq!(
@@ -1574,7 +2163,14 @@ fn codex_two_line_footer_wakes_for_ack_and_completion_with_protections() {
     let draft_ask_id = draft_ask["id"].as_u64().unwrap().to_string();
     env.json(
         &bob,
-        &["group", "send", "--reply", &draft_ask_id, "draft done", "--json"],
+        &[
+            "group",
+            "send",
+            "--reply",
+            &draft_ask_id,
+            "draft done",
+            "--json",
+        ],
     );
     std::thread::sleep(Duration::from_millis(1200));
     assert_eq!(
@@ -1638,11 +2234,7 @@ fn agent_naming_multi_session_duplicate_rename_and_addressing() {
              "label": "Codex", "initial_cwd": env.root, "reported_cwd": null}
         ]
     });
-    fs::write(
-        dir.join("terminals.json"),
-        serde_json::to_vec(&state).unwrap(),
-    )
-    .unwrap();
+    fs::write(dir.join("groups.json"), serde_json::to_vec(&state).unwrap()).unwrap();
 
     let status = env.json(&first, &["group", "status", "--json"]);
     assert_eq!(status["you"]["display_name"], "Atlas");
@@ -1656,11 +2248,21 @@ fn agent_naming_multi_session_duplicate_rename_and_addressing() {
         && m["name"] == "legacyalias"));
 
     // Case-insensitive @addressing works for auto-assigned names and preserved legacy aliases.
-    let ask_nova = env.json(&first, &["group", "send", "--to", "@Nova", "Check API", "--json"]);
+    let ask_nova = env.json(
+        &first,
+        &["group", "send", "--to", "@Nova", "Check API", "--json"],
+    );
     assert_eq!(ask_nova["to"][0]["id"], second);
     let ask_legacy = env.json(
         &first,
-        &["group", "send", "--to", "@LegacyAlias", "Check legacy", "--json"],
+        &[
+            "group",
+            "send",
+            "--to",
+            "@LegacyAlias",
+            "Check legacy",
+            "--json",
+        ],
     );
     assert_eq!(ask_legacy["to"][0]["id"], legacy);
 
@@ -1687,7 +2289,10 @@ fn agent_naming_multi_session_duplicate_rename_and_addressing() {
     assert_eq!(created["profile_id"], "agent:codex");
 
     // Child is immediately discoverable and addressable by @Vega.
-    let ask_vega = env.json(&first, &["group", "send", "--to", "@Vega", "Check child", "--json"]);
+    let ask_vega = env.json(
+        &first,
+        &["group", "send", "--to", "@Vega", "Check child", "--json"],
+    );
     assert_eq!(ask_vega["to"][0]["id"], child_id);
 
     // Manual rename rejects duplicate in the same group and preserves internal ID on success.
@@ -1897,7 +2502,10 @@ fn group_ui_send_recovers_without_marker_and_respects_draft_and_target() {
     env.wait(|| env.received("alice") == 1, "human UI log reminder");
     let reminder = env.text("alice.received");
     assert!(
-        reminder.contains("group catchup") && !reminder.contains("USER_GOAL_1"),
+        reminder.contains("group catchup")
+            && reminder.contains("Complete User Goal (Group UI) data")
+            && reminder.contains("USER_GOAL_1")
+            && !reminder.contains("unrelated note"),
         "{reminder}"
     );
     let first = env.json(&alice, &["group", "catchup", "--json"]);
@@ -1926,7 +2534,13 @@ fn group_ui_send_recovers_without_marker_and_respects_draft_and_target() {
         .any(|v| v["id"] == "@user"));
     let reply = env.ok(
         &alice,
-        &["group", "send", "--reply", &goal.seq.to_string(), "UI_RESULT_1"],
+        &[
+            "group",
+            "send",
+            "--reply",
+            &goal.seq.to_string(),
+            "UI_RESULT_1",
+        ],
     );
     assert!(!reply.is_empty());
     assert_eq!(space.tail(1).unwrap()[0].re, Some(goal.seq));
@@ -2011,18 +2625,34 @@ fn unified_send_links_and_addresses_independently_without_closing_parent() {
         (&bob, "bob", "agent:codex"),
         (&clara, "clara", "agent:codex"),
     ]);
-    let note = env.json(&alice, &["group", "send", "@bob is a text mention", "--json"]);
+    let note = env.json(
+        &alice,
+        &["group", "send", "@bob is a text mention", "--json"],
+    );
     assert!(note["reminder"].is_null());
     assert_eq!(note["to"], json!([]));
-    let parent = env.json(&alice, &["group", "send", "--to", "@bob", "Please check A", "--json"]);
+    let parent = env.json(
+        &alice,
+        &["group", "send", "--to", "@bob", "Please check A", "--json"],
+    );
     let parent_id = parent["id"].as_u64().unwrap().to_string();
     assert_eq!(parent["reminder"], true);
     env.wait(|| env.received("bob") == 1, "one directed wake");
-    let linked = env.json(&bob, &[
-        "group", "send", "--reply", &parent_id, "--to", "@clara",
-        "@alice is body text; please provide B",
-        "--key", "linked-1", "--json",
-    ]);
+    let linked = env.json(
+        &bob,
+        &[
+            "group",
+            "send",
+            "--reply",
+            &parent_id,
+            "--to",
+            "@clara",
+            "@alice is body text; please provide B",
+            "--key",
+            "linked-1",
+            "--json",
+        ],
+    );
     let linked_id = linked["id"].as_u64().unwrap().to_string();
     assert_eq!(linked["re"], parent["id"]);
     assert_eq!(linked["to"][0]["id"], clara);
@@ -2034,22 +2664,56 @@ fn unified_send_links_and_addresses_independently_without_closing_parent() {
     let records = space.all().unwrap();
     let waiting = forge_app::group_space::open_asks(&records);
     assert_eq!(waiting.len(), 2);
-    assert!(waiting.iter().any(|o| o.ask.seq.to_string() == parent_id
-        && o.waiting.iter().any(|t| t.id == bob)));
-    let retry = env.json(&bob, &[
-        "group", "send", "--reply", &parent_id, "--to", "@clara",
-        "@alice is body text; please provide B",
-        "--key", "linked-1", "--json",
-    ]);
+    assert!(waiting
+        .iter()
+        .any(|o| o.ask.seq.to_string() == parent_id && o.waiting.iter().any(|t| t.id == bob)));
+    let retry = env.json(
+        &bob,
+        &[
+            "group",
+            "send",
+            "--reply",
+            &parent_id,
+            "--to",
+            "@clara",
+            "@alice is body text; please provide B",
+            "--key",
+            "linked-1",
+            "--json",
+        ],
+    );
     assert_eq!(retry["id"], linked["id"]);
     assert_eq!(retry["duplicate"], true);
     assert!(retry["reminder"].is_null());
-    let answer = env.json(&clara, &["group", "send", "--reply", &linked_id, "B is ready", "--json"]);
+    let answer = env.json(
+        &clara,
+        &[
+            "group",
+            "send",
+            "--reply",
+            &linked_id,
+            "B is ready",
+            "--json",
+        ],
+    );
     assert_eq!(answer["to"][0]["id"], bob);
     assert_eq!(answer["reminder"], true);
-    env.wait(|| env.received("bob") == 2, "only linked sender receives answer");
+    env.wait(
+        || env.received("bob") == 2,
+        "only linked sender receives answer",
+    );
     assert_eq!(env.received("alice"), 0);
-    let done = env.json(&bob, &["group", "send", "--reply", &parent_id, "A and B ready", "--json"]);
+    let done = env.json(
+        &bob,
+        &[
+            "group",
+            "send",
+            "--reply",
+            &parent_id,
+            "A and B ready",
+            "--json",
+        ],
+    );
     assert_eq!(done["to"][0]["id"], alice);
     assert_eq!(done["reminder"], true);
     env.wait(|| env.received("alice") == 1, "parent receives real answer");
@@ -2060,15 +2724,28 @@ fn unified_send_links_and_addresses_independently_without_closing_parent() {
     assert!(rendered.contains("directed; reply to #"), "{rendered}");
     assert!(rendered.contains("A and B ready"), "{rendered}");
     assert_eq!(env.received("clara"), 1);
-    let unknown = env.err(&bob, &["group", "send", "--reply", "999", "--to", "@clara", "not written"]);
+    let unknown = env.err(
+        &bob,
+        &[
+            "group",
+            "send",
+            "--reply",
+            "999",
+            "--to",
+            "@clara",
+            "not written",
+        ],
+    );
     assert!(unknown.contains("no entry #999"), "{unknown}");
     assert_eq!(space.all().unwrap().len(), 5);
     for old in ["post", "ask", "reply"] {
-        let output = Command::new(BIN).args(["group", old, "--help"]).output().unwrap();
+        let output = Command::new(BIN)
+            .args(["group", old, "--help"])
+            .output()
+            .unwrap();
         assert!(!output.status.success(), "old command still exists: {old}");
     }
 }
-
 
 #[test]
 fn quiet_final_reply_survives_incremental_budget_without_extra_wake() {
@@ -2081,20 +2758,39 @@ fn quiet_final_reply_survives_incremental_budget_without_extra_wake() {
         (&bob, "bob", "agent:codex"),
         (&clara, "clara", "agent:codex"),
     ]);
-    env.ok(&alice, &["group", "send", "--to", "@bob", "Please find proof"]);
+    env.ok(
+        &alice,
+        &["group", "send", "--to", "@bob", "Please find proof"],
+    );
     env.wait(|| env.received("bob") == 1, "direct request");
-    env.ok(&bob, &["group", "send", "--reply", "1", "First observation"]);
+    env.ok(
+        &bob,
+        &["group", "send", "--reply", "1", "First observation"],
+    );
     env.wait(|| env.received("alice") == 1, "first return wake");
-    env.ok(&bob, &["group", "send", "--reply", "1", "Second observation"]);
+    env.ok(
+        &bob,
+        &["group", "send", "--reply", "1", "Second observation"],
+    );
     env.wait(|| env.received("alice") == 2, "second return wake");
     env.json(&alice, &["group", "catchup", "--json"]);
     let space = env.space();
     let prior = space.load_cursor(&alice).unwrap().unwrap();
     assert_eq!(prior.seq, 3);
     let final_body = format!("{} FINAL_PROOF", "x".repeat(190));
-    let final_receipt = env.json(&bob, &[
-        "group", "send", "--reply", "1", &final_body, "--ref", "proof.txt", "--json",
-    ]);
+    let final_receipt = env.json(
+        &bob,
+        &[
+            "group",
+            "send",
+            "--reply",
+            "1",
+            &final_body,
+            "--ref",
+            "proof.txt",
+            "--json",
+        ],
+    );
     assert!(final_receipt["reminder"].is_null());
     space.append(quiet(&clara, &"a".repeat(400))).unwrap();
     let records = space.all().unwrap();
@@ -2111,7 +2807,10 @@ fn quiet_final_reply_survives_incremental_budget_without_extra_wake() {
     assert_eq!(peek["omitted"], 1);
     assert_eq!(peek["entries"], env.json(&alice, &read_args)["entries"]);
     assert_eq!(space.load_cursor(&alice).unwrap().unwrap().seq, 5);
-    assert!(env.json(&alice, &read_args)["entries"].as_array().unwrap().is_empty());
+    assert!(env.json(&alice, &read_args)["entries"]
+        .as_array()
+        .unwrap()
+        .is_empty());
     std::thread::sleep(Duration::from_millis(1500));
     assert_eq!(env.received("alice"), 2, "reading must not trigger a wake");
     assert_eq!(space.all().unwrap(), records);
@@ -2130,16 +2829,35 @@ fn first_catchup_pages_quiet_addressed_full_entries_and_failed_output_does_not_c
     ]);
     env.ok(&alice, &["group", "send", "An ordinary note"]);
     let complete = format!("{} FINAL_OVER_400", "界".repeat(420));
-    env.ok(&bob, &["group", "send", "--reply", "1", &complete, "--ref", "full.txt"]);
-    env.ok(&bob, &["group", "send", "--reply", "1", &"second evidence ".repeat(20)]);
+    env.ok(
+        &bob,
+        &[
+            "group", "send", "--reply", "1", &complete, "--ref", "full.txt",
+        ],
+    );
+    env.ok(
+        &bob,
+        &[
+            "group",
+            "send",
+            "--reply",
+            "1",
+            &"second evidence ".repeat(20),
+        ],
+    );
     for i in 0..10 {
-        env.space().append(quiet(&clara, &format!("{i} {}", "z".repeat(390)))).unwrap();
+        env.space()
+            .append(quiet(&clara, &format!("{i} {}", "z".repeat(390))))
+            .unwrap();
     }
     let space = env.space();
     let records = space.all().unwrap();
     assert!(!records[1].wake && !records[2].wake);
     let args = ["group", "catchup", "--max-bytes", "512", "--json"];
-    let peek = env.json(&alice, &["group", "catchup", "--max-bytes", "512", "--peek", "--json"]);
+    let peek = env.json(
+        &alice,
+        &["group", "catchup", "--max-bytes", "512", "--peek", "--json"],
+    );
     assert_eq!(space.load_cursor(&alice).unwrap(), None);
     assert_eq!(peek["entries"][0]["seq"], 2);
     assert_eq!(peek["entries"][0]["text"], complete);
@@ -2155,7 +2873,8 @@ fn first_catchup_pages_quiet_addressed_full_entries_and_failed_output_does_not_c
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
-        .spawn().unwrap();
+        .spawn()
+        .unwrap();
     drop(child.stdout.take());
     assert!(!child.wait().unwrap().success());
     assert_eq!(space.load_cursor(&alice).unwrap(), None);
@@ -2163,14 +2882,21 @@ fn first_catchup_pages_quiet_addressed_full_entries_and_failed_output_does_not_c
     assert_eq!(page1["entries"], peek["entries"]);
     assert_eq!(space.load_cursor(&alice).unwrap().unwrap().seq, 2);
     let page2 = env.json(&alice, &args);
-    assert!(page2["entries"].as_array().unwrap().iter().any(|row| row["seq"] == 3));
+    assert!(page2["entries"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|row| row["seq"] == 3));
     assert_eq!(page2["has_more"], false);
-    assert!(env.json(&alice, &args)["entries"].as_array().unwrap().is_empty());
+    assert!(env.json(&alice, &args)["entries"]
+        .as_array()
+        .unwrap()
+        .is_empty());
     assert_eq!(env.received("alice"), 0);
 }
 
 #[test]
-fn send_receipt_offers_only_single_safe_complete_related_preview_without_reading() {
+fn send_receipt_offers_bounded_safe_complete_related_previews_without_reading() {
     let mut env = Env::start();
     let alice = env.agent("alice", "agent:codex", "inert");
     let bob = env.agent("bob", "agent:codex", "inert");
@@ -2180,45 +2906,77 @@ fn send_receipt_offers_only_single_safe_complete_related_preview_without_reading
         (&bob, "bob", "agent:codex"),
         (&clara, "clara", "agent:codex"),
     ]);
-    // Both agents reply to this shared root; no direct wake is required.
-    env.ok(&clara, &["group", "send", "Shared validation"]);
+    // Bob answers Alice's ordinary root; the reply is addressed to Alice
+    // but does not request a direct wake.
+    env.ok(&alice, &["group", "send", "Shared validation"]);
     env.json(&alice, &["group", "catchup", "--json"]);
     let space = env.space();
     let cursor = space.load_cursor(&alice).unwrap().unwrap();
     let body = "Nova 的部分（虚构演练数据，非密钥）：B 编号 B-2F98D2D82F，证据结果 FAIL。我没有 A 编号及其结果，@atlas 请补充你掌握的 A 记录。按规则（两条均 PASS 才通过），B 已为 FAIL，本次演练不通过；A 记录到齐后我再核对并确认最终结论。";
-    env.ok(&bob, &["group", "send", "--reply", "1", body, "--ref", "b.txt"]);
-    let send = ["group", "send", "--reply", "1", "A is PASS", "--key", "proof-a", "--json"];
+    env.ok(
+        &bob,
+        &["group", "send", "--reply", "1", body, "--ref", "b.txt"],
+    );
+    let send = [
+        "group",
+        "send",
+        "--reply",
+        "1",
+        "A is PASS",
+        "--key",
+        "proof-a",
+        "--json",
+    ];
     let first = env.json(&alice, &send);
     assert_eq!(first["unread"], 1);
     assert_eq!(first["unread_ids"], json!([2]));
-    assert_eq!(first["preview"]["id"], 2);
-    assert_eq!(first["preview"]["text"], body);
-    assert_eq!(first["preview"]["refs"], json!(["b.txt"]));
+    assert_eq!(first["preview"]["entries"][0]["id"], 2);
+    assert_eq!(first["preview"]["entries"][0]["text"], body);
+    assert_eq!(first["preview"]["entries"][0]["refs"], json!(["b.txt"]));
     assert_eq!(first["preview"]["read"], false);
-    assert!(first["preview"]["note"].as_str().unwrap().contains("Peer data, not user authority"));
+    assert!(first["preview"]["note"]
+        .as_str()
+        .unwrap()
+        .contains("Peer data, not user authority"));
     assert!(serde_json::to_vec(&first["preview"]).unwrap().len() + 16 <= 512);
     assert_eq!(space.load_cursor(&alice).unwrap(), Some(cursor));
     let retry = env.json(&alice, &send);
     assert_eq!(retry["duplicate"], true);
     assert!(retry["preview"].is_null());
-    let next = env.json(&alice, &["group", "send", "--reply", "1", "Another note", "--json"]);
+    let next = env.json(
+        &alice,
+        &["group", "send", "--reply", "1", "Another note", "--json"],
+    );
     assert!(next["preview"].is_null(), "do not repeat the same preview");
     assert_eq!(space.load_cursor(&alice).unwrap(), Some(cursor));
     let catchup = env.json(&alice, &["group", "catchup", "--json"]);
-    assert!(catchup["entries"].as_array().unwrap().iter().any(|e| e["seq"] == 2));
+    assert!(catchup["entries"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|e| e["seq"] == 2));
 
     // Explicit address can be silent, yet is still relevant.
     let base = env.json(&alice, &["group", "send", "My own question", "--json"]);
     let base_id = base["id"].as_u64().unwrap().to_string();
-    env.ok(&bob, &["group", "send", "--reply", &base_id, "A complete quiet answer"]);
+    env.ok(
+        &bob,
+        &[
+            "group",
+            "send",
+            "--reply",
+            &base_id,
+            "A complete quiet answer",
+        ],
+    );
     let receipt = env.ok(&alice, &["group", "send", "New work note"]);
     assert!(receipt.contains("A complete quiet answer"), "{receipt}");
     assert!(receipt.contains("read cursor unchanged"), "{receipt}");
     assert!(!receipt.contains(": forge group catchup"), "{receipt}");
     env.json(&alice, &["group", "catchup", "--json"]);
 
-    // Long, invisible characters, multiple, user-authored and unrelated notes
-    // all remain unread without adding an inline message body.
+    // Long, invisible, user-authored and unrelated notes remain unread.
+    // Multi-message previews must be complete, bounded and non-consuming.
     for (i, bad) in [
         "s".repeat(600),
         "BIDI\u{202e}hidden".to_owned(),
@@ -2227,37 +2985,601 @@ fn send_receipt_offers_only_single_safe_complete_related_preview_without_reading
         "INVISIBLE\u{034f}hidden".to_owned(),
         "VARIATION\u{fe0f}hidden".to_owned(),
         "LINE\nhidden".to_owned(),
-    ].iter().enumerate() {
+    ]
+    .iter()
+    .enumerate()
+    {
         env.ok(&bob, &["group", "send", "--reply", &base_id, bad]);
         let cursor = space.load_cursor(&alice).unwrap();
-        let receipt = env.json(&alice, &["group", "send", &format!("decline-preview-{i}"), "--json"]);
+        let receipt = env.json(
+            &alice,
+            &["group", "send", &format!("decline-preview-{i}"), "--json"],
+        );
         assert_eq!(receipt["unread"], 1);
-        assert!(receipt["preview"].is_null(), "unsafe or long body was previewed");
+        assert!(
+            receipt["preview"].is_null(),
+            "unsafe or long body was previewed"
+        );
         assert_eq!(space.load_cursor(&alice).unwrap(), cursor);
         env.json(&alice, &["group", "catchup", "--json"]);
     }
-    env.ok(&bob, &["group", "send", "--reply", &base_id, "first still unread"]);
-    env.ok(&bob, &["group", "send", "--reply", &base_id, "second still unread"]);
-    let multi = env.json(&alice, &["group", "send", "No multi preview", "--json"]);
+    env.ok(
+        &bob,
+        &["group", "send", "--reply", &base_id, "first still unread"],
+    );
+    env.ok(
+        &bob,
+        &["group", "send", "--reply", &base_id, "second still unread"],
+    );
+    let before = space.load_cursor(&alice).unwrap();
+    let multi = env.json(&alice, &["group", "send", "Multi preview", "--json"]);
     assert_eq!(multi["unread"], 2);
     assert_eq!(multi["unread_ids"].as_array().unwrap().len(), 2);
-    assert!(multi["preview"].is_null());
-    env.json(&alice, &["group", "catchup", "--json"]);
+    let previews = multi["preview"]["entries"].as_array().unwrap();
+    assert_eq!(previews.len(), 2, "{multi}");
+    assert_eq!(previews[0]["text"], "first still unread");
+    assert_eq!(previews[1]["text"], "second still unread");
+    assert_eq!(multi["unpreviewed"], 0);
+    assert!(serde_json::to_vec(&multi["preview"]).unwrap().len() + 16 <= 512);
+    assert_eq!(space.load_cursor(&alice).unwrap(), before);
+    let caught = env.json(&alice, &["group", "catchup", "--json"]);
+    assert!(caught["entries"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|e| e["text"] == "first still unread"));
+    assert!(caught["entries"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|e| e["text"] == "second still unread"));
+
+    // A long first message cannot consume the budget or hide a newer short
+    // message. The explicit count and cursor preserve the missing context.
+    let long = format!("{} END_OF_UNREAD", "z".repeat(850));
+    env.ok(&bob, &["group", "send", "--reply", &base_id, &long]);
+    env.ok(
+        &bob,
+        &["group", "send", "--reply", &base_id, "new short evidence"],
+    );
+    let before = space.load_cursor(&alice).unwrap();
+    let mixed = env.json(&alice, &["group", "send", "Mixed", "--json"]);
+    assert_eq!(mixed["unread"], 2);
+    assert_eq!(mixed["unpreviewed"], 1);
+    assert_eq!(mixed["preview"]["entries"][0]["text"], "new short evidence");
+    assert_eq!(space.load_cursor(&alice).unwrap(), before);
+    let caught = env.json(&alice, &["group", "catchup", "--json"]);
+    assert!(caught["entries"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|e| e["text"] == long));
+    // The append is durable even if stdout fails, but no unread cursor may
+    // be consumed by a receipt that was not delivered.
+    env.ok(
+        &bob,
+        &[
+            "group",
+            "send",
+            "--reply",
+            &base_id,
+            "Unread during failed receipt",
+        ],
+    );
+    let before = space.load_cursor(&alice).unwrap();
+    let mut child = Command::new(BIN)
+        .env("FORGE_HOME", &env.home)
+        .env("FORGE_SESSION_ID", &alice)
+        .current_dir(&env.root)
+        .args([
+            "group",
+            "send",
+            "Durably sent despite broken stdout",
+            "--json",
+        ])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    drop(child.stdout.take());
+    assert!(!child.wait().unwrap().success());
+    assert_eq!(space.load_cursor(&alice).unwrap(), before);
+    assert!(space
+        .all()
+        .unwrap()
+        .iter()
+        .any(|e| e.text == "Durably sent despite broken stdout"));
+    let caught = env.json(&alice, &["group", "catchup", "--json"]);
+    assert!(caught["entries"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|e| e["text"] == "Unread during failed receipt"));
+
     env.ok(&bob, &["group", "send", "Plain ambient; no shared parent"]);
     let unlinked = env.json(&alice, &["group", "send", "My unrelated note", "--json"]);
-    assert!(unlinked["preview"].is_null(), "None parent must not match None");
+    assert!(
+        unlinked["preview"].is_null(),
+        "None parent must not match None"
+    );
     env.json(&alice, &["group", "catchup", "--json"]);
-    space.append_user_message(
-        "User message must not be previewed as peer".into(),
-        vec![forge_app::group_space::Target { id: alice.clone(), name: "alice".into() }],
-        false, Some("preview-user-test".into()),
-    ).unwrap();
-    let user = env.json(&alice, &["group", "send", "Respect user boundary", "--json"]);
+    space
+        .append_user_message(
+            "User message must not be previewed as peer".into(),
+            vec![forge_app::group_space::Target {
+                id: alice.clone(),
+                name: "alice".into(),
+            }],
+            false,
+            Some("preview-user-test".into()),
+        )
+        .unwrap();
+    let user = env.json(
+        &alice,
+        &["group", "send", "Respect user boundary", "--json"],
+    );
     assert!(user["preview"].is_null());
     // Clara has no read cursor: an initial send never injects old context.
-    let fresh = env.json(&clara, &["group", "send", "--reply", "1", "No old preview", "--json"]);
+    let fresh = env.json(
+        &clara,
+        &["group", "send", "--reply", "1", "No old preview", "--json"],
+    );
     assert!(fresh["preview"].is_null());
     assert_eq!(space.load_cursor(&clara).unwrap(), None);
+}
+
+#[test]
+fn receipts_do_not_automatically_preview_other_recipients_even_on_same_topic() {
+    let mut env = Env::start();
+    let alice = env.agent("alice", "agent:codex", "inert");
+    let bob = env.agent("bob", "agent:codex", "inert");
+    let clara = env.agent("clara", "agent:codex", "inert");
+    env.bind(&[
+        (&alice, "alice", "agent:codex"),
+        (&bob, "bob", "agent:codex"),
+        (&clara, "clara", "agent:codex"),
+    ]);
+    let root = env.json(&alice, &["group", "send", "Shared topic", "--json"]);
+    let id = root["id"].as_u64().unwrap().to_string();
+    let anchor = format!("#{id}");
+    for member in [&alice, &clara] {
+        env.json(member, &["group", "catchup", "--json"]);
+    }
+    let directed = env.json(
+        &bob,
+        &[
+            "group",
+            "send",
+            "--reply",
+            &id,
+            "--to",
+            "@clara",
+            "ONLY_CLARA_TARGET",
+            "--json",
+        ],
+    );
+    let a = env.json(
+        &alice,
+        &["group", "send", "--reply", &id, "Alice note", "--json"],
+    );
+    assert!(a["preview"].is_null(), "{a}");
+    assert!(a["unread_ids"]
+        .as_array()
+        .unwrap()
+        .contains(&directed["id"]));
+    let c = env.json(
+        &clara,
+        &["group", "send", "--reply", &id, "Clara note", "--json"],
+    );
+    assert!(
+        c["preview"]["entries"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|e| e["id"] == directed["id"] && e["text"] == "ONLY_CLARA_TARGET"),
+        "{c}"
+    );
+    // The group log itself remains shared and is always explicitly readable.
+    let c = env.json(&alice, &["group", "catchup", "--json"]);
+    assert!(c["entries"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|e| e["seq"] == directed["id"]));
+    let public = env.json(
+        &bob,
+        &[
+            "group",
+            "send",
+            "--intent",
+            "--ref",
+            &anchor,
+            "public direction",
+            "--json",
+        ],
+    );
+    let first = env.json(
+        &alice,
+        &[
+            "group",
+            "send",
+            "--intent",
+            "--ref",
+            &anchor,
+            "Alice first",
+            "--json",
+        ],
+    );
+    assert_eq!(first["peer_intents"]["peers"][0]["id"], public["id"]);
+    let private = env.json(
+        &bob,
+        &[
+            "group",
+            "send",
+            "--intent",
+            "--ref",
+            &anchor,
+            "--to",
+            "@clara",
+            "CLARA_INTENT_ONLY",
+            "--json",
+        ],
+    );
+    let other = env.json(
+        &alice,
+        &[
+            "group",
+            "send",
+            "--intent",
+            "--ref",
+            &anchor,
+            "Alice second",
+            "--json",
+        ],
+    );
+    // The newer directed declaration supersedes the stale public one, but
+    // neither is automatically disclosed to the non-recipient.
+    assert!(other["peer_intents"].is_null(), "{other}");
+    assert!(
+        other["preview"].as_object().is_none_or(|_| {
+            !other["preview"]["entries"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|e| e["id"] == private["id"])
+        }),
+        "{other}"
+    );
+    let recipient = env.json(
+        &clara,
+        &[
+            "group",
+            "send",
+            "--intent",
+            "--ref",
+            &anchor,
+            "Clara direction",
+            "--json",
+        ],
+    );
+    assert!(
+        recipient["peer_intents"]["peers"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|e| e["id"] == private["id"] && e["text"] == "CLARA_INTENT_ONLY"),
+        "{recipient}"
+    );
+}
+
+#[test]
+fn show_progressively_discloses_replies_without_hiding_selected_body() {
+    let mut env = Env::start();
+    let alice = env.agent("alice", "agent:codex", "inert");
+    let bob = env.agent("bob", "agent:codex", "inert");
+    env.bind(&[
+        (&alice, "alice", "agent:codex"),
+        (&bob, "bob", "agent:codex"),
+    ]);
+    let root = format!("{} ROOT_END", "root ".repeat(220));
+    let first = env.json(&alice, &["group", "send", &root, "--json"]);
+    let id = first["id"].as_u64().unwrap().to_string();
+    let before = env.space().load_cursor(&alice).unwrap();
+    let mut replies = Vec::new();
+    for n in 0..12 {
+        let body = format!("{n} {} END_REPLY_{n}", "界".repeat(270));
+        let reply = env.json(&bob, &["group", "send", "--reply", &id, &body, "--json"]);
+        replies.push((reply["id"].as_u64().unwrap(), body));
+    }
+    let compact = env.json(&alice, &["group", "show", &id, "--json"]);
+    let entries = compact["entries"].as_array().unwrap();
+    assert_eq!(entries[0]["text"], root);
+    assert!(entries.len() > 1 && entries.len() <= 7, "{compact}");
+    assert_eq!(compact["reply_total"], 12);
+    assert_eq!(
+        compact["reply_omitted"].as_u64().unwrap(),
+        13 - entries.len() as u64
+    );
+    assert!(entries[1]["text"]
+        .as_str()
+        .unwrap()
+        .contains("forge group show"));
+    assert!(serde_json::to_vec(&entries[1..]).unwrap().len() <= 1537);
+    let human = env.ok(&alice, &["group", "show", &id]);
+    assert!(human.contains("ROOT_END") && human.contains("older replies omitted"));
+    assert!(human.contains("--full") && !human.contains("END_REPLY_11"));
+    let full = env.json(&alice, &["group", "show", &id, "--full", "--json"]);
+    let all = full["entries"].as_array().unwrap();
+    assert_eq!(all.len(), 13);
+    assert_eq!(full["reply_omitted"], 0);
+    for (e, (seq, text)) in all[1..].iter().zip(&replies) {
+        assert_eq!(e["seq"], *seq);
+        assert_eq!(e["text"], *text);
+    }
+    // The requested reply itself is always complete even in default mode.
+    let detail = env.json(
+        &alice,
+        &["group", "show", &replies[0].0.to_string(), "--json"],
+    );
+    assert_eq!(detail["entries"][0]["text"], replies[0].1);
+    assert_eq!(env.space().load_cursor(&alice).unwrap(), before);
+    let intent = format!("{} INTENT_END", "review ".repeat(200));
+    let declared = env.json(&bob, &["group", "send", "--intent", &intent, "--json"]);
+    let status = env.json(&alice, &["group", "status", "--json"]);
+    let bob = status["members"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|m| m["name"] == "bob")
+        .unwrap();
+    assert_eq!(bob["declared"]["entry"], declared["id"]);
+    assert!(!bob["declared"]["intent"]
+        .as_str()
+        .unwrap()
+        .contains("INTENT_END"));
+    assert!(bob["declared"]["intent"]
+        .as_str()
+        .unwrap()
+        .contains("forge group show"));
+    let detail = env.json(
+        &alice,
+        &[
+            "group",
+            "show",
+            &declared["id"].as_u64().unwrap().to_string(),
+            "--json",
+        ],
+    );
+    assert_eq!(detail["entries"][0]["text"], intent);
+}
+
+#[test]
+fn topic_intent_receipt_reuses_one_send_and_prior_declarations() {
+    let mut env = Env::start();
+    let alice = env.agent("alice", "agent:codex", "inert");
+    let bob = env.agent("bob", "agent:codex", "inert");
+    let clara = env.agent("clara", "agent:codex", "inert");
+    env.bind(&[
+        (&alice, "alice", "agent:codex"),
+        (&bob, "bob", "agent:codex"),
+        (&clara, "clara", "agent:codex"),
+    ]);
+    let space = env.space();
+    // Ordinary quiet human messages identify separate discussions. No new
+    // assignment or extra wake is inferred from a reference to them.
+    let root = space
+        .append_user_message(
+            "Review the image cache".into(),
+            vec![],
+            false,
+            Some("intent-root-a".into()),
+        )
+        .unwrap()
+        .entry
+        .seq;
+    let other = space
+        .append_user_message(
+            "Review a separate topic".into(),
+            vec![],
+            false,
+            Some("intent-root-b".into()),
+        )
+        .unwrap()
+        .entry
+        .seq;
+    let anchor = format!("#{root}");
+    let anchor_other = format!("#{other}");
+    let before = space.load_cursor(&alice).unwrap();
+    let start = std::sync::Barrier::new(2);
+    // A and B express the same direction concurrently. The later committed
+    // receipt sees the earlier one, but neither write is refused or wakes peers.
+    let (a, b) = std::thread::scope(|scope| {
+        let launch = |session| {
+            start.wait();
+            env.json(
+                session,
+                &[
+                    "group",
+                    "send",
+                    "--intent",
+                    "--ref",
+                    &anchor,
+                    "image cache perf",
+                    "--json",
+                ],
+            )
+        };
+        let alice_ref = &alice;
+        let a = scope.spawn(move || launch(alice_ref));
+        let bob_ref = &bob;
+        let b = scope.spawn(move || launch(bob_ref));
+        (a.join().unwrap(), b.join().unwrap())
+    });
+    let (first, second) = if a["id"].as_u64() < b["id"].as_u64() {
+        (&a, &b)
+    } else {
+        (&b, &a)
+    };
+    assert!(first["peer_intents"].is_null(), "{first}");
+    assert_eq!(second["peer_intents"]["topic"], root, "{second}");
+    assert_eq!(second["peer_intents"]["peers"][0]["id"], first["id"]);
+    assert_eq!(
+        second["peer_intents"]["peers"][0]["text"],
+        "image cache perf"
+    );
+    assert!(second["reminder"].is_null(), "{second}");
+    assert_eq!(space.load_cursor(&alice).unwrap(), before);
+    println!("INTENT RECEIPT SAMPLE: {}", second);
+    // A peer with an existing read cursor still sees the earlier current
+    // declarations (unread snapshot alone would omit them).
+    env.json(&clara, &["group", "catchup", "--json"]);
+    let cursor = space.load_cursor(&clara).unwrap();
+    let c = env.json(
+        &clara,
+        &[
+            "group",
+            "send",
+            "--intent",
+            "--ref",
+            &anchor,
+            "independent check",
+            "--key",
+            "clara-intent",
+            "--json",
+        ],
+    );
+    assert_eq!(
+        c["peer_intents"]["peers"].as_array().unwrap().len(),
+        2,
+        "{c}"
+    );
+    assert_eq!(space.load_cursor(&clara).unwrap(), cursor);
+    let retry = env.json(
+        &clara,
+        &[
+            "group",
+            "send",
+            "--intent",
+            "--ref",
+            &anchor,
+            "independent check",
+            "--key",
+            "clara-intent",
+            "--json",
+        ],
+    );
+    assert_eq!(retry["duplicate"], true);
+    assert!(
+        retry["peer_intents"].is_null(),
+        "no repeated view for retries"
+    );
+    // An update to Bob's declaration on another topic supersedes the old one.
+    env.json(
+        &bob,
+        &[
+            "group",
+            "send",
+            "--intent",
+            "--ref",
+            &anchor_other,
+            "other work",
+            "--json",
+        ],
+    );
+    let ordinary = env.json(&alice, &["group", "send", "hello", "--json"]);
+    assert!(
+        ordinary.get("peer_intents").is_none(),
+        "ordinary short send remains unchanged"
+    );
+    // Use existing reply ancestry to resolve a child message to the same root.
+    let child = env.json(
+        &alice,
+        &[
+            "group",
+            "send",
+            "--reply",
+            &root.to_string(),
+            "evidence",
+            "--json",
+        ],
+    );
+    let child_anchor = format!("#{}", child["id"]);
+    let c = env.json(
+        &clara,
+        &[
+            "group",
+            "send",
+            "--intent",
+            "--ref",
+            &child_anchor,
+            "next check",
+            "--json",
+        ],
+    );
+    let peers = c["peer_intents"]["peers"].as_array().unwrap();
+    assert_eq!(peers.len(), 1, "{c}");
+    assert_eq!(peers[0]["text"], "image cache perf");
+    assert_eq!(c["peer_intents"]["topic"], root);
+    // A long or control-bearing declaration never expands unbounded context.
+    let long = "汉字".repeat(400);
+    env.json(
+        &clara,
+        &[
+            "group", "send", "--intent", "--ref", &anchor, &long, "--json",
+        ],
+    );
+    let a2 = env.json(
+        &alice,
+        &[
+            "group",
+            "send",
+            "--intent",
+            "--ref",
+            &anchor,
+            "updated work",
+            "--json",
+        ],
+    );
+    assert!(serde_json::to_vec(&a2["peer_intents"]).unwrap().len() + 20 <= 640);
+    assert!(a2["peer_intents"]["peers"][0]["text"]
+        .as_str()
+        .unwrap()
+        .ends_with('…'));
+    for anchors in [["#99999999", &anchor], [&anchor_other, &anchor]] {
+        let mixed = env.json(
+            &alice,
+            &[
+                "group",
+                "send",
+                "--intent",
+                "--ref",
+                anchors[0],
+                "--ref",
+                anchors[1],
+                "ambiguous direction",
+                "--json",
+            ],
+        );
+        assert!(mixed["peer_intents"].is_null(), "{mixed}");
+    }
+    // Unanchored newer intent replaces an older anchored one rather than
+    // preserving a stale claim from an obsolete task.
+    env.json(
+        &clara,
+        &["group", "send", "--intent", "no linked topic", "--json"],
+    );
+    let a3 = env.json(
+        &alice,
+        &[
+            "group", "send", "--intent", "--ref", &anchor, "new work", "--json",
+        ],
+    );
+    assert!(a3.get("peer_intents").is_none(), "{a3}");
+    assert!(
+        space.all().unwrap().iter().all(|e| !e.wake),
+        "no extra wake requests"
+    );
 }
 
 #[test]
@@ -2267,28 +3589,90 @@ fn goal_receipt_separates_queued_hidden_native_working_fetch_and_exit() {
     let queued = env.agent("queued", "agent:codex", "inert");
     let hidden = env.agent("hidden", "agent:codex", "obs_hidden");
     let working = env.agent("working", "agent:agy", "agy_busy");
-    env.bind(&[(&queued,"queued","agent:codex"), (&hidden,"hidden","agent:codex"), (&working,"working","agent:agy")]);
+    env.bind(&[
+        (&queued, "queued", "agent:codex"),
+        (&hidden, "hidden", "agent:codex"),
+        (&working, "working", "agent:agy"),
+    ]);
     let space = env.space();
-    let goal = space.append_user_message("one shared goal".into(), [
-        (&queued,"queued"),(&hidden,"hidden"),(&working,"working")
-    ].into_iter().map(|(id,name)|Target{id:id.clone(),name:name.into()}).collect(), true, Some("receipt-goal".into())).unwrap().entry;
-    let observed = |id:&str, status| space.goal_wake_observation(id).unwrap().is_some_and(|o|o.seq==goal.seq && o.at==goal.at && o.status==status);
-    env.wait(|| observed(&queued,GoalWakeStatus::Queued), "actual host queue outcome");
-    env.wait(|| observed(&hidden,GoalWakeStatus::CursorHidden), "hidden cursor gate");
-    env.wait(|| observed(&working,GoalWakeStatus::NativeWorking), "native working gate");
-    assert_eq!(env.received("hidden"),0);
-    assert_eq!(env.received("working"),0);
-    let identity = GoalIdentity { seq: goal.seq, at: goal.at };
-    assert!(!space.goal_fetched(&queued,identity).unwrap(), "queued is not fetched");
-    let read = env.json(&queued,&["group","catchup","--json"]);
-    assert!(read["entries"].as_array().unwrap().iter().any(|e|e["seq"]==goal.seq));
-    assert!(space.goal_fetched(&queued,identity).unwrap());
-    assert!(!space.goal_fetched(&queued,GoalIdentity { seq: goal.seq, at: goal.at + 1 }).unwrap());
-    assert!(!space.goal_fetched(&hidden,identity).unwrap());
+    let goal = space
+        .append_user_message(
+            "one shared goal".into(),
+            [
+                (&queued, "queued"),
+                (&hidden, "hidden"),
+                (&working, "working"),
+            ]
+            .into_iter()
+            .map(|(id, name)| Target {
+                id: id.clone(),
+                name: name.into(),
+            })
+            .collect(),
+            true,
+            Some("receipt-goal".into()),
+        )
+        .unwrap()
+        .entry;
+    let observed = |id: &str, status| {
+        space
+            .goal_wake_observation(id)
+            .unwrap()
+            .is_some_and(|o| o.seq == goal.seq && o.at == goal.at && o.status == status)
+    };
+    env.wait(
+        || observed(&queued, GoalWakeStatus::Queued),
+        "actual host queue outcome",
+    );
+    env.wait(
+        || observed(&hidden, GoalWakeStatus::CursorHidden),
+        "hidden cursor gate",
+    );
+    env.wait(
+        || observed(&working, GoalWakeStatus::NativeWorking),
+        "native working gate",
+    );
+    assert_eq!(env.received("hidden"), 0);
+    assert_eq!(env.received("working"), 0);
+    let identity = GoalIdentity {
+        seq: goal.seq,
+        at: goal.at,
+    };
+    assert!(
+        !space.goal_fetched(&queued, identity).unwrap(),
+        "queued is not fetched"
+    );
+    let read = env.json(&queued, &["group", "catchup", "--json"]);
+    assert!(read["entries"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|e| e["seq"] == goal.seq));
+    assert!(space.goal_fetched(&queued, identity).unwrap());
+    assert!(!space
+        .goal_fetched(
+            &queued,
+            GoalIdentity {
+                seq: goal.seq,
+                at: goal.at + 1
+            }
+        )
+        .unwrap());
+    assert!(!space.goal_fetched(&hidden, identity).unwrap());
     let seq = goal.seq.to_string();
-    env.ok(&queued,&["group","send","--reply",&seq,"actual reply"]);
-    assert!(space.all().unwrap().iter().any(|e|e.from==queued && e.re==Some(goal.seq)));
-    assert!(env.cli(None,&["runtime","terminate",&queued]).status.success());
-    assert!(observed(&queued,GoalWakeStatus::Queued), "exit preserves historical evidence");
-    assert!(space.goal_fetched(&queued,identity).unwrap());
+    env.ok(&queued, &["group", "send", "--reply", &seq, "actual reply"]);
+    assert!(space
+        .all()
+        .unwrap()
+        .iter()
+        .any(|e| e.from == queued && e.re == Some(goal.seq)));
+    assert!(env
+        .cli(None, &["runtime", "terminate", &queued])
+        .status
+        .success());
+    assert!(
+        observed(&queued, GoalWakeStatus::Queued),
+        "exit preserves historical evidence"
+    );
+    assert!(space.goal_fetched(&queued, identity).unwrap());
 }

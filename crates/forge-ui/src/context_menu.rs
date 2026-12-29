@@ -182,7 +182,9 @@ impl ContextAction {
 /// Where the menu was opened from (app uses this to resolve the target).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ContextTarget {
-    RemoteSync { root: PathBuf },
+    RemoteSync {
+        root: PathBuf,
+    },
     AgentSession {
         id: u64,
         group: bool,

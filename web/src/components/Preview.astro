@@ -9,6 +9,12 @@ const { english = false } = Astro.props;
 // Frames are captured from a running Forge using an isolated sample project.
 const views = [
   {
+    id: 'group', key: '@', label: english ? 'Group chat' : '小组协作',
+    src: '/assets/current/group-collaboration.webp',
+    alt: english ? 'Real Forge Group chat with two simulated demo Agent sessions' : 'Forge 真实 Group 群聊：两位模拟 Agent 会话',
+    caption: english ? 'Group · Real Windows Terminal / WSL capture of a manual handoff between deterministic demo agents. No live model or automatic wake tested.' : 'Group · Windows Terminal / WSL 实拍，模拟 Agent 手动交接；不代表真实模型或自动唤醒试验。',
+  },
+  {
     id: 'files', key: 'F1', label: english ? 'Files' : '文件',
     src: '/assets/current/workspace.webp',
     alt: english ? 'Forge Files desktop: project tree beside the selected source file' : 'Forge Files 桌面：项目文件树与选中的源码文件',
@@ -64,8 +70,8 @@ const views = [
         <a href={view.src} target="_blank" rel="noopener" aria-label={english ? `Open full-resolution screenshot: ${view.label}` : `在新窗口打开高清原图：${view.label}`}>
           <img
             src={view.src}
-            width="1322"
-            height="705"
+            width="1936"
+            height="1048"
             alt={view.alt}
             loading={index === 0 ? 'eager' : 'lazy'}
             fetchpriority={index === 0 ? 'high' : 'auto'}
@@ -89,7 +95,7 @@ const views = [
 </div>
 
 <style>
-  .stage-viewport { aspect-ratio: 1322 / 705; }
+  .stage-viewport { aspect-ratio: 1936 / 1048; }
 </style>
 
 <script>

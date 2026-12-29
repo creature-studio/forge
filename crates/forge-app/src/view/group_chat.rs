@@ -1,8 +1,10 @@
 //! Group conversation presentation. Every message is still stored in the
 //! existing append-only Group log; folding only changes the visible rows.
 use super::*;
+use crate::group_chat::image_label::{self, Image};
 use crate::group_space::{Entry as Message, Kind};
 use ratatui::layout::Alignment;
+use std::ops::Range;
 use unicode_segmentation::UnicodeSegmentation;
 use unicode_width::UnicodeWidthStr;
 
@@ -50,38 +52,102 @@ fn clip_handle(text: &str, width: usize) -> String {
     format!("{}{}", clip(text, lead), tail)
 }
 
+/// One wrapped row. `src` is the exact byte range of the message it shows;
+/// `marks` are byte ranges of `shown` that stand in for an image path.
+struct WrapRow {
+    shown: String,
+    src: Range<usize>,
+    marks: Vec<Range<usize>>,
+}
+
+impl WrapRow {
+    fn at(start: usize) -> Self {
+        Self {
+            shown: String::new(),
+            src: start..start,
+            marks: Vec::new(),
+        }
+    }
+}
+
 // Keep word boundaries when possible, but still wrap unbroken logs, identifiers
 // and CJK by grapheme. Never lose the complete body: this is a view projection.
-fn wrapped(text: &str, width: usize) -> Vec<String> {
+// An image path in `images` is drawn as its short label and is never split.
+fn wrap_rows(text: &str, width: usize, images: &[Image]) -> Vec<WrapRow> {
     let width = width.max(1);
     let mut rows = Vec::new();
+    let mut base = 0;
     for segment in text.split('\n') {
-        let mut line = String::new();
+        let mut row = WrapRow::at(base);
         let mut cells = 0;
-        for token in segment.split_word_bounds() {
+        let mut skip_to = base;
+        for (i, token) in segment.split_word_bound_indices() {
+            let at = base + i;
+            if at < skip_to {
+                continue;
+            }
+            if let Some(image) = images.iter().find(|m| m.src.start == at) {
+                let label = image.label();
+                if cells > 0 && cells + label.len() > width {
+                    rows.push(std::mem::replace(&mut row, WrapRow::at(at)));
+                    cells = 0;
+                }
+                row.marks
+                    .push(row.shown.len()..row.shown.len() + label.len());
+                row.shown.push_str(&label);
+                row.src.end = image.src.end;
+                cells += label.len();
+                skip_to = image.src.end;
+                continue;
+            }
             let token_width = token.width();
             if token_width <= width && cells > 0 && cells + token_width > width {
-                rows.push(std::mem::take(&mut line));
+                rows.push(std::mem::replace(&mut row, WrapRow::at(at)));
                 cells = 0;
             }
-            for g in token.graphemes(true) {
+            for (gi, g) in token.grapheme_indices(true) {
                 let n = g.width();
                 if n > width {
                     // A wide grapheme cannot be rendered at width=1.
                     // Its original text remains available in the Group log.
                     continue;
                 }
-                if cells + n > width && !line.is_empty() {
-                    rows.push(std::mem::take(&mut line));
+                if cells + n > width && !row.shown.is_empty() {
+                    rows.push(std::mem::replace(&mut row, WrapRow::at(at + gi)));
                     cells = 0;
                 }
-                line.push_str(g);
+                row.shown.push_str(g);
+                row.src.end = at + gi + g.len();
                 cells += n;
             }
         }
-        rows.push(line);
+        rows.push(row);
+        base += segment.len() + 1;
     }
     rows
+}
+
+fn wrapped(text: &str, width: usize) -> Vec<String> {
+    wrap_rows(text, width, &[])
+        .into_iter()
+        .map(|r| r.shown)
+        .collect()
+}
+
+fn styled(text: &str, marks: &[Range<usize>], base: Style, accent: Style) -> Vec<Span<'static>> {
+    let mut spans = Vec::new();
+    let mut at = 0;
+    for mark in marks {
+        if at < mark.start {
+            spans.push(Span::styled(text[at..mark.start].to_owned(), base));
+        }
+        spans.push(Span::styled(text[mark.clone()].to_owned(), accent));
+        at = mark.end;
+    }
+    if at < text.len() || spans.is_empty() {
+        spans.push(Span::styled(text[at..].to_owned(), base));
+    }
+    spans
 }
 
 // UTC calendar date without an additional time/locale dependency. Time
@@ -129,6 +195,7 @@ struct ChatRow {
     content: Line<'static>,
     style: Style,
     action: Option<u64>,
+    body: Option<(u64, Range<usize>, Vec<Image>)>,
 }
 
 impl ChatRow {
@@ -139,6 +206,7 @@ impl ChatRow {
             content,
             style,
             action: None,
+            body: None,
         }
     }
 }
@@ -147,6 +215,9 @@ fn targets(message: &Message, width: usize) -> String {
     if message.to.is_empty() {
         return String::new();
     }
+    if message.is_broadcast() {
+        return format!("@all · {} members", message.to.len());
+    }
     if message.is_user_goal() {
         return format!(
             "To {} member{}",
@@ -154,18 +225,34 @@ fn targets(message: &Message, width: usize) -> String {
             if message.to.len() == 1 { "" } else { "s" }
         );
     }
-    let first = format!("@{}", message.to[0].name);
-    let more = message.to.len().saturating_sub(1);
-    let suffix = if more > 0 {
-        format!(" +{more}")
-    } else {
-        String::new()
-    };
-    format!(
-        "To {}{}",
-        clip_handle(&first, width.saturating_sub(3 + suffix.width())),
-        suffix
-    )
+    let mut shown = String::from("To ");
+    let mut count = 0usize;
+    for (index, target) in message.to.iter().enumerate() {
+        let handle = format!("@{}", target.name);
+        let sep = if count == 0 { "" } else { ", " };
+        let remaining = message.to.len().saturating_sub(index + 1);
+        let suffix = if remaining > 0 {
+            format!(" +{remaining}")
+        } else {
+            String::new()
+        };
+        let candidate_width = shown.width() + sep.width() + handle.width() + suffix.width();
+        if count > 0 && candidate_width > width {
+            break;
+        }
+        if count == 0 && candidate_width > width {
+            let budget = width.saturating_sub(3 + suffix.width());
+            return format!("To {}{suffix}", clip_handle(&handle, budget));
+        }
+        shown.push_str(sep);
+        shown.push_str(&handle);
+        count += 1;
+    }
+    let more = message.to.len().saturating_sub(count);
+    if more > 0 {
+        shown.push_str(&format!(" +{more}"));
+    }
+    shown
 }
 
 fn message_rows(
@@ -189,8 +276,15 @@ fn message_rows(
             normal,
         )];
     }
-    let body_limit = card_limit.saturating_sub(3) as usize;
-    let body = wrapped(&message.text, body_limit);
+    // Leave an extra right-edge margin on normal panes so wide CJK glyphs do
+    // not hug or clip against the terminal border when font metrics drift.
+    let body_limit = if card_limit >= 24 {
+        card_limit.saturating_sub(4)
+    } else {
+        card_limit.saturating_sub(3)
+    } as usize;
+    let images = image_label::fit(image_label::images(&message.text), body_limit);
+    let body = wrap_rows(&message.text, body_limit, &images);
     let fold_after = if human {
         preview.saturating_mul(2)
     } else {
@@ -211,15 +305,29 @@ fn message_rows(
     } else {
         message.name.clone()
     };
-    let kind = if !human && message.re.is_some() {
-        format!(" · Reply #{}", message.re.unwrap_or_default())
+    let relation = if let Some(seq) = message.re {
+        if human {
+            format!(" · Quote #{seq}")
+        } else if message.kind == Kind::Ask {
+            format!(" · Ask #{seq}")
+        } else {
+            format!(" · Reply #{seq}")
+        }
     } else if !human && message.kind == Kind::Ask {
         " · Mention".into()
     } else {
         String::new()
     };
+    let kind = format!(" · #{}{relation}", message.seq);
     let recipient = targets(message, body_limit);
     let meta = format!("{label}{kind}");
+    // An intent is still a normal message. Only its author header carries
+    // this quiet metadata marker; body, folding and selections are unchanged.
+    let marker = if !human && message.tag.as_deref() == Some("intent") {
+        " · Intent"
+    } else {
+        ""
+    };
     let time = clock(message.at);
     let control = if expanded {
         format!("▾ Collapse · {} lines", body.len())
@@ -229,11 +337,11 @@ fn message_rows(
     // Keep conversational notes compact and right-align the user's notes.
     // Goals and substantial Agent output use the available reading surface;
     // no fixed-width cap forces wide terminals to wrap prematurely.
-    let min_width = (meta.width() + time.width() + 5).max(22);
+    let min_width = (meta.width() + marker.width() + time.width() + 5).max(22);
     let content_width = body
         .iter()
         .take(shown)
-        .map(|line| line.width() + 3)
+        .map(|line| line.shown.width() + 3)
         .max()
         .unwrap_or(3)
         .max(if recipient.is_empty() {
@@ -254,13 +362,30 @@ fn message_rows(
     };
     let header_color = if human || goal { p.accent } else { p.fg };
     let title_width = (width as usize).saturating_sub(time.width() + 2);
-    let title = clip(&meta, title_width);
-    let gap = (width as usize).saturating_sub(title.width() + time.width());
-    let header = Line::from(vec![
-        Span::styled(title, normal.fg(header_color).add_modifier(Modifier::BOLD)),
-        Span::raw(" ".repeat(gap)),
-        Span::styled(time, dim),
-    ]);
+    let title_style = normal.fg(header_color).add_modifier(Modifier::BOLD);
+    let (mut spans, title_cells) = if !marker.is_empty() && title_width > marker.width() {
+        // Reserve the full marker next to the author, rather than showing
+        // a clipped badge in a narrow pane.
+        let author = clip(&label, title_width - marker.width());
+        let kind = clip(
+            &kind,
+            title_width.saturating_sub(author.width() + marker.width()),
+        );
+        let cells = author.width() + marker.width() + kind.width();
+        let mut spans = vec![Span::styled(author, title_style), Span::styled(marker, dim)];
+        if !kind.is_empty() {
+            spans.push(Span::styled(kind, title_style));
+        }
+        (spans, cells)
+    } else {
+        let title = clip(&meta, title_width);
+        let cells = title.width();
+        (vec![Span::styled(title, title_style)], cells)
+    };
+    let gap = (width as usize).saturating_sub(title_cells + time.width());
+    spans.push(Span::raw(" ".repeat(gap)));
+    spans.push(Span::styled(time, dim));
+    let header = Line::from(spans);
     let mut rows = vec![ChatRow::new(x, width, header, normal)];
     if !recipient.is_empty() {
         rows.push(ChatRow::new(
@@ -273,7 +398,12 @@ fn message_rows(
     if let Some(receipts) = receipts {
         // Keep the composer anchored; receipt text is part of the goal card.
         for line in wrapped(&receipts.join(" · "), width.saturating_sub(2) as usize) {
-            rows.push(ChatRow::new(x, width, Line::from(Span::styled(line, dim)), normal));
+            rows.push(ChatRow::new(
+                x,
+                width,
+                Line::from(Span::styled(line, dim)),
+                normal,
+            ));
         }
     }
     let card_bg = if goal {
@@ -306,19 +436,23 @@ fn message_rows(
     // Use the actual bubble width as the wrapping width as well. The card
     // width is derived from the widest displayed row, so no hidden clipping.
     for line in body.into_iter().take(shown) {
-        rows.push(ChatRow::new(
-            x,
-            width,
-            Line::from(vec![
-                Span::styled(prefix, body_style.fg(rail)),
-                Span::styled(clip(&line, width.saturating_sub(3) as usize), body_style),
-            ]),
+        let mut spans = vec![Span::styled(prefix, body_style.fg(rail))];
+        spans.extend(styled(
+            &line.shown,
+            &line.marks,
             body_style,
+            body_style.fg(p.accent),
         ));
+        let mut item = ChatRow::new(x, width, Line::from(spans), body_style);
+        let row_images = images
+            .iter()
+            .filter(|m| line.src.start <= m.src.start && m.src.end <= line.src.end)
+            .cloned()
+            .collect();
+        item.body = Some((message.seq, line.src, row_images));
+        rows.push(item);
     }
-    if long && !expanded {
-        rows.push(make_control());
-    } else if long && expanded && shown > preview.saturating_mul(2) {
+    if long && (!expanded || shown > preview.saturating_mul(2)) {
         rows.push(make_control());
     }
     rows.push(ChatRow::new(0, column, Line::default(), normal));
@@ -351,7 +485,7 @@ fn draw_mention_popup(
         return;
     }
     let width = column.width.min(44);
-    let cap = (available.saturating_sub(2) as usize).min(6).max(1);
+    let cap = (available.saturating_sub(2) as usize).clamp(1, 6);
     let visible = selected_window(popup.items.len(), popup.selected, cap);
     let content_rows = visible.len().max(1) as u16;
     let height = (content_rows + 2).min(available);
@@ -459,6 +593,42 @@ fn draw_mention_popup(
     }
 }
 
+fn draw_quote(
+    frame: &mut Frame<'_>,
+    area: Rect,
+    chat: &mut crate::group_chat::Chat,
+    seq: u64,
+    p: Palette,
+) {
+    let base = Style::default().bg(super::mix_surface(p.bg, p.accent, 12));
+    let accent = base.fg(p.accent).add_modifier(Modifier::BOLD);
+    let close = Rect::new(area.right() - 3, area.y, 3, 1);
+    chat.remove_quote = close;
+    let room = area.width.saturating_sub(3) as usize;
+    let label = if room >= 18 {
+        format!("▏ ↪ Quote #{seq}")
+    } else {
+        format!("▏ #{seq}")
+    };
+    let mut spans = vec![Span::styled(clip(&label, room), accent)];
+    let remaining = room.saturating_sub(label.width());
+    if let Some((author, text)) = chat.quote_preview().filter(|_| remaining >= 8) {
+        let name = clip(author, (remaining / 3).min(24));
+        let excerpt = image_label::flat(text)
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ");
+        let preview = clip(&excerpt, remaining.saturating_sub(name.width() + 6));
+        spans.push(Span::styled(
+            format!("  {name}"),
+            base.fg(p.fg).add_modifier(Modifier::BOLD),
+        ));
+        spans.push(Span::styled(format!("  · {preview}"), base.fg(p.fg_dim)));
+    }
+    frame.render_widget(Paragraph::new(Line::from(spans)).style(base), area);
+    frame.render_widget(Paragraph::new(" × ").style(accent), close);
+}
+
 pub(super) fn draw(frame: &mut Frame<'_>, area: Rect, model: &mut App, p: Palette) {
     if area.width == 0 || area.height == 0 {
         return;
@@ -475,6 +645,8 @@ pub(super) fn draw(frame: &mut Frame<'_>, area: Rect, model: &mut App, p: Palett
     chat.send = Rect::default();
     chat.goal = Rect::default();
     chat.message_hits.clear();
+    chat.selection.reset_layout();
+    chat.remove_quote = Rect::default();
     chat.message_anchors.clear();
     chat.mention_hits.clear();
     chat.mark_mention_rendered(None);
@@ -498,7 +670,9 @@ pub(super) fn draw(frame: &mut Frame<'_>, area: Rect, model: &mut App, p: Palett
     };
     let member_label = if offline_count > 0 {
         format!("{member_label} · {offline_count} offline")
-    } else { member_label };
+    } else {
+        member_label
+    };
     let count_width = (member_label.width() + 2).min((area.width / 2) as usize) as u16;
     let title_rect = Rect::new(
         area.x + u16::from(area.width > 1),
@@ -565,7 +739,8 @@ pub(super) fn draw(frame: &mut Frame<'_>, area: Rect, model: &mut App, p: Palett
     // errors, and other transient status text. Reuse the existing spacer
     // above it as a stable status row; no extra row is taken on scroll.
     let composer_y = action_y.saturating_sub(composer_height);
-    let status_y = composer_y.saturating_sub(1);
+    let quote_y = composer_y.saturating_sub(1);
+    let status_y = quote_y.saturating_sub(u16::from(chat.quote_id().is_some()));
     let history_h = status_y;
     let popup_bottom = column.y + status_y;
     chat.history = Rect::new(area.x, column.y, area.width, history_h);
@@ -581,6 +756,18 @@ pub(super) fn draw(frame: &mut Frame<'_>, area: Rect, model: &mut App, p: Palett
     }
     let mut last_date = None;
     let preview = if area.height < 20 { 4 } else { 7 };
+    let mut round = None;
+    if let Some(start) = chat.messages.iter().rposition(Message::is_user_message) {
+        for entry in &chat.messages[start..] {
+            crate::group_space::coordination::Round::observe(&mut round, entry);
+        }
+    }
+    let progress = round.map(|r| {
+        (
+            r.post.seq,
+            [chat.round_status(&r, crate::group_space::now_ms())],
+        )
+    });
     for message in &chat.messages {
         let day = message.at / 86_400_000;
         if last_date != Some(day) {
@@ -601,7 +788,16 @@ pub(super) fn draw(frame: &mut Frame<'_>, area: Rect, model: &mut App, p: Palett
             preview,
             chat.expanded_messages.contains(&message.seq),
             p,
-            chat.goal_receipts.as_ref().filter(|(seq, at, _)| *seq == message.seq && *at == message.at).map(|(_, _, labels)| labels.as_slice()),
+            progress
+                .as_ref()
+                .filter(|(seq, _)| *seq == message.seq)
+                .map(|(_, labels)| labels.as_slice())
+                .or_else(|| {
+                    chat.goal_receipts
+                        .as_ref()
+                        .filter(|(seq, at, _)| *seq == message.seq && *at == message.at)
+                        .map(|(_, _, labels)| labels.as_slice())
+                }),
         ));
     }
     chat.total_rows = rows.len();
@@ -632,13 +828,27 @@ pub(super) fn draw(frame: &mut Frame<'_>, area: Rect, model: &mut App, p: Palett
         {
             let rect = Rect::new(column.x + item.x, column.y + display as u16, item.width, 1);
             frame.buffer_mut().set_style(rect, item.style);
+            let highlight = item.body.as_ref().and_then(|(seq, bytes, images)| {
+                let body = Rect::new(rect.x + 2, rect.y, rect.width.saturating_sub(2), 1);
+                let message = chat.messages.iter().find(|m| m.seq == *seq)?;
+                chat.selection
+                    .register(body, *seq, &message.text, bytes.clone(), images)
+            });
             frame.render_widget(Paragraph::new(item.content).style(item.style), rect);
+            if let Some(selected) = highlight {
+                frame
+                    .buffer_mut()
+                    .set_style(selected, normal.bg(p.accent).fg(p.bg));
+            }
             if let Some(seq) = item.action {
                 chat.message_hits.push((rect, seq));
             }
         }
     }
 
+    if let Some(seq) = chat.quote_id() {
+        draw_quote(frame, row(column, quote_y), chat, seq, p);
+    }
     let composer_box = Rect::new(
         column.x,
         column.y + composer_y,
@@ -675,8 +885,11 @@ pub(super) fn draw(frame: &mut Frame<'_>, area: Rect, model: &mut App, p: Palett
     } else {
         input
             .lines
-            .into_iter()
-            .map(|line| Line::from(Span::styled(line, draft_style)))
+            .iter()
+            .zip(&input.marks)
+            .map(|(line, marks)| {
+                Line::from(styled(line, marks, draft_style, draft_style.fg(p.accent)))
+            })
             .collect()
     };
     frame.render_widget(Paragraph::new(display).style(draft_style), chat.composer);
@@ -700,7 +913,24 @@ pub(super) fn draw(frame: &mut Frame<'_>, area: Rect, model: &mut App, p: Palett
     } else {
         String::new()
     };
-    if !status.is_empty() {
+    if chat.selection.active() {
+        let y = column.y + status_y;
+        let (copy, quote) = if width >= 28 {
+            (" Copy ^C ", " Quote ^R ")
+        } else {
+            ("Copy", "Quote")
+        };
+        chat.selection.copy = Rect::new(column.x, y, copy.len() as u16, 1);
+        chat.selection.quote = Rect::new(chat.selection.copy.right() + 1, y, quote.len() as u16, 1);
+        let button = normal.bg(p.surface).fg(p.accent);
+        frame.render_widget(Paragraph::new(copy).style(button), chat.selection.copy);
+        frame.render_widget(Paragraph::new(quote).style(button), chat.selection.quote);
+        let x = chat.selection.quote.right() + 1;
+        frame.render_widget(
+            Paragraph::new(chat.selection.notice.unwrap_or("Esc clear")).style(dim),
+            Rect::new(x, y, column.right().saturating_sub(x), 1),
+        );
+    } else if !status.is_empty() {
         frame.render_widget(
             Paragraph::new(clip(&status, width)).style(if chat.error.is_some() {
                 dim.fg(p.warning)
@@ -788,12 +1018,83 @@ mod tests {
         m.from = "@user".into();
         m.tag = Some("goal".into());
         let p = workspace_palette();
-        let labels = vec!["Atlas: reminder queued".into(), "Nova: cursor hidden".into(), "Orion: offline / fetched".into()];
+        let labels = vec![
+            "Atlas: reminder queued".into(),
+            "Nova: cursor hidden".into(),
+            "Orion: offline / fetched".into(),
+        ];
         let rows = message_rows(&m, 45, 7, false, p, Some(&labels));
-        let rendered = rows.iter().flat_map(|r| r.content.spans.iter()).map(|s|s.content.as_ref()).collect::<String>();
-        assert!(rendered.contains("reminder queued") && rendered.contains("cursor hidden"), "{rendered}");
-        assert!(rows.iter().all(|r|r.x+r.width<=45));
+        let rendered = rows
+            .iter()
+            .flat_map(|r| r.content.spans.iter())
+            .map(|s| s.content.as_ref())
+            .collect::<String>();
+        assert!(
+            rendered.contains("reminder queued") && rendered.contains("cursor hidden"),
+            "{rendered}"
+        );
+        assert!(rows.iter().all(|r| r.x + r.width <= 45));
     }
+    #[test]
+    fn intent_marker_is_dim_header_metadata_only() {
+        let p = workspace_palette();
+        let mut message = agent(
+            (0..18)
+                .map(|i| format!("工作意向第 {i:02} 行"))
+                .collect::<Vec<_>>()
+                .join("\n"),
+        );
+        message.name = "测试成员 Atlas".into();
+        message.re = Some(7);
+        message.kind = Kind::Reply;
+        for width in [24, 52, 172] {
+            for expanded in [false, true] {
+                message.tag = None;
+                let ordinary = message_rows(&message, width, 7, expanded, p, None);
+                message.tag = Some("intent".into());
+                let tagged = message_rows(&message, width, 7, expanded, p, None);
+                assert_eq!(tagged.len(), ordinary.len());
+                assert!(!ordinary[0]
+                    .content
+                    .spans
+                    .iter()
+                    .any(|span| span.content == " · Intent"));
+                let marker = tagged[0]
+                    .content
+                    .spans
+                    .iter()
+                    .find(|span| span.content == " · Intent")
+                    .expect("marker remains visible at a normal pane width");
+                assert_eq!(marker.style.fg, Some(p.fg_dim));
+                assert!(!marker.style.add_modifier.contains(Modifier::BOLD));
+                for (ordinary, tagged) in ordinary.iter().skip(1).zip(tagged.iter().skip(1)) {
+                    assert_eq!(ordinary.content, tagged.content);
+                    assert_eq!(ordinary.style, tagged.style);
+                    assert_eq!(ordinary.body, tagged.body);
+                    assert_eq!(ordinary.action, tagged.action);
+                }
+                assert!(tagged
+                    .iter()
+                    .all(|row| row.content.width() <= row.width as usize));
+            }
+        }
+        for width in 8..24 {
+            let tagged = message_rows(&message, width, 7, false, p, None);
+            assert!(tagged
+                .iter()
+                .all(|row| row.content.width() <= row.width as usize));
+            assert_eq!(
+                tagged[0]
+                    .content
+                    .spans
+                    .iter()
+                    .filter(|span| span.content == " · Intent")
+                    .count(),
+                usize::from(width >= 17)
+            );
+        }
+    }
+
     #[test]
     fn long_agent_output_folds_and_all_rows_reappear_when_expanded() {
         let original = (0..40)
@@ -814,6 +1115,87 @@ mod tests {
         }
     }
     #[test]
+    fn history_draws_image_labels_but_selects_and_copies_the_real_path() {
+        use crate::group_chat::Chat;
+        use ratatui::layout::Position;
+        const P: &str = "/tmp/forge-group-images-1000/group-AbC123xyz.png";
+        const Q: &str = "/tmp/forge-group-images-1000/group-Zz9.jpg";
+        let text = format!("look {P}\n@Atlas {Q} done");
+        let mut chat = Chat::default();
+        chat.messages.push(agent(text.clone()));
+        let rows = message_rows(&chat.messages[0], 30, 7, false, workspace_palette(), None);
+        let shown: Vec<String> = rows
+            .iter()
+            .filter(|r| r.body.is_some())
+            .map(|r| {
+                r.content.spans[1..]
+                    .iter()
+                    .map(|s| s.content.as_ref())
+                    .collect()
+            })
+            .collect();
+        assert_eq!(shown, ["look [Image #1]", "@Atlas [Image #2] done"]);
+        for row in rows.iter().filter(|r| r.body.is_some()) {
+            // Labels are accent-coloured; surrounding text and the mention are not.
+            let marked: Vec<_> = row.content.spans[1..]
+                .iter()
+                .filter(|s| s.style.fg == Some(workspace_palette().accent))
+                .map(|s| s.content.as_ref())
+                .collect();
+            assert!(marked.iter().all(|m| m.starts_with("[Image #")));
+            assert_eq!(marked.len(), 1);
+        }
+        for (y, item) in rows.iter().enumerate() {
+            if let Some((seq, bytes, images)) = &item.body {
+                chat.selection.register(
+                    Rect::new(2, y as u16, 27, 1),
+                    *seq,
+                    &text,
+                    bytes.clone(),
+                    images,
+                );
+            }
+        }
+        // A click on the second label selects the whole message; the copy text
+        // is the stored text, never the label.
+        chat.select_body(Position::new(2 + 10, 2));
+        assert_eq!(chat.selected_text(), Some(text.as_str()));
+        assert_eq!(chat.messages[0].text, text);
+        // Dragging from the label's last cell back to the first selects its whole path.
+        let row = Position::new(2 + 8, 2);
+        chat.select_body(row);
+        assert!(chat.drag_body(Position::new(2 + 7, 2), true));
+        assert_eq!(chat.selected_text(), Some(text.as_str()));
+        chat.selection.reset_layout();
+        let rows = message_rows(&chat.messages[0], 30, 7, false, workspace_palette(), None);
+        let (seq, bytes, images) = rows.iter().filter_map(|r| r.body.clone()).nth(1).unwrap();
+        let rect = chat
+            .selection
+            .register(Rect::new(2, 2, 27, 1), seq, &text, bytes, &images);
+        assert_eq!(rect, Some(Rect::new(2, 2, 22, 1)));
+    }
+
+    #[test]
+    fn image_label_wraps_atomically_and_narrow_widths_keep_the_real_path() {
+        const P: &str = "/tmp/forge-group-images-1000/group-AbC123xyz.png";
+        let text = format!("abcdefgh {P}");
+        let images = image_label::images(&text);
+        let rows = wrap_rows(&text, 12, &image_label::fit(images.clone(), 12));
+        assert_eq!(
+            rows.iter().map(|r| r.shown.as_str()).collect::<Vec<_>>(),
+            ["abcdefgh ", "[Image #1]"]
+        );
+        assert_eq!(&text[rows[1].src.clone()], P);
+        let expected_mark = 0..10;
+        assert_eq!(rows[1].marks, [expected_mark]);
+        // Too narrow for the label: the real path wraps like any other text.
+        let narrow = wrap_rows(&text, 6, &image_label::fit(images, 6));
+        assert!(narrow.iter().all(|r| r.marks.is_empty()));
+        let joined: String = narrow.iter().map(|r| r.shown.as_str()).collect();
+        assert_eq!(joined, text);
+    }
+
+    #[test]
     fn reading_surface_uses_all_available_width() {
         for width in [12, 24, 60, 92, 120, 180, 240] {
             let area = Rect::new(25, 3, width, 40);
@@ -824,6 +1206,49 @@ mod tests {
             assert_eq!(column.y, area.y);
             assert_eq!(column.height, area.height);
         }
+    }
+
+    #[test]
+    fn body_selection_tracks_source_across_wraps_and_quotes_without_sending() {
+        use crate::group_chat::Chat;
+        use ratatui::layout::Position;
+        let mut chat = Chat::default();
+        let text = "a中e\u{301}12345678901234567890\n@Atlas";
+        chat.messages.push(agent(text.into()));
+        let rows = message_rows(&chat.messages[0], 14, 7, false, workspace_palette(), None);
+        for (y, item) in rows.iter().enumerate() {
+            if let Some((seq, bytes, images)) = &item.body {
+                chat.selection.register(
+                    Rect::new(2, y as u16, 12, 1),
+                    *seq,
+                    text,
+                    bytes.clone(),
+                    images,
+                );
+            }
+        }
+        let bottom = Position::new(7, rows.len() as u16 - 2);
+        chat.select_body(bottom);
+        assert_eq!(chat.selected_text(), Some(text));
+        let top = Position::new(4, 1);
+        assert!(chat.drag_body(top, false));
+        assert!(chat.drag_body(top, true));
+        assert_eq!(chat.selected_text(), Some(&text[1..]));
+        chat.selection.reset_layout();
+        assert_eq!(
+            chat.selection
+                .register(Rect::new(2, 1, 40, 1), 1, "a中e\u{301}", 0..7, &[]),
+            Some(Rect::new(3, 1, 3, 1))
+        );
+        chat.draft = tui_input::Input::new("draft".into());
+        let cursor = chat.draft.cursor();
+        chat.quote_selection();
+        assert_eq!(chat.draft.value(), "draft");
+        assert_eq!(chat.draft.cursor(), cursor);
+        assert_eq!(chat.quote_id(), Some(1));
+        assert_eq!(chat.quote_preview(), Some(("Atlas", &text[1..])));
+        assert!(!chat.selection.active());
+        assert_eq!(chat.messages[0].text, text);
     }
 
     #[test]
@@ -860,5 +1285,58 @@ mod tests {
         assert_eq!(selected_window(10, 0, 4), 0..4);
         assert_eq!(selected_window(10, 9, 4), 6..10);
         assert_eq!(selected_window(0, 0, 4), 0..0);
+    }
+
+    #[test]
+    fn headers_show_seq_and_distinguish_ask_from_reply_while_expanding_targets() {
+        use crate::group_space::Target;
+        let p = workspace_palette();
+        let mut ask = agent("please run checks".into());
+        ask.seq = 18;
+        ask.name = "nova".into();
+        ask.kind = Kind::Ask;
+        ask.re = Some(17);
+        ask.to = vec![
+            Target {
+                id: "a".into(),
+                name: "Nova".into(),
+            },
+            Target {
+                id: "b".into(),
+                name: "Atlas".into(),
+            },
+        ];
+        let rows = message_rows(&ask, 60, 7, false, p, None);
+        let header: String = rows[0]
+            .content
+            .spans
+            .iter()
+            .map(|s| s.content.as_ref())
+            .collect();
+        assert!(header.contains("nova · #18 · Ask #17"), "{header}");
+        let recipient: String = rows[1]
+            .content
+            .spans
+            .iter()
+            .map(|s| s.content.as_ref())
+            .collect();
+        assert_eq!(recipient, "To @Nova, @Atlas");
+
+        // Narrow width folds extra targets cleanly.
+        assert_eq!(targets(&ask, 14), "To @Nova +1");
+
+        let mut reply = agent("done".into());
+        reply.seq = 20;
+        reply.name = "atlas".into();
+        reply.kind = Kind::Reply;
+        reply.re = Some(18);
+        let rows = message_rows(&reply, 60, 7, false, p, None);
+        let header: String = rows[0]
+            .content
+            .spans
+            .iter()
+            .map(|s| s.content.as_ref())
+            .collect();
+        assert!(header.contains("atlas · #20 · Reply #18"), "{header}");
     }
 }

@@ -13,6 +13,27 @@ pub(super) struct Stamp {
 pub(super) enum Mark {
     Submit(u64, u64),
     Clear(u64, u64),
+    AwaitPlaceholder { output: u64, scope: u64 },
+}
+impl Mark {
+    // An edit, mouse event or startup input invalidates the old screen.
+    // Require fresh PTY output, not merely a resize, before trusting a
+    // styled placeholder again. Never use this for a bare composer.
+    pub(super) fn after_input(buffer: &crate::Buffer, data: Option<&[u8]>) -> Option<Self> {
+        let t = buffer.terminal.as_ref()?;
+        if let Some(action) = data.and_then(|b| Action::from_input(Some("agent:droid"), b)) {
+            if let Some(mark) = action.observed(t) {
+                return Some(mark);
+            }
+        }
+        let (status, _) = t.wake_status();
+        (status.phase == Some(Phase::Idle) || status.generation == 0).then_some(
+            Self::AwaitPlaceholder {
+                output: buffer.end,
+                scope: t.wake_scope(),
+            },
+        )
+    }
 }
 #[derive(Clone, Copy)]
 pub(super) enum Action {
@@ -56,11 +77,21 @@ impl Stamp {
         &self,
         placeholder: bool,
         revision: u64,
+        output: u64,
         status: ProgramStatus,
         working: Option<u64>,
         scope: u64,
     ) -> bool {
         match self.mark {
+            Some(Mark::AwaitPlaceholder {
+                output: before,
+                scope: observed,
+            }) => {
+                placeholder
+                    && output > before
+                    && observed == scope
+                    && status.phase == Some(Phase::Idle)
+            }
             None => placeholder && self.epoch == 0 && status.phase == Some(Phase::Idle),
             Some(Mark::Clear(before, observed)) => {
                 observed == scope
@@ -106,24 +137,40 @@ mod tests {
         assert!(Action::from_input(Some("agent:codex"), b"\r").is_none());
     }
     #[test]
+    fn idle_recovery_requires_new_output_and_same_scope() {
+        let stamp = Stamp {
+            epoch: 1,
+            mark: Some(Mark::AwaitPlaceholder {
+                output: 100,
+                scope: 7,
+            }),
+        };
+        let idle = st(Phase::Idle, 1);
+        assert!(!stamp.permits(true, 18, 100, idle, None, 7));
+        assert!(!stamp.permits(true, 18, 101, idle, None, 8));
+        assert!(!stamp.permits(false, 18, 101, idle, None, 7));
+        assert!(!stamp.permits(true, 18, 101, st(Phase::Working, 2), Some(2), 7));
+        assert!(stamp.permits(true, 18, 101, idle, None, 7));
+    }
+    #[test]
     fn bare_requires_a_new_completed_turn_and_no_intervening_input() {
         let mut stamp = Stamp::default();
-        assert!(stamp.permits(true, 2, st(Phase::Idle, 1), None, 0));
-        assert!(!stamp.permits(false, 2, st(Phase::Idle, 1), None, 0));
+        assert!(stamp.permits(true, 2, 0, st(Phase::Idle, 1), None, 0));
+        assert!(!stamp.permits(false, 2, 0, st(Phase::Idle, 1), None, 0));
         stamp.epoch = 1;
         stamp.mark = Some(Mark::Submit(2, 0));
-        assert!(stamp.permits(false, 41, st(Phase::Done, 4), Some(3), 0));
-        assert!(!stamp.permits(false, 41, st(Phase::Done, 2), Some(1), 0));
-        assert!(!stamp.permits(false, 41, st(Phase::Blocked, 4), Some(3), 0));
-        assert!(!stamp.permits(false, 41, st(Phase::Done, 4), None, 0));
+        assert!(stamp.permits(false, 41, 0, st(Phase::Done, 4), Some(3), 0));
+        assert!(!stamp.permits(false, 41, 0, st(Phase::Done, 2), Some(1), 0));
+        assert!(!stamp.permits(false, 41, 0, st(Phase::Blocked, 4), Some(3), 0));
+        assert!(!stamp.permits(false, 41, 0, st(Phase::Done, 4), None, 0));
         stamp.mark = None;
         stamp.epoch += 1;
-        assert!(!stamp.permits(false, 41, st(Phase::Done, 4), Some(3), 0));
-        assert!(!stamp.permits(true, 41, st(Phase::Idle, 1), None, 0));
+        assert!(!stamp.permits(false, 41, 0, st(Phase::Done, 4), Some(3), 0));
+        assert!(!stamp.permits(true, 41, 0, st(Phase::Idle, 1), None, 0));
         stamp.mark = Some(Mark::Clear(41, 0));
-        assert!(!stamp.permits(true, 41, st(Phase::Idle, 1), None, 0));
-        assert!(stamp.permits(true, 42, st(Phase::Idle, 1), None, 0));
-        assert!(!stamp.permits(false, 42, st(Phase::Done, 4), Some(3), 0));
+        assert!(!stamp.permits(true, 41, 0, st(Phase::Idle, 1), None, 0));
+        assert!(stamp.permits(true, 42, 0, st(Phase::Idle, 1), None, 0));
+        assert!(!stamp.permits(false, 42, 0, st(Phase::Done, 4), Some(3), 0));
     }
     #[test]
     fn old_scope_never_authorizes_a_reminder_even_after_new_native_reports() {
@@ -131,8 +178,8 @@ mod tests {
             epoch: 4,
             mark: Some(Mark::Submit(2, 7)),
         };
-        assert!(!stamp.permits(false, 60, st(Phase::Done, 11), Some(10), 8));
+        assert!(!stamp.permits(false, 60, 0, st(Phase::Done, 11), Some(10), 8));
         stamp.mark = Some(Mark::Clear(42, 7));
-        assert!(!stamp.permits(true, 60, st(Phase::Idle, 11), None, 8));
+        assert!(!stamp.permits(true, 60, 0, st(Phase::Idle, 11), None, 8));
     }
 }

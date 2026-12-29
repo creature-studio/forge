@@ -34,7 +34,12 @@ pub fn run(command: SkillCommand) -> anyhow::Result<()> {
         SkillCommand::Show {
             name: Name::Context,
         } => {
-            print!("{}", forge_app::executable::render_commands(include_str!("../../../skills/forge-context/SKILL.md")));
+            print!(
+                "{}",
+                forge_app::executable::render_commands(include_str!(
+                    "../../../skills/forge-context/SKILL.md"
+                ))
+            );
         }
         SkillCommand::Show {
             name: Name::Orchestrator,

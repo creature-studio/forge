@@ -27,13 +27,23 @@ const copy = english
       kicker: 'OPEN SOURCE · NATIVE RUST TUI',
       headline: 'Your project. One terminal.',
       summary:
-        'Find a line in Files, stage just its change in Git, then switch to Agent to run the tests. Your shells and coding agents stay grouped with the project; your place in the file tree stays put.',
+        'Read and review code in Files, run tests in Agent, and let independent coding CLIs share findings, requests and replies in one Group. Bring the tools you already use; no new model account or mandatory leader.',
       copyBtn: 'Copy',
       copiedBtn: 'Copied',
-      download: `Download ${FORGE_TAG}`,
+      download: 'Download release',
       guide: 'Read Guide',
       platforms: ['Linux (x64 / ARM64)', 'macOS (Intel / Apple Silicon)', 'Windows x64', 'MIT'],
 
+      groupKicker: 'NEW IN v0.8.0 · GROUP COLLABORATION',
+      groupTitle: 'The agents you already run, in one conversation.',
+      groupLead: 'Instead of relaying findings between CLI windows, put your own agents in a Group. Ask one to investigate, another to fix, and a reviewer to verify. They can address each other, exchange references and read only the history they need.',
+      groupPoints: [
+        'A shared log of explicit messages, not a copy of private terminal histories.',
+        'Directed, guarded reminders; queued, fetched and replied are different evidence.',
+        'No mandatory leader. Inspect Git changes and test results before accepting work.',
+      ],
+      groupLink: 'Explore how Group collaboration works',
+      groupLimit: 'For v0.8.0. Automatic reminders need a compatible, up-to-date Unix runtime; verify binary availability on GitHub.',
       ledgerKicker: 'INSIDE THE WORKSPACE',
       ledgerTitle: 'Two desktops. One project.',
       ledgerLead:
@@ -78,7 +88,7 @@ const copy = english
         'Select & copy source or shell text',
         'Hover tooltips & clickable shell tabs',
       ],
-      mouseCaption: 'Real Forge TUI · File-tree context menu & contextual footer',
+      mouseCaption: 'Real Forge TUI · Project tree, source and contextual footer',
       mouseRaw: 'Inspect full-size capture',
       mouseLink: 'Explore mouse & compact layout guide',
       mouseAnchor: '13-mouse-hover-and-compact-layout',
@@ -110,6 +120,7 @@ const copy = english
         ['02', 'Workspace & navigation', 'Activity Bar, sidebar, preview pane, and focus switching', '2-workspace-layout-and-navigation'],
         ['03', 'Git changes & full-file diff', 'Side-by-side diffs, Focus Overview, staging, and commits', '6-git-changes-and-full-file-diff'],
         ['04', 'Agent desktop & session recovery', 'Start a shell or CLI, reattach a live PTY, or read saved output', '11-agent-desktop-and-terminal-sessions'],
+        ['05', 'Group collaboration', 'Messages, directed reminders, evidence and CLI coordination', 'group-collaboration'],
       ],
       releaseSummary: 'See what shipped, which platforms have binaries and what changes between releases.',
       releaseCta: 'Release notes',
@@ -118,6 +129,10 @@ const copy = english
       faqTitle: 'Common questions.',
       faqLead: 'Scope, environment requirements, safety boundaries, and customization.',
       faqs: [
+        [
+          'Can Codex and Claude Code collaborate directly without copying messages between terminals?',
+          'In v0.8.0, Group gives independent, compatible CLI sessions a shared conversation with directed messages and on-demand history. Their native login, tools and permissions remain separate. Guarded automatic reminders require an updated Unix runtime; check release availability and the Group guide. Messages are not proof of completed work.',
+        ],
         [
           'How is Forge different from lazygit or ranger?',
           'Lazygit focuses on Git; ranger and Yazi focus on files. Forge is a terminal workspace that connects project navigation, code search, Git review and persistent shell tabs. Keep your preferred editor and specialized tools when you need them.',
@@ -143,13 +158,23 @@ const copy = english
       kicker: 'OPEN SOURCE · NATIVE RUST TUI',
       headline: '你的项目，一个终端。',
       summary:
-        '在 Files 桌面找到要改的那一行，切到 Git 只暂存这次修改，再去 Agent 桌面跑测试。文件树留在原处，Shell 和编程助手的会话按项目收在一起。',
+        'Files 桌面阅读与审查代码，Agent 桌面运行项目命令；Group 让独立编程助手直接分享发现、请求帮助和交接证据。沿用已有 CLI 与账号，无需固定负责人。',
       copyBtn: '复制',
       copiedBtn: '已复制',
-      download: `下载 ${FORGE_TAG}`,
+      download: '下载安装包',
       guide: '阅读指南',
       platforms: ['Linux (x64 / ARM64)', 'macOS (Intel / Apple Silicon)', 'Windows x64', 'MIT 开源'],
 
+      groupKicker: 'v0.8.0 · GROUP 小组协作',
+      groupTitle: '原来独立工作的 Agent，现在在一个群聊里。',
+      groupLead: '不用在人与各个 CLI 窗口之间反复搬运消息。让一个 Agent 查根因，另一个根据证据修复，再由其他成员验证。他们可以直接点名交流、附带引用、按需阅读历史。',
+      groupPoints: [
+        '仅共享明确发布的消息，不复制私人终端历史。',
+        '有条件的定向提醒，入队、取到消息与回复是不同证据。',
+        '无需固定负责人。最终仍检查 Git 改动并运行测试。',
+      ],
+      groupLink: '查看 Group 小组协作操作指南',
+      groupLimit: '适用于 v0.8.0。自动提醒需要兼容且更新的 Unix 运行时；请以 GitHub 实际安装包为准。',
       ledgerKicker: 'ENGINEERING & TELEMETRY',
       ledgerTitle: '一个项目，两张桌面。',
       ledgerLead:
@@ -194,7 +219,7 @@ const copy = english
         '直接框选源码或终端输出并复制',
         'Activity Bar 悬停提示与可点击终端标签',
       ],
-      mouseCaption: '真实 Forge 界面 · 文件树右键菜单与底部操作提示',
+      mouseCaption: '真实 Forge 界面 · 项目树、源码与底部操作提示',
       mouseRaw: '查看高清原图',
       mouseLink: '阅读鼠标与窄屏布局说明',
       mouseAnchor: '17-鼠标hover-与窄屏布局',
@@ -226,6 +251,7 @@ const copy = english
         ['02', '文件浏览、目录与预览', '目录树导航、语法高亮、内置编辑与批量文件操作', '3-文件浏览目录与预览'],
         ['03', 'Git Changes 与完整文件 Diff', '并排差异对比、Focus Overview 导航、暂存与 Commit', '7-git-changes-与完整文件-diff'],
         ['04', 'Agent 桌面与会话恢复', '启动 Shell 或助手，区分重连进程与查看历史输出', '14-agent-桌面与终端会话'],
+        ['05', 'Group 小组协作', '群聊、定向提醒、证据与 CLI 交流', 'group-小组协作'],
       ],
       releaseSummary: '查看各版本实际发布的功能、支持的平台与升级方式。',
       releaseCta: '查看发布说明',
@@ -317,6 +343,30 @@ const copy = english
     </div>
   </section>
 
+  <section class="editorial-section reveal-section" id="group" aria-labelledby="group-title">
+    <div class="shell">
+      <header class="section-header-split">
+        <div>
+          <div class="section-kicker">{copy.groupKicker}</div>
+          <h2 id="group-title" class="section-title">{copy.groupTitle}</h2>
+        </div>
+        <p class="section-lead">{copy.groupLead}</p>
+      </header>
+      <div class="principles-column" aria-label={english ? 'Group collaboration features and limits' : '小组协作能力和边界'}>
+        {copy.groupPoints.map((point, index) => (
+          <div class="principle-row">
+            <span class="principle-index">0{index + 1}</span>
+            <div class="principle-body"><p>{point}</p></div>
+          </div>
+        ))}
+      </div>
+      <p class="section-lead" style="margin-top: 16px;">{copy.groupLimit}</p>
+      <a class="inline-arrow-link" href={english ? '/en/features/group-collaboration/' : '/guide/#group-小组协作'}>
+        <span>{copy.groupLink}</span><ArrowRight size={15} strokeWidth={2} aria-hidden="true" />
+      </a>
+    </div>
+  </section>
+
   <!-- 2. Telemetry & Engineering Ledger (Cardless Architectural Layout) -->
   <section class="editorial-section reveal-section" id="why-forge" aria-labelledby="ledger-title">
     <div class="shell">
@@ -395,11 +445,11 @@ const copy = english
       </div>
 
       <figure class="modality-visual">
-        <a class="modality-frame" href="/assets/guide/hover.webp" target="_blank" rel="noopener" aria-label={copy.mouseCaption}>
+        <a class="modality-frame" href="/assets/current/workspace.webp" target="_blank" rel="noopener" aria-label={copy.mouseCaption}>
           <img
-            src="/assets/guide/hover.webp"
-            width="1598"
-            height="898"
+            src="/assets/current/workspace.webp"
+            width="1936"
+            height="1048"
             loading="lazy"
             decoding="async"
             alt={copy.mouseCaption}

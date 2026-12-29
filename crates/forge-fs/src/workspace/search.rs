@@ -1,8 +1,8 @@
 //! Bounded, in-process search. No external ripgrep executable is required.
 use super::{SearchHit, SearchOptions, DEFAULT_EXCLUSIONS};
 mod file_query;
-use file_query::FileQuery;
 use anyhow::Result;
+use file_query::FileQuery;
 use ignore::{WalkBuilder, WalkState};
 use std::collections::HashMap;
 use std::fs;
@@ -46,7 +46,10 @@ impl ContentContext {
     pub fn from_text(text: &str, cancel: &AtomicBool) -> Result<Self> {
         anyhow::ensure!(!cancel.load(Ordering::Relaxed), "Context cancelled");
         anyhow::ensure!(text.len() as u64 <= MAX_FILE_BYTES, "Context exceeds 2 MiB");
-        anyhow::ensure!(!text.as_bytes().contains(&0), "Binary file: context unavailable");
+        anyhow::ensure!(
+            !text.as_bytes().contains(&0),
+            "Binary file: context unavailable"
+        );
         Ok(Self {
             lines: text.lines().map(str::to_owned).collect(),
         })
@@ -66,30 +69,59 @@ pub struct ContentMatcher {
 impl ContentMatcher {
     /// Compatibility entry point. Ordinary search is case-insensitive by default.
     pub fn new(query: &str, regex: bool) -> Result<Self> {
-        Self::with_options(query, &SearchOptions { regex, ..Default::default() })
+        Self::with_options(
+            query,
+            &SearchOptions {
+                regex,
+                ..Default::default()
+            },
+        )
     }
 
     pub fn with_options(query: &str, options: &SearchOptions) -> Result<Self> {
-        let pattern = Self::compile_regex(query, options.match_case, options.whole_word, options.regex)?;
-        Ok(Self { pattern, empty: query.is_empty(), plain_literal: !options.regex && !options.whole_word })
+        let pattern =
+            Self::compile_regex(query, options.match_case, options.whole_word, options.regex)?;
+        Ok(Self {
+            pattern,
+            empty: query.is_empty(),
+            plain_literal: !options.regex && !options.whole_word,
+        })
     }
 
     /// Preview, the live editor and the workspace share one notion of a match.
-    pub fn compile_regex(query: &str, match_case: bool, whole_word: bool, regex: bool) -> Result<regex::Regex> {
-        let pattern = if regex { query.to_owned() } else { regex::escape(query) };
+    pub fn compile_regex(
+        query: &str,
+        match_case: bool,
+        whole_word: bool,
+        regex: bool,
+    ) -> Result<regex::Regex> {
+        let pattern = if regex {
+            query.to_owned()
+        } else {
+            regex::escape(query)
+        };
         // Unicode half-boundaries constrain the two neighbors without
         // requiring the expression itself to begin/end with a word char.
         // Thus punctuation-bearing identifiers such as C++ remain usable.
         let pattern = if whole_word {
             format!(r"\b{{start-half}}(?:{pattern})\b{{end-half}}")
-        } else { pattern };
-        Ok(regex::RegexBuilder::new(&pattern).case_insensitive(!match_case).build()?)
+        } else {
+            pattern
+        };
+        Ok(regex::RegexBuilder::new(&pattern)
+            .case_insensitive(!match_case)
+            .build()?)
     }
 
     pub fn ranges(&self, text: &str) -> Vec<std::ops::Range<usize>> {
-        if self.empty { return Vec::new(); }
-        self.pattern.find_iter(text).take(512)
-            .map(|m| m.start()..m.end()).collect()
+        if self.empty {
+            return Vec::new();
+        }
+        self.pattern
+            .find_iter(text)
+            .take(512)
+            .map(|m| m.start()..m.end())
+            .collect()
     }
 }
 
@@ -201,7 +233,10 @@ impl FileIndex {
             if cancel.load(Ordering::Relaxed) {
                 return Vec::new();
             }
-            let relative = path.strip_prefix(&self.root).unwrap_or(path).to_string_lossy();
+            let relative = path
+                .strip_prefix(&self.root)
+                .unwrap_or(path)
+                .to_string_lossy();
             let basename = path.file_name().unwrap_or_default().to_string_lossy();
             if let Some(score) = query.score(&relative, &basename) {
                 hits.push((score, index));
@@ -334,10 +369,16 @@ pub fn search_stream_with_overlays(
 /// Reuse the exact compiled matcher that the UI will use to present these hits.
 /// The caller's filters still control which files can be read.
 pub fn search_stream_with_matcher(
-    root: &Path, options: &SearchOptions, overlays: &HashMap<PathBuf, String>,
-    cancel: &AtomicBool, matcher: &ContentMatcher, on_hit: impl Fn(&SearchHit) + Sync,
+    root: &Path,
+    options: &SearchOptions,
+    overlays: &HashMap<PathBuf, String>,
+    cancel: &AtomicBool,
+    matcher: &ContentMatcher,
+    on_hit: impl Fn(&SearchHit) + Sync,
 ) -> Result<Vec<SearchHit>> {
-    if matcher.empty || cancel.load(Ordering::Relaxed) { return Ok(Vec::new()); }
+    if matcher.empty || cancel.load(Ordering::Relaxed) {
+        return Ok(Vec::new());
+    }
     fs::read_dir(root)?;
     let hits = Mutex::new(Vec::new());
     let full = AtomicBool::new(false);
@@ -368,12 +409,19 @@ pub fn search_stream_with_matcher(
                 let Ok(file) = fs::File::open(path) else {
                     return WalkState::Continue;
                 };
-                if file.metadata().map_or(true, |m| !m.is_file() || m.len() > MAX_FILE_BYTES) {
+                if file
+                    .metadata()
+                    .map_or(true, |m| !m.is_file() || m.len() > MAX_FILE_BYTES)
+                {
                     return WalkState::Continue;
                 }
                 bytes.clear();
-                if file.take(MAX_FILE_BYTES + 1).read_to_end(&mut bytes).is_err()
-                    || bytes.len() as u64 > MAX_FILE_BYTES || bytes.contains(&0)
+                if file
+                    .take(MAX_FILE_BYTES + 1)
+                    .read_to_end(&mut bytes)
+                    .is_err()
+                    || bytes.len() as u64 > MAX_FILE_BYTES
+                    || bytes.contains(&0)
                 {
                     return WalkState::Continue;
                 }
@@ -395,12 +443,17 @@ pub fn search_stream_with_matcher(
                     return WalkState::Quit;
                 }
                 let match_ranges = matcher.ranges(line);
-                let Some(first) = match_ranges.first() else { continue };
+                let Some(first) = match_ranges.first() else {
+                    continue;
+                };
                 // Include the hit even when it is far beyond column 400.
                 // Metadata describes the original line, so renderers must not
                 // re-evaluate whole-word/anchors on a truncated excerpt.
                 let first_column = 1 + line[..first.start].chars().count();
-                let text_start = line[..first.start].char_indices().rev().nth(119)
+                let text_start = line[..first.start]
+                    .char_indices()
+                    .rev()
+                    .nth(119)
                     .map_or(0, |(offset, _)| offset);
                 let text = line[text_start..].chars().take(400).collect();
                 let hit = SearchHit {
@@ -462,17 +515,27 @@ mod tests {
             [literal_hit]
         );
         let regex_hit = 0..13;
+        let case_insensitive_hit = 3..9;
         assert_eq!(
             ContentMatcher::new(r"界needle\[\d+\]", true)
                 .unwrap()
                 .ranges(&context.lines[1]),
             [regex_hit]
         );
-        assert_eq!(ContentMatcher::new("NEEDLE", false)
-            .unwrap().ranges(&context.lines[1]), [3..9]);
-        let case_sensitive = SearchOptions { match_case: true, ..Default::default() };
+        assert_eq!(
+            ContentMatcher::new("NEEDLE", false)
+                .unwrap()
+                .ranges(&context.lines[1]),
+            [case_insensitive_hit]
+        );
+        let case_sensitive = SearchOptions {
+            match_case: true,
+            ..Default::default()
+        };
         assert!(ContentMatcher::with_options("NEEDLE", &case_sensitive)
-            .unwrap().ranges(&context.lines[1]).is_empty());
+            .unwrap()
+            .ranges(&context.lines[1])
+            .is_empty());
         assert!(ContentMatcher::new("[", true).is_err());
         cancel.store(true, Ordering::Relaxed);
         assert!(ContentContext::load(&path, &cancel).is_err());
@@ -486,7 +549,10 @@ mod tests {
         fs::write(root.join("a.txt"), text).unwrap();
         let cancel = AtomicBool::new(false);
         let context = ContentContext::load(&root.join("a.txt"), &cancel).unwrap();
-        let mut options = SearchOptions { content: true, ..Default::default() };
+        let mut options = SearchOptions {
+            content: true,
+            ..Default::default()
+        };
         for (query, case, word, regex, expected_count) in [
             ("needle", false, false, false, 2),
             ("needle", true, true, false, 1),
@@ -505,7 +571,10 @@ mod tests {
             for hit in hits {
                 let line = &context.lines[hit.line - 1];
                 assert_eq!(hit.match_ranges, matcher.ranges(line));
-                assert_eq!(hit.first_column, line[..hit.match_ranges[0].start].chars().count() + 1);
+                assert_eq!(
+                    hit.first_column,
+                    line[..hit.match_ranges[0].start].chars().count() + 1
+                );
                 for range in &hit.match_ranges {
                     assert!(line.is_char_boundary(range.start) && line.is_char_boundary(range.end));
                 }
@@ -529,7 +598,13 @@ mod tests {
         fs::create_dir(&root).unwrap();
         fs::create_dir(root.join(".git")).unwrap();
         fs::create_dir(root.join("target")).unwrap();
-        for name in ["real.txt", "wrong.rs", "oversized.txt", ".git/no.txt", "target/no.txt"] {
+        for name in [
+            "real.txt",
+            "wrong.rs",
+            "oversized.txt",
+            ".git/no.txt",
+            "target/no.txt",
+        ] {
             fs::write(root.join(name), "old needle").unwrap();
         }
         fs::write(dir.path().join("outside.txt"), "old needle").unwrap();
@@ -537,33 +612,77 @@ mod tests {
         let overlays = HashMap::from([
             (root.join("real.txt"), draft.clone()),
             (root.join("wrong.rs"), "fresh needle".into()),
-            (root.join("oversized.txt"), "x".repeat(MAX_FILE_BYTES as usize + 1)),
+            (
+                root.join("oversized.txt"),
+                "x".repeat(MAX_FILE_BYTES as usize + 1),
+            ),
             (root.join("target/no.txt"), "fresh needle".into()),
             (root.join(".git/no.txt"), "fresh needle".into()),
             (root.join("not-existing.txt"), "fresh needle".into()),
             (dir.path().join("outside.txt"), "fresh needle".into()),
         ]);
-        let options = SearchOptions { content: true, extension: "txt".into(), ..Default::default() };
+        let options = SearchOptions {
+            content: true,
+            extension: "txt".into(),
+            ..Default::default()
+        };
         let cancel = AtomicBool::new(false);
-        let found = search_stream_with_overlays(&root, "fresh needle", &options, &overlays, &cancel, |_| {}).unwrap();
+        let found = search_stream_with_overlays(
+            &root,
+            "fresh needle",
+            &options,
+            &overlays,
+            &cancel,
+            |_| {},
+        )
+        .unwrap();
         assert_eq!(found.len(), 1);
         let hit = &found[0];
         assert_eq!(hit.path, root.join("real.txt"));
         assert_eq!(hit.line, 2);
-        assert_eq!(hit.match_ranges, [1950..1962]);
+        let expected_match = 1950..1962;
+        assert_eq!(hit.match_ranges, [expected_match]);
         assert!(hit.text_start > 0);
         assert!(hit.text.contains("fresh needle"));
         let range = &hit.match_ranges[0];
-        assert_eq!(&hit.text[range.start - hit.text_start..range.end - hit.text_start], "fresh needle");
-        assert!(search_stream_with_overlays(&root, "old needle", &options, &overlays, &cancel, |_| {}).unwrap().is_empty());
-        assert_eq!(fs::read_to_string(root.join("real.txt")).unwrap(), "old needle");
+        assert_eq!(
+            &hit.text[range.start - hit.text_start..range.end - hit.text_start],
+            "fresh needle"
+        );
+        assert!(search_stream_with_overlays(
+            &root,
+            "old needle",
+            &options,
+            &overlays,
+            &cancel,
+            |_| {}
+        )
+        .unwrap()
+        .is_empty());
+        assert_eq!(
+            fs::read_to_string(root.join("real.txt")).unwrap(),
+            "old needle"
+        );
         let context = ContentContext::from_text(&draft, &cancel).unwrap();
         assert!(context.lines[1].ends_with("fresh needle tail"));
         let mut excluded = options.clone();
         excluded.allowed = Some(HashSet::new());
-        assert!(search_stream_with_overlays(&root, "needle", &excluded, &overlays, &cancel, |_| {}).unwrap().is_empty());
+        assert!(search_stream_with_overlays(
+            &root,
+            "needle",
+            &excluded,
+            &overlays,
+            &cancel,
+            |_| {}
+        )
+        .unwrap()
+        .is_empty());
         cancel.store(true, Ordering::Relaxed);
-        assert!(search_stream_with_overlays(&root, "needle", &options, &overlays, &cancel, |_| {}).unwrap().is_empty());
+        assert!(
+            search_stream_with_overlays(&root, "needle", &options, &overlays, &cancel, |_| {})
+                .unwrap()
+                .is_empty()
+        );
     }
 
     #[test]

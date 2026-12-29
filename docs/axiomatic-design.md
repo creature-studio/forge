@@ -119,6 +119,11 @@ can affect prompt recognition. Keep the existing wake checks conservative.
 | 7 | Reveal and present a requested file/diff without stale handoffs | NavigationState, PreviewState |
 | 8 | Arrange and resize the workbench | LayoutState, PanePlan, forge-ui |
 
+Workspace startup selects the Agent desktop after restoring workspace state
+(FR8). `FORGE_DESKTOP=files` selects Files. This presentation change uses
+`change_desktop` so it neither launches nor reconnects terminals (FR5).
+Opening a file and promoting its editor to a workspace retain editor focus (FR3, FR6).
+
 The intended control contract, for this ordering, is shown below. X indicates a
 permitted functional dependency, not a Rust import or an event subscription.
 Inputs from the shared filesystem, Git repository and explicit user actions
@@ -180,7 +185,9 @@ inputs. A full quantitative FR-DP independence assessment is still open.
   resize methods do not have access to App, Git, file I/O or PTY sessions.
 - InputContext resolves key ownership from a snapshot, while App adapts actual
   state to that context. Keyboard and mouse share modal ownership. Ordinary
-  keys, paste and terminal cursor use the same typing owner. Explicit pointer
+  keys, paste and terminal cursor use the same typing owner. A modal takes
+  precedence over an active group chat, which takes precedence over Find
+  and terminal focus for both key routing and typing. Explicit pointer
   handoffs make Find passive when a PTY is focused, or release the PTY when
   Find is focused; neither destroys the other state. A Terminal activity click
   is a direct command rather than a synthesized key routed through Find.
@@ -206,9 +213,53 @@ inputs. A full quantitative FR-DP independence assessment is still open.
   Markdown is not assigned a fictitious source mapping.
 - EditingState owns asynchronous load/save completion and dirty-state transitions.
   Successful saves report a typed result; App coordinates external refreshes.
+  The foreground save notification carries no navigation target. It invalidates
+  search, requests Git status and refreshes the tree in place or the selected
+  Git diff. A pending file reveal keeps its path, line and focus.
+  For watcher events, the active editor and file preview independently match
+  their own paths against the same change set (all paths on overflow).
+  Editor reads are guarded by the buffer revision and save state. An open
+  Find recomputes matches on changed text. Preview geometry only determines
+  how far to read for that target, never which document to refresh.
 - ScmState owns Git sidebar row selection, ancestor expansion and asynchronous
-  stage/unstage transfer reconciliation. It accepts a borrowed history view
+  stage/unstage transfer reconciliation. Explicit row selection by keyboard,
+  click or staging menu cancels a pending transfer. Status refreshes retain
+  visible files and folders by path and side and section headings by side,
+  even when earlier rows move. Selection retention
+  and clamping use the same cached projection as rendering and input.
+  ScmState owns one pending destination, either a staged/unstaged file or
+  the newest commit. A later selection supersedes it. Graph completion may
+  update history data after leaving Git, but cannot open commit details in
+  Files. An unchanged newest commit reuses the detail request started by G.
+  ScmState accepts a borrowed history view
   and compact-folder preference, not App or file/terminal state.
+- Git integration and recovery follow a local dependency order. The CLI
+  backend reads the checkout, staged object IDs and per-worktree operation
+  markers, then produces review choices. Each choice carries a typed plan.
+  The panel only selects and confirms it. Execution rechecks the checkout
+  and relevant target ref before invoking Git. Commit comparisons and path
+  summaries use read-only queries. A merge or rebase can change files and
+  refs even on failure, so App refreshes repository state on either outcome.
+  An inactive task cannot reopen a dismissed progress panel. This check is
+  not an atomic lock against other Git processes. The index comparison
+  cannot detect edits confined to the working tree.
+- History filtering keeps the original file scope, expression and offset in
+  the query. The CLI streams NUL-delimited records, applies predicates after
+  Git follows renames and stops after one extra match for pagination.
+  Opening a commit preserves the parent panel and its selection. Filtering
+  does not alter the index or working tree.
+- Interactive rebase orders rows from one immutable series. The Git backend
+  validates the entire permutation and the retained predecessor for each
+  squash or fixup. Only approved verbs and full object IDs enter the Git
+  sequence editor. Confirmation rechecks checkout and cleanliness before
+  creating a recovery branch. A stopped rewrite uses the existing operation
+  recovery flow. Closing a draft has no repository effects.
+- Conflict review reads the selected path's index stages once and compares
+  their object IDs. Working edits cannot change that review. The editor takes
+  Base only from an explicit ancestor section in the active buffer, with one
+  undo step. Saving and staging remain separate user actions. Tests cover
+  manual edits during add/add review, merge review navigation and undo with
+  mixed marker styles.
 - PathPicker owns directory navigation, selection mode and visibility/filter policy.
   The tools panel schedules one directory read at a time and drops cancelled
   results when the picker changes location or closes. Filtering operates on
@@ -217,7 +268,8 @@ inputs. A full quantitative FR-DP independence assessment is still open.
 - NavigationState owns an atomic path/line/focus request and per-worktree
   navigation snapshots. Unrelated completions cannot consume that request;
   workspace switches clear pending navigation. An explicit file selection
-  cancels a previous reveal. FilesState owns the ancestor expansion and
+  cancels a previous reveal. A reveal supersedes a pending tab bookmark only
+  after workspace validation succeeds. FilesState owns the ancestor expansion and
   selection operations used by reveal. Navigation supplies path and viewport,
   not mutations of tree fields. Sidebar visibility returns an explicit
   transition. App coordinates the explicit focus handoff; changing sidebar
@@ -229,7 +281,15 @@ inputs. A full quantitative FR-DP independence assessment is still open.
   snapshot, and the deferred queue owns its merge/drain lifecycle. Deferred
   notifications are coalesced while writes are
   pending, bounded to 512 distinct paths, and flushed after job completion.
+  When a local write and a queued watcher batch become ready together,
+  the batch requests one Git status refresh for both. An older in-flight
+  scan still requires a follow-up, as does a later watcher notification.
   Workspace changes discard deferred notifications from the previous root.
+  Staging and unstaging change the Git index. They refresh status and an
+  existing diff without listing directories or reloading history. The watcher
+  also recognizes index-only replacements in linked worktrees. A status
+  filter still invalidates search when its effective paths change. Mixed
+  batches retain worktree paths, and overflow triggers full reconciliation.
 - Inline Diff Peek owns source-line projection, the selected reviewed hunk
   and toolbar geometry. Independent contiguous changes are projected from
   the immutable original Git hunk; adjacent context does not set the write
@@ -241,6 +301,13 @@ inputs. A full quantitative FR-DP independence assessment is still open.
   applying it. Discard completion explicitly refreshes the affected preview.
   Navigation reuses the paginated overview jump, independent of Git writes.
   The UI does not start Git subprocesses during rendering or mouse movement.
+- Split Diff computes word marks from visible paired source lines before
+  viewport clipping. Marks only affect span styles. Hunk navigation, copy
+  ranges and index operations retain the same source mapping.
+- Diff Find reads an immutable snapshot of the paired code rows. Preview
+  replacement drops the pending search handle. Navigating a match uses the
+  same patch mapping as pointer selection and clears the hunk target for
+  rows outside the patch. Only an explicit Git command can write the index.
 
 ### Compile-time state ownership (third review)
 
@@ -286,6 +353,11 @@ an unchanged coupled matrix. The code changes supporting it are:
   offset determine result acceptance. Passive file-list changes do not open
   another document. The active document has a separate shallow watch target
   even when its directory is collapsed or excluded from the projection.
+- PreviewState owns the pending text page and validates its path and byte
+  offset. Replacing the document invalidates that page even if both values
+  match. App supplies viewport dimensions and schedules reads. Only a
+  successful page advances Find or overview jumps. Read errors stop those
+  jumps and leave the loaded text available for a later user-initiated retry.
 - Sidebar geometry/visibility no longer schedules Git reads. Watch events,
   explicit refresh/activity commands and bounded periodic status reconciliation
   own freshness. For known repositories the periodic check has a 15-second
@@ -328,6 +400,13 @@ list projection. Full input/layout independence and performance improvements
 must not be inferred solely from this extraction; runtime CPU/latency and
 cross-platform measurements remain outstanding.
 
+Activity Bar and sidebar heading controls share one set of painted targets.
+Hover, press and release resolve against that set, regardless of which pane
+paints first. Clicks in gaps between icons still use the full rail rectangle
+for focus routing. Frame start and desktop changes invalidate the previous hit
+regions together, including commit links and notification buttons. A desktop
+change retains the window bounds and queued notifications until repaint.
+
 ### Pointer ownership, SCM projection and preview presentation (sixth review)
 
 - Input routing has one typed handoff for Workspace, Find and Terminal. Modal
@@ -363,6 +442,19 @@ same-file refresh and viewport resize. This does not prove all FR-DP matrix
 entries. No end-to-end CPU, memory or input-latency improvement is claimed
 without a before/after benchmark. Formatted Markdown remains display-row
 based; exact byte preservation for arbitrary code edits is not guaranteed.
+
+### Terminal profile settings and the workspace editor
+
+Opening terminal profiles from Settings temporarily gives the configuration
+document keyboard focus. The editor owns this transition. It checks for busy
+operations before suspending the inline view and keeps even a clean, unpinned
+view so its Find query survives. Closing the configuration document uses
+the current preview selection and the normal direct-editor eligibility checks
+to resume editing. Settings needs no copy of the workspace buffer or cursor.
+
+`terminal_config_preserves_inline_document_and_find` checks the round trip.
+`smoke-settings-panel.py` opens the actual configuration from a short viewport
+and checks the preserved user option inside the editor.
 
 ## Regression gates
 
@@ -401,6 +493,16 @@ Relevant tests include:
 - `unrelated_file_and_diff_mode_reject_late_results`
 - `save_completion_owns_dirty_and_close_state_without_app`
 - `transfer_tracks_path_not_row_without_app`
+- `stage_refresh_keeps_the_file_selected_while_write_was_pending`
+- `parent_navigation_overrides_pending_stage_transfer`
+- `staging_menu_keeps_section_when_write_shifts_rows`
+- `graph_refresh_respects_navigation_after_show_history`
+- `late_history_load_leaves_files_preview_alone`
+- `graph_refresh_only_reloads_details_for_a_new_head`
+- `git_workflow_remote_filter_cancel_and_confirm_tracking`
+- `git_workflow_conflict_opens_recovery_and_abort_restores_branch`
+- `linked_worktree_operations_are_private_and_reject_cross_checkout`
+- `recovery_rejects_replaced_staged_content_with_same_status`
 - `stale_snapshot_retains_transfer_until_final_refresh`
 - `save_policy_is_independent_of_history_and_existing_diff`
 - `git_and_tool_refresh_policy_uses_only_relevant_inputs`
@@ -478,6 +580,17 @@ performance, legacy PTY, and cross-platform limitations remain.
 
 ### Agent lifecycle and grouping boundaries
 
+- Droid Group wake keeps input history in the runtime and styled placeholder
+  recognition in the wake pump. After ordinary input during startup or Idle,
+  recovery requires newer PTY output in the same scope, native Idle and a
+  verified placeholder. Resizing alone cannot authorize recovery. Bare prompts
+  still require a completed turn and the final enqueue checks both revisions.
+
+- Grok Group wake uses terminal cell styles and native completion to identify
+  the hidden-cursor placeholder described in [Group collaboration](group-collaboration.md).
+  Only the wake check normalizes the captured placeholder. Sidebar status,
+  generic input and permission handling remain independent of that recognition.
+
 - Group **Prune exited sessions** selects attached, ended members of the current workspace group through TerminalSessions. It preserves controllers, detached records and the group itself. App uses the same close path as Ctrl+Shift+W and Ctrl+F8 on the Agent desktop. For ended remote tabs, a missing runtime entry means cleanup already happened. A registered process must have an exit code before cleanup proceeds.
 
 - FR: resume a tracked conversation after an explicit report or decision without taking over unrelated terminals. DP: the task ledger owns report sequence, decision and reminder claim. The Unix host checks the original session, sampled terminal revision and input epoch at enqueue. Only tasks created with `--wake` couple these modules. The sidebar status never initiates input. The prompt recognizer can miss unfamiliar layouts and cannot guarantee that a native client accepted a queued turn. See [dispatch and recovery](forge-dispatch-state-machine.md#双向决策与唤醒).
@@ -499,6 +612,16 @@ performance, legacy PTY, and cross-platform limitations remain.
 - Workspace save failures persist independently of transient action feedback until a subsequent successful save. Under the workspace writer lease, identical serialized snapshots skip disk replacement. Snapshot generation and changed-file writes remain synchronous.
 
 - FR: relay a user-initiated external paste into exactly the selected Agent. DP: outer paste state owns its password, deadline, MIME, and correlated request id; the existing inner clipboard bridge owns the one-use Agent grant. Outer OSC response is a typed event, not ordinary keys. Remotode remains a transparent PTY transport; no file upload, shared clipboard store or new runtime service.
+
+  On Linux, a focused Ctrl+V with a verified image target can read PNG or JPEG
+  through the standard `wl-paste` interface when `timeout` is available. The
+  clipboard bridge owns MIME selection and the 4 MiB limit. It leaves one-use
+  offers untouched for children that handle their own paste. Native images,
+  file picks and OSC 5522 share the same target revalidation and private
+  attachment path. The runtime creates the attachment directory with mode
+  0700 regardless of the caller's default group permissions.
+
+  Group chat image paste. FR: give a same-node Agent a readable path for an image the user pastes into a Group draft. DP: `outer_clipboard::Owner::Group` carries the draft id (replaced on send), so a stale or switched Group cannot receive it; Group owners accept images only. `image_attachment::stage_shared` owns durable storage (0700 dir, 0600 file, 7 days, 64 files), deliberately not tied to the Codex private attachment lifecycle, so a Group message reference is not deleted with a PTY. New dependency: Group Ctrl+V now reads the native clipboard through `clipboard_bridge::Payload`. Remaining coupling: the path text is the only record; Group log and file retention are independent.
 
 
 ### Shared context
@@ -530,6 +653,23 @@ performance, legacy PTY, and cross-platform limitations remain.
 
 ### Group collaboration
 Details, CLI and evidence: [group-collaboration.md](group-collaboration.md).
+- FR: let a human consult Group members sequentially and keep discussion
+  separate from implementation. DP: the shared mention scanner identifies
+  explicit UI @all sends. The log owner tags these posts `coordinate`.
+  `group_space::coordination::Round` derives the current turn from frozen IDs,
+  exact response references and timestamps. Both the chat card and runtime
+  read that projection. The runtime rebuilds it under the committed log lock
+  before claiming a phase, independently of catchup and ordinary reminders.
+  A later human post invalidates pending turns. Timeouts advance the speaker
+  without granting consent. The same replay checks duplicate work descriptions
+  and explicit relative file claims across authors before offering work.
+  Resolution uses only log data, independent of filesystem state. Ordinary
+  mentions carry assignment guidance without joining a round.
+  Native Agents interpret intent and retain control
+  of their tools. A phase claim protects against duplicate input, not tool use.
+  Log changes and PTY delivery cannot be committed together. A user correction
+  can race an already validated notice. The UI projection is limited to loaded
+  messages. The runtime uses the log independently of pagination.
 - FR: let the user and Agents in one Group share durable text, discover each
   other and ask for help without a mandatory leader or another Group type.
   DP: one append-only `log.jsonl` in the existing Context directory, owned
@@ -555,6 +695,13 @@ Details, CLI and evidence: [group-collaboration.md](group-collaboration.md).
   Clicking a Group parks the terminal without closing it; `input_router`'s
   GroupChat owner (below modal precedence) routes keyboard, paste and cursor
   to that composer. Registry refresh cannot retarget a chat draft to a PTY.
+  History selection stores a message sequence and source byte range in that
+  chat. Visible row geometry maps pointer cells to graphemes. Copy reads the
+  log projection. Quote attaches the source sequence to the composer and
+  keeps the selected byte range local to its preview. A human Post validates
+  `re` in the same log under lock and retains explicit targeting. Changing
+  the quote ID invalidates a pending send key. Lines beginning with
+  `> ` are excluded from mention completion and delivery.
   Explicit addressed Send or Goal to all resolves current live member IDs;
   lookup errors retain the draft. An uncertain append retries the same
   immutable text/target snapshot and key rather than widening recipients.
@@ -579,7 +726,11 @@ Details, CLI and evidence: [group-collaboration.md](group-collaboration.md).
   DP: a versioned rules claim in the existing per-member wake checkpoint;
   native launch carriers configure it before persisting the binding, while
   first bindings of running Agents and unsupported native carriers use the existing safe
-  composer gate. Workspace snapshot replacement triggers rediscovery of
+  composer gate. Version 4 places fixed turn instructions and the executable
+  in that initial delivery. Subsequent reminders depend on this shared
+  protocol and reference the original post and declarations by log ID.
+  The context skill documents the protocol for recovery after context loss.
+  Workspace snapshot replacement triggers rediscovery of
   live bindings; ordinary notes still do not wake peers. Claim/unknown
   transport is not a receipt; the UI reports pending rather than read.
   A running unbound Agent can receive a first binding via explicit Move
@@ -670,6 +821,18 @@ Details, CLI and evidence: [group-collaboration.md](group-collaboration.md).
   `executable::tests`, `agent_name::tests::name_lock_is_exclusive_until_dropped`,
   and `agent_handoff::agent_naming_in_dispatch_reports_and_rename_preserves_task_ownership`.
 
+
+### Group coordination compatibility
+
+The runtime reports `group_coordination` while its wake pump runs. Older
+hosts can support direct reminders without implementing ordered turns.
+The chat checks the capability alongside live membership before freezing a
+new coordinated send. Missing support preserves the draft and allows named
+mentions. Retrying an ambiguous append retains its original key and targets.
+No automatic runtime restart may discard sessions. The card derives turn
+ownership from log replay and shows a reminder attempt only for a matching
+member, post sequence, timestamp and phase. A claim cannot establish that
+the terminal accepted input. The member snapshot can lag by one refresh.
 
 ### Group Goal delivery evidence
 

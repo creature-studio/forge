@@ -9,10 +9,20 @@ const { english = false } = Astro.props;
 
 const milestones = [
   [
+    "v0.8.0",
+    "2026-12-29",
+    "Group chat, independent agents and a better editing workflow",
+    "Group 群聊协作与编辑流程升级",
+    "One shared conversation with directed requests, references, bounded catchup and explicit goal evidence. Bring your own CLI; no permanent leader.",
+    "共享群聊、定向请求、消息引用、按需读历史和目标证据。沿用已有 CLI，无需固定负责人。",
+    "New editor search and replacement, refined Git workflows and image reference paste. Group automatic wake requires a compatible updated Unix runtime; inspect the matching GitHub release for available binaries.",
+    "新增编辑器搜索与替换、Git 操作改进以及图片引用粘贴。自动提醒需要兼容且更新的 Unix Runtime；安装包以 GitHub 实际发布为准。"
+  ],
+  [
     "v0.7.2",
     "2026-12-15",
-    "Current builds for all five release targets",
-    "五个平台构建齐备",
+    "macOS build fixes and file editing",
+    "macOS 构建修复与文件编辑",
     "Open a directory or a single file directly. In Git, nested paths remain readable in narrow panes; discard actions stay bound to the selected file.",
     "可以直接打开目录或单个文件。窄侧栏中的多层 Git 路径更易读，丢弃操作针对实际选中的文件。",
     "Fixes macOS Intel and Apple Silicon builds. The v0.7.1 work shipped in this release; v0.7.1 has no public release download.",
@@ -262,7 +272,7 @@ const entries = [...milestones, ...archive];
     </div>
     <a class="btn btn-primary" href="https://github.com/creature-studio/forge/releases/latest">
       <Download size={16} strokeWidth={2.2} aria-hidden="true" />
-      <span>{english ? `Download ${FORGE_TAG}` : `下载最新 ${FORGE_TAG}`}</span>
+      <span>{english ? 'Download published release' : '下载已发布版本'}</span>
     </a>
   </header>
 
@@ -279,7 +289,7 @@ const entries = [...milestones, ...archive];
         <div class="release-meta">
           <div class="release-tag">
             <span>{entry.tag}</span>
-            {entry.tag === FORGE_TAG && <span class="release-latest-badge">{english ? 'Latest' : '最新'}</span>}
+            {entry.tag === FORGE_TAG && <span class="release-latest-badge">{english ? 'Current source' : '当前源码'}</span>}
           </div>
           <span class="release-date">{entry.date}</span>
           <a class="release-gh-link" href={entry.url}>

@@ -52,11 +52,37 @@ Files 右键文件或文件夹提供 New file / New folder / Rename / Copy / Mov
 | 10. Commit 历史 | `Alt+L` 展示仓库提交；Enter 查看作者、时间、说明和文件清单，再 Enter 查看该文件 Diff。Space / `D` 对比两个提交；`[/]` 翻页。 |
 | 11. 分支管理 | `Alt+B` → Enter 切换，`A` 创建，`r` 重命名，`X` 删除，`D` 与 HEAD 对比。删除使用 `branch -d`，Git 会拒绝未合并和正在使用的分支。 |
 | 12. Stash | `Alt+Z` → `A` 保存（含未跟踪文件），Enter 查看 Diff，`a` 应用并保留 Stash，`X` 删除。应用/删除前确认。用对象 ID 固定目标，避免列表变化后误删其他 Stash。 |
-| 13. 冲突解决 | `Ctrl+K` → Conflicts。Enter 预览，弹窗内 `e` 打开外部编辑器手动合并，`o/t` 选择 ours/theirs 后暂存，`s` 将手动合并标为已解决。覆盖和标记前确认，最终结果由用户审阅。 |
+| 13. 冲突解决 | `Ctrl+K` → Conflicts，按 `V` 对照索引中的 Base → Ours 和 Base → Theirs，双方新增时直接比较两侧。按 Enter 编辑工作文件，`Alt+↑/↓` 切换冲突块，`Alt+1/2/3` 选当前、传入或两者，`Alt+4` 恢复 diff3/zdiff3 块内的祖先内容。保存后回列表按 `s` 确认暂存。列表中的 `o/t` 会在确认后整文件替换并暂存。 |
 | 14. Amend / Cherry-pick / Revert | `Ctrl+K` → Amend 输入新提交说明，确认后将全部暂存改动纳入并改写 HEAD；历史列表 `C/R` 选择提交后确认。命令面板提供 Cherry-pick / Revert 的 Continue / Abort 及 Abort merge。 |
 | 15. 远程同步 | 状态栏显示本地分支与上游 ahead/behind；`Alt+S` 展示状态、FETCH_HEAD 更新时间及本次会话 Fetch / Pull / Push 结果，弹窗内 `F` Fetch、`p/P` Pull / Push。Pull 使用 `--ff-only`，分叉或远程错误保留详细输出。 |
 | 16. Worktree 管理 | `Alt+W` 列表中 Enter 切换当前工作区，`A` 输入路径创建 Worktree（Git 默认按目录名创建分支），`X` 确认删除。当前 Worktree 需先切走；Git 拒绝删除脏或锁定的 Worktree。 |
 | 17. 侧栏提交历史 | Git 侧栏底部的 HISTORY 手风琴：`Alt+G` 切到 Git 并展开、选中最新提交；Enter 在 HISTORY 上折叠/展开整段，在提交上列出改动文件（按目录分组），在文件上把该提交的 Diff 载入右侧预览（只读）；`←` 折叠或跳到父行。lane 图覆盖全部 ref（HEAD、本地分支、远程分支、标签）并显示分支/标签徽标，`Ctrl+R` 重新加载。历史 Diff 不会进入暂存区。数据由 gix 的结构化 rev walk 读取，不解析 `git log --graph` 文本。 |
+
+### 分支整合、操作恢复和改动汇总
+
+| 入口 | 操作 |
+| --- | --- |
+| Commit history 或 File history → `/` | 普通文字按连续短语查找提交标题和正文。可组合 `author:`、`sha:`、`since:`、`until:`、`path:`。Enter 应用，`[` 和 `]` 翻页，打开详情后 Esc 返回原结果。再次按 `/` 并清空提交即可恢复初始范围。 |
+| `Ctrl+K` → Commit history → `I` | 从选中提交到 HEAD 做交互式 Rebase。按时间从旧到新排列，`J/K` 下移或上移，`p` 保留，`d` 丢弃，`f` 合入前一条并保留前一条说明，`s` 合入并组合说明。Enter 审阅，再按 Enter 执行。确认时 Esc 返回草稿。 |
+| `Alt+B` → `I` | 比较当前分支和选中的本地分支。查看各自独有的提交数、最近 40 条独有提交，以及双方相对共同祖先的文件统计。已有的 `D` 仍显示两个分支端点间的补丁。 |
+| `Alt+B` → `R` | 输入名称过滤远程跟踪分支，Enter 打开比较。可创建并切换到同名本地跟踪分支，或设置当前分支的上游。已有同名本地分支时，先切换到它，再设置上游。 |
+| `Alt+S` → `F`，然后 `I` | 先 Fetch 更新远程跟踪引用，再比较当前分支与上游。比较本身不访问网络。Pull 保持仅快进。 |
+| `Alt+S` → `O` 或 `Ctrl+K` → Git operations | 检查当前 Worktree 的 Merge、Rebase、Cherry-pick 或 Revert。按 `C` 打开冲突列表，处理并暂存后重新打开操作面板，选择 Continue、Abort 或适用时的 Skip。 |
+| `Ctrl+K` → Git Reflog | 最近 200 条 HEAD 记录，Enter 对比选定提交与 HEAD，创建指向选定提交的恢复分支或重置当前分支。 |
+| `Ctrl+K` → Undo last commit | 目标是 HEAD 的第一个父提交。首个提交没有父提交。建议先选 Create 创建指向当前 HEAD 的备份分支，再重新打开面板执行重置。 |
+| `Ctrl+K` → Git change summary | 选中文件或文件夹后查看该范围的已暂存、未暂存统计与未跟踪文件列表。无路径时查看仓库。不会切换文件或改动暂存区。 |
+
+在比较面板中选择操作，按 Enter 查看确认，再按 Enter 执行。Esc 返回。Ctrl+PgUp/PgDn 滚动详情。
+
+例如 `author:"Li Ming" since:2026-01-01 until:2026-02-28 path:"src/new file.rs" fix login`。作者名或邮箱、提交说明均忽略大小写，日期按本地提交时间计算，包含起止当日。哈希前缀至少 4 位。路径相对仓库根目录，按字面匹配，覆盖原有文件范围。搜索遍历 HEAD 可达的历史，单文件跟随 Git 识别的重命名。每页 200 条，罕见关键词可能需要扫描完整历史。
+
+交互式 Rebase 限当前分支最近 50 条中的线性区间，不含根提交或合并提交。请先提交或储藏改动和未跟踪文件。执行前自动保留指向原 HEAD 的 `recovery/rebase-<短哈希>` 分支，遇到冲突可从 Git operations 继续或中止。改写已发布提交可能造成分叉，不自动推送。
+目标包含新提交且双方有共同祖先时，可选择 Merge、Squash 或 Rebase。可快进时另有 Fast-forward only。
+先提交或储藏已跟踪的改动。Squash 只准备暂存区，需要手动提交，发生冲突时没有 `merge --abort`。
+Rebase 可能改变提交 ID、展平合并提交。不要改写他人依赖的已发布历史。新入口不会自动推送。
+
+Soft reset 保留暂存区与工作区。Mixed reset 用目标提交替换暂存区，保留磁盘文件，可能丢失只存在于暂存区的编辑。
+Reflog 无法恢复未提交的编辑。Abort 和 Skip 可能丢弃冲突解决结果。执行前会重新检查工作树、分支、HEAD、暂存差异和操作步骤，分支整合还会检查目标引用。外部 Git 进程仍可能在检查后修改仓库。
 
 ### 工作区路径选择
 
@@ -99,6 +125,12 @@ Files 右键文件或文件夹提供 New file / New folder / Rename / Copy / Mov
 
 `Alt+Z` 进入 Stash 列表；`j/k` 或方向键选择，`Enter` 打开只读 Diff，`PgUp/PgDn` 翻页，`Esc` 返回列表。`A` 输入备注并保存（包括 untracked，不包括 ignored）；`a` 应用且保留记录；`X` 删除。保存、应用和删除需要确认；`Esc` 从确认框返回 Stash 列表或消息输入框，不改变 Git 数据。即使列表为空，`A` 也可使用。底层以 Stash 对象 ID 引用选中项，删除时重新解析当前 reflog 序号。真实终端键盘回归见 scripts/smoke-stash-keyboard.py。
 
+
+### Git 双栏 Diff
+
+聚焦右侧双栏 Diff 后按 `Ctrl+F`，可搜索已加载的左右两侧代码，包括删除行。相同上下文只计一次，支持大小写、全词和正则匹配，最多保留 20,000 条结果。`Enter` / `Shift+Enter` 循环跳转，`Esc` 关闭。命中补丁内的行会选中对应 Hunk，命中补丁外的上下文会取消 Hunk 选择。切换或刷新 Diff 时清空搜索。`Ctrl+Shift+F` 仍搜索整个工作区。
+
+左右配对的删除行和新增行会用粗体下划线标出改动的词、标点和空白。横向滚动保留标记，复制、暂存和丢弃仍使用原有范围。任一侧超过 4096 字节时只显示整行底色。去掉相同首尾后，若词序列比较表超过 8192 个单元，则整段标记中间的差异。
 
 ### Git Diff → Agent
 

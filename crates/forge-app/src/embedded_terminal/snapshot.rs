@@ -7,6 +7,7 @@
 //! and comparing every cell. Rows whose stamp is unchanged keep their cells;
 //! rows that merely moved (scroll, IL/DL, scrollback viewing) are moved, not
 //! copied; only genuinely new content is cloned out of the parser.
+use super::inline_images::VisibleInlineImage;
 use vt100::{Cell, Screen, VisibleRow};
 
 #[derive(Default)]
@@ -39,6 +40,7 @@ pub(super) struct RenderSnapshot {
     #[cfg(all(test, unix))]
     pub(super) refresh: Refresh,
     pub(super) colors: forge_runtime::terminal_colors::TerminalColors,
+    pub(super) inline_images: Vec<VisibleInlineImage>,
 }
 
 impl RenderSnapshot {
@@ -68,6 +70,7 @@ impl RenderSnapshot {
             #[cfg(all(test, unix))]
             refresh: rows.1,
             colors: meta.colors,
+            inline_images: meta.inline_images,
         }
     }
 
@@ -99,6 +102,7 @@ impl RenderSnapshot {
             #[cfg(all(test, unix))]
             refresh: Refresh::default(),
             colors: previous.map(|s| s.colors.clone()).unwrap_or_default(),
+            inline_images: Vec::new(),
         }
     }
 }
@@ -112,6 +116,7 @@ pub(super) struct Meta {
     pub scrolled_back: bool,
     pub first_row: i64,
     pub colors: forge_runtime::terminal_colors::TerminalColors,
+    pub inline_images: Vec<VisibleInlineImage>,
 }
 
 fn fill(row: &mut SnapshotRow, view: Option<VisibleRow<'_>>, width: u16) {
@@ -617,6 +622,7 @@ mod tests {
                 scrolled_back: false,
                 first_row: 7,
                 colors: Default::default(),
+                inline_images: Vec::new(),
             },
         );
         let grown = RenderSnapshot::resized_hold(Some(&snapshot), (6, 4));

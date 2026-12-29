@@ -143,7 +143,10 @@ impl App {
     }
 
     pub(super) fn select_agent_session(&mut self) {
-        if self.active_group_chat().is_some() { self.park_group_chat_terminal(); return; }
+        if self.active_group_chat().is_some() {
+            self.park_group_chat_terminal();
+            return;
+        }
         let root = terminal_sessions::TerminalSessions::root_key(self.files.root());
         let ids = self.agent_session_ids();
         let current = self
@@ -256,30 +259,18 @@ impl App {
         }
         if self.editing.in_preview {
             self.remember_workspace_tab();
-            self.park_inline_editor();
+            // Switching desktops hides the current document without navigating away.
+            self.suspend_inline_editor(true);
         }
         self.close_group_chat();
         self.cancel_pointer_capture();
         self.cancel_tab_drag();
-        let window = self.layout_state.geometry.window;
-        self.layout_state.geometry = PaneLayout {
-            window,
-            ..Default::default()
-        };
-        self.terminal_tab_bar = ratatui::layout::Rect::default();
-        self.terminal_tab_hits.clear();
-        self.workspace_tab_hits.clear();
-        self.desktop_hits.clear();
-        self.menu_hits.clear();
-        self.agent_hits.clear();
-        self.desktop.agent_list_area = ratatui::layout::Rect::default();
+        self.reset_rendered_hits(self.layout_state.geometry.window);
         self.desktop.agent_list_offset = 0;
         self.desktop.agent_list_max_offset = 0;
         self.desktop.agent_reveal_selection = true;
         self.desktop.agent_badges.clear();
         self.desktop.agent_titles.clear();
-        self.activity_hits.clear();
-        self.tab_interaction.clear_rendered();
         if desktop == Desktop::Agent {
             self.desktop.files = Some(FilesPresentation {
                 focus: self.session.focus,

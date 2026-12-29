@@ -12,6 +12,8 @@
 //! human author is a reserved identity, not a runtime session.
 use anyhow::{bail, ensure, Context, Result};
 use serde::{Deserialize, Serialize};
+pub mod coordination;
+pub(crate) mod mentions;
 use std::{
     collections::HashSet,
     fs::{self, File, OpenOptions},
@@ -91,6 +93,10 @@ impl Entry {
     pub fn is_user_goal(&self) -> bool {
         self.is_user_message() && self.tag.as_deref() == Some("goal")
     }
+
+    pub fn is_broadcast(&self) -> bool {
+        self.is_user_message() && self.tag.as_deref() == Some("coordinate")
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -135,6 +141,8 @@ struct StoredCursor {
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct WakeState {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub coordination: Option<coordination::Claim>,
     /// Highest sequence for which a reminder was attempted. Never resent.
     pub claimed: u64,
     pub sent_ms: Vec<u64>,
@@ -149,9 +157,17 @@ pub struct WakeState {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum GoalWakeStatus {
-    Settling, NativeWorking, NativeBlocked, NativeError, NativeCleared,
-    CursorHidden, ComposerUnverified, ObservationUnavailable, Suppressed,
-    AttemptUnknown, Queued,
+    Settling,
+    NativeWorking,
+    NativeBlocked,
+    NativeError,
+    NativeCleared,
+    CursorHidden,
+    ComposerUnverified,
+    ObservationUnavailable,
+    Suppressed,
+    AttemptUnknown,
+    Queued,
 }
 impl GoalWakeStatus {
     fn is_attempt(self) -> bool {
@@ -484,13 +500,31 @@ impl Space {
         goal: bool,
         key: Option<String>,
     ) -> Result<Appended> {
+        self.append_user_post(text, targets, goal, key, None)
+    }
+
+    /// A quote links to a post in this context without deriving recipients.
+    pub(crate) fn append_user_post(
+        &self,
+        text: String,
+        targets: Vec<Target>,
+        goal: bool,
+        key: Option<String>,
+        quote: Option<u64>,
+    ) -> Result<Appended> {
         let draft = Draft {
             from: USER_AUTHOR.into(),
             name: "User".into(),
             kind: Kind::Post,
             to: targets,
-            re: None,
-            tag: goal.then(|| "goal".into()),
+            re: quote,
+            tag: if goal {
+                Some("goal".into())
+            } else if mentions::mentions_all(&text) {
+                Some("coordinate".into())
+            } else {
+                None
+            },
             refs: vec![],
             key,
             text,
@@ -511,7 +545,7 @@ impl Space {
         );
         self.repair_torn_tail(len)?;
         // Explicit retry keys remain valid even after a large amount of chatter.
-        let needs_full = draft.kind != Kind::Post || draft.key.is_some();
+        let needs_full = draft.kind != Kind::Post || draft.key.is_some() || draft.re.is_some();
         let window = if needs_full {
             self.all()?
         } else {
@@ -521,11 +555,15 @@ impl Space {
         // before idempotency. Repeating only the original sender's address
         // when answering a directed message is the same reply, not a new
         // directed request. Other explicit addresses remain a new message.
-        let parent = draft.re.map(|re| {
-            window.iter().find(|e| e.seq == re).with_context(|| {
+        let parent =
+            draft
+                .re
+                .map(|re| {
+                    window.iter().find(|e| e.seq == re).with_context(|| {
                 format!("no entry #{re} in this Group. Run 'forge group log' to see entry numbers")
             })
-        }).transpose()?;
+                })
+                .transpose()?;
         if draft.kind == Kind::Ask
             && draft.to.len() == 1
             && parent.is_some_and(|p| {
@@ -635,7 +673,12 @@ impl Space {
 
     /// The optional identity comes only from an explicitly fetched, addressed
     /// Goal in the flushed catchup output. It does not change cursor semantics.
-    pub fn store_cursor_with_goal(&self, session: &str, cursor: Cursor, fetched: Option<GoalIdentity>) -> Result<()> {
+    pub fn store_cursor_with_goal(
+        &self,
+        session: &str,
+        cursor: Cursor,
+        fetched: Option<GoalIdentity>,
+    ) -> Result<()> {
         let path = self.cursor_path(session)?;
         let _lock = self.lock()?;
         ensure!(self.checkpoint_matches(cursor)?, "Group log no longer matches the requested read position; use 'forge group log' or start a fresh session");
@@ -652,7 +695,13 @@ impl Space {
                 return Ok(());
             }
         }
-        write_json(&path, &StoredCursor { cursor, fetched_goal })
+        write_json(
+            &path,
+            &StoredCursor {
+                cursor,
+                fetched_goal,
+            },
+        )
     }
 
     fn wake_path(&self, session: &str) -> Result<PathBuf> {
@@ -673,26 +722,42 @@ impl Space {
     }
     pub fn goal_wake_observation(&self, session: &str) -> Result<Option<GoalWakeObservation>> {
         ensure!(valid_session(session), "invalid session ID");
-        Ok(read_json::<GoalWakeMap>(&self.goal_wake_path())?.and_then(|map| {
-            map.members.get(session).map(|item| GoalWakeObservation {
-                seq: map.goal.seq, at: map.goal.at, status: item.status,
-            })
-        }))
+        Ok(
+            read_json::<GoalWakeMap>(&self.goal_wake_path())?.and_then(|map| {
+                map.members.get(session).map(|item| GoalWakeObservation {
+                    seq: map.goal.seq,
+                    at: map.goal.at,
+                    status: item.status,
+                })
+            }),
+        )
     }
     pub fn observe_goal_wake(&self, session: &str, observation: GoalWakeObservation) -> Result<()> {
         ensure!(valid_session(session), "invalid session ID");
         let path = self.goal_wake_path();
-        let goal = GoalIdentity { seq: observation.seq, at: observation.at };
+        let goal = GoalIdentity {
+            seq: observation.seq,
+            at: observation.at,
+        };
         let mut map = read_json::<GoalWakeMap>(&path)?.unwrap_or_else(|| GoalWakeMap {
-            goal, members: Default::default(),
+            goal,
+            members: Default::default(),
         });
         if map.goal != goal {
             // Different Goal or archived log. Do not let an older pending
             // recipient overwrite the latest observed Goal.
-            if map.goal.seq > goal.seq && (map.goal.at >= goal.at || self.get(map.goal.seq)?.is_some_and(|e| e.is_user_goal() && e.at == map.goal.at)) {
+            if map.goal.seq > goal.seq
+                && (map.goal.at >= goal.at
+                    || self
+                        .get(map.goal.seq)?
+                        .is_some_and(|e| e.is_user_goal() && e.at == map.goal.at))
+            {
                 return Ok(());
             }
-            map = GoalWakeMap { goal, members: Default::default() };
+            map = GoalWakeMap {
+                goal,
+                members: Default::default(),
+            };
         }
         let now = now_ms();
         if let Some(old) = map.members.get(session) {
@@ -701,21 +766,30 @@ impl Space {
             }
             // Only transient readiness reasons are throttled. Queue outcomes
             // (including rollback from an unknown attempt) remain immediate.
-            if !observation.status.is_attempt() && !old.status.is_attempt()
-                && now.saturating_sub(old.written_ms) < 500 {
+            if !observation.status.is_attempt()
+                && !old.status.is_attempt()
+                && now.saturating_sub(old.written_ms) < 500
+            {
                 return Ok(());
             }
         } else if map.members.len() >= 64 {
             return Ok(());
         }
-        map.members.insert(session.to_owned(), GoalWakeItem {
-            status: observation.status, written_ms: now,
-        });
+        map.members.insert(
+            session.to_owned(),
+            GoalWakeItem {
+                status: observation.status,
+                written_ms: now,
+            },
+        );
         write_json(&path, &map)
     }
     pub fn goal_fetched(&self, session: &str, goal: GoalIdentity) -> Result<bool> {
-        let Some(record) = read_json::<StoredCursor>(&self.cursor_path(session)?)? else { return Ok(false) };
-        Ok(record.fetched_goal == Some(goal) && record.cursor.seq >= goal.seq
+        let Some(record) = read_json::<StoredCursor>(&self.cursor_path(session)?)? else {
+            return Ok(false);
+        };
+        Ok(record.fetched_goal == Some(goal)
+            && record.cursor.seq >= goal.seq
             && self.checkpoint_matches(record.cursor)?)
     }
 
@@ -724,7 +798,7 @@ impl Space {
         Ok(self
             .after_seq(claimed)?
             .into_iter()
-            .filter(|e| e.wake && e.to.iter().any(|t| t.id == target))
+            .filter(|e| e.wake && !e.is_broadcast() && e.to.iter().any(|t| t.id == target))
             .collect())
     }
 }
@@ -766,7 +840,6 @@ fn validate(d: &Draft, user: bool) -> Result<()> {
     }
     match d.kind {
         Kind::Post if user => {
-            ensure!(d.re.is_none(), "user post cannot be a reply");
             ensure!(d.to.len() <= MAX_USER_TARGETS, "too many Group recipients");
             let mut ids = std::collections::BTreeSet::new();
             for target in &d.to {
@@ -824,12 +897,7 @@ fn find_duplicate<'a>(window: &'a [Entry], d: &Draft, now: u64) -> Result<Option
 }
 
 fn same_content(e: &Entry, d: &Draft) -> bool {
-    if e.kind != d.kind
-        || e.re != d.re
-        || e.text != d.text
-        || e.tag != d.tag
-        || e.refs != d.refs
-    {
+    if e.kind != d.kind || e.re != d.re || e.text != d.text || e.tag != d.tag || e.refs != d.refs {
         return false;
     }
     if e.kind == Kind::Reply {
@@ -858,7 +926,8 @@ pub fn open_asks(entries: &[Entry]) -> Vec<OpenAsk<'_>> {
         .filter(|r| r.kind == Kind::Reply)
         .flat_map(|r| {
             r.re.into_iter().flat_map(move |re| {
-                r.to.iter().map(move |t| (re, r.from.as_str(), t.id.as_str()))
+                r.to.iter()
+                    .map(move |t| (re, r.from.as_str(), t.id.as_str()))
             })
         })
         .collect();
@@ -869,9 +938,7 @@ pub fn open_asks(entries: &[Entry]) -> Vec<OpenAsk<'_>> {
             let waiting: Vec<_> = ask
                 .to
                 .iter()
-                .filter(|t| {
-                    !answers.contains(&(ask.seq, t.id.as_str(), ask.from.as_str()))
-                })
+                .filter(|t| !answers.contains(&(ask.seq, t.id.as_str(), ask.from.as_str())))
                 .collect();
             (!waiting.is_empty()).then_some(OpenAsk { ask, waiting })
         })

@@ -344,7 +344,9 @@ impl App {
             if let TabKey::Terminal(id) = from {
                 let root = terminal_sessions::TerminalSessions::root_key(self.files.root());
                 if let Some(
-                    desktop::AgentAction::Group(gid) | desktop::AgentAction::ToggleGroup(gid) | desktop::AgentAction::Menu(gid, true),
+                    desktop::AgentAction::Group(gid)
+                    | desktop::AgentAction::ToggleGroup(gid)
+                    | desktop::AgentAction::Menu(gid, true),
                 ) = self.agent_hits.action_at(column, row)
                 {
                     if let Some(name) = self.terminals.group(&root, gid).map(|g| g.name.clone()) {
@@ -541,7 +543,9 @@ impl App {
                         .into_owned()
                 };
                 let label = match &tab.content {
-                    workspace_tabs::TabContent::File(_) if self.editor_path_dirty(path) => format!("{label} •"),
+                    workspace_tabs::TabContent::File(_) if self.editor_path_dirty(path) => {
+                        format!("{label} •")
+                    }
                     workspace_tabs::TabContent::File(_) => label,
                     workspace_tabs::TabContent::WorkingDiff { side, .. } => format!(
                         "{} · {label}",

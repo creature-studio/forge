@@ -191,6 +191,7 @@ fn restore_parser(
         program_status: info.program_status,
         clipboard: Default::default(),
         colors: info.colors.clone(),
+        inline_images: Default::default(),
     };
     let parser = vt100::Parser::import_snapshot(bytes, callbacks)?;
     let mut tab = title
@@ -213,6 +214,8 @@ fn mark_disconnected(
     }
 }
 
+// Pass through the existing persistent-terminal launch boundary without bundling unrelated fields.
+#[allow(clippy::too_many_arguments)]
 pub(super) fn start(
     cwd: &Path,
     width: u16,
@@ -534,6 +537,12 @@ fn attach_at(
                             for len in packet.chunks {
                                 let end = offset + len as usize;
                                 commit = sync.gate.accept(&bytes[offset..end]);
+                                if bytes[offset..end].windows(4).any(|w| w == b"\x1b[2J") {
+                                    let alt = parser.screen().alternate_screen();
+                                    if let Ok(mut imgs) = parser.callbacks().inline_images.lock() {
+                                        imgs.clear_screen(alt);
+                                    }
+                                }
                                 protocol.output(&mut parser, owner, &bytes[offset..end]);
                                 if read_trace.is_some() {
                                     raw_chunks.push((offset, end));

@@ -436,3 +436,68 @@ async fn clicked_blame_line_survives_focus_ruler_redraw() {
         "Blame must appear alongside the clicked source line as well as below: {rendered}"
     );
 }
+
+#[tokio::test]
+async fn editor_mode_renders_inline_blame_for_cursor_line() {
+    let (dir, path) = fixture();
+    let mut app = create_workspace_at(ColorMode::Ansi16, dir.path().to_path_buf());
+    app.config.git.blame.enabled = true;
+    app.config.git.blame.show_inline = true;
+    app.open_text_editor(path.clone(), 2);
+    tokio::time::timeout(Duration::from_secs(6), async {
+        while app.editing.view.is_none() {
+            app.poll_editor();
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(app.blame_path().as_deref(), Some(path.as_path()));
+    app.tick_blame();
+    tokio::time::timeout(Duration::from_secs(6), async {
+        while app.blame.pending.is_some() {
+            app.poll_blame();
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .unwrap();
+    // Wide terminal: full blame fits inline without duplicating a bottom strip.
+    let backend = ratatui::backend::TestBackend::new(100, 14);
+    let mut terminal = ratatui::Terminal::new(backend).unwrap();
+    terminal
+        .draw(|f| super::super::editor::draw_editor(f, f.area(), &mut app, Palette::default()))
+        .unwrap();
+    let rendered: String = terminal
+        .backend()
+        .buffer()
+        .content()
+        .iter()
+        .map(|cell| cell.symbol())
+        .collect();
+    assert!(
+        rendered.contains("Blame Test"),
+        "editor inline blame missing: {rendered}"
+    );
+    assert!(
+        !rendered.contains("L2  Blame Test"),
+        "editor should not duplicate bottom strip when full blame fits inline: {rendered}"
+    );
+    // Narrow terminal: falls back to bottom strip so full attribution stays readable.
+    let narrow = ratatui::backend::TestBackend::new(36, 14);
+    let mut narrow_term = ratatui::Terminal::new(narrow).unwrap();
+    narrow_term
+        .draw(|f| super::super::editor::draw_editor(f, f.area(), &mut app, Palette::default()))
+        .unwrap();
+    let narrow_rendered: String = narrow_term
+        .backend()
+        .buffer()
+        .content()
+        .iter()
+        .map(|cell| cell.symbol())
+        .collect();
+    assert!(
+        narrow_rendered.contains("L2  Blame Test"),
+        "editor narrow fallback blame strip missing: {narrow_rendered}"
+    );
+}

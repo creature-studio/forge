@@ -67,6 +67,7 @@ Tab: switch focus between the list and preview.
 Alt+A: stage only the current unstaged hunk (change block).
 Alt+U: unstage only the current staged hunk.
 n / Alt+N: next / previous hunk. j/k: scroll.
+Ctrl+F: find in both columns. Enter / Shift+Enter: next / previous match.
 No editable hunks: Tab back to the list for whole-file actions.
 \nFolders and group headings
 Enter or Space: expand/collapse a folder. h or Left: parent.
@@ -162,8 +163,13 @@ Enter: commit details, then an affected file's diff. [/] pages through history.
 Space: pin a history version. D: compare pinned version to selected version.
 C/R in history: Cherry-pick/Revert with confirmation. Amend is in Commands.
 B: branches. Enter switch, A create, r rename, X delete, D compare to HEAD.
+In Branches, I compares for merge, squash or rebase. R filters remote branches.
+Commands → Git change summary shows staged, unstaged and untracked paths.
+Commands → Git Reflog / Undo last commit: create a recovery branch or reset.
+Commands → Git operations: inspect, continue, skip or abort. C opens conflicts.
 Z: stashes. Enter diff, A save, a apply, X drop. Save includes untracked files.
 S: ahead/behind and remote results. F fetch, p pull --ff-only, P push.
+In Sync, I compares the upstream. O opens Git operations.
 W: worktrees. Enter switch workspace, A create, X remove clean worktree.
 Commands → Conflicts: Enter/e opens the merge editor. Alt+Up/Down navigate blocks; Alt+1/2/3 accept current/incoming/both. o/t resolves entire files; s marks resolved after saving.
 Commands also includes continue/abort for cherry-pick and revert, and abort merge.

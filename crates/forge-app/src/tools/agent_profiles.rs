@@ -40,7 +40,8 @@ fn leader_arguments_are_opt_in_and_never_reach_workers() {
     assert_eq!(launch.args[1], "--system");
     assert!(launch.args[2].contains("skill show orchestrator"));
     assert!(!launch.args[2].contains("FORGE_BIN"));
-    let worker = crate::session_ops::create_launch(&config, id, &root, "parent", None, None, false).unwrap();
+    let worker =
+        crate::session_ops::create_launch(&config, id, &root, "parent", None, None, false).unwrap();
     assert_eq!(worker.args, ["-i"]);
 }
 

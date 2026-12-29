@@ -36,10 +36,7 @@ pub enum SessionCommand {
         parent: Option<String>,
     },
     /// Rename a live Forge Agent session.
-    Rename {
-        id: String,
-        name: String,
-    },
+    Rename { id: String, name: String },
     /// Read the current visible terminal screen.
     Capture {
         id: String,
@@ -98,6 +95,7 @@ pub enum SessionCommand {
 mod local {
     use super::*;
     use anyhow::{bail, ensure, Context, Result};
+    use forge_app::session_ops::valid_session_id;
     use forge_runtime::{
         launcher::Endpoint,
         unix::{Request, Response},
@@ -163,14 +161,6 @@ mod local {
             .unwrap_or_default()
             .as_millis()
             .min(u64::MAX as u128) as u64
-    }
-
-    fn valid_id(id: &str) -> bool {
-        !id.is_empty()
-            && id.len() <= 128
-            && id
-                .bytes()
-                .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
     }
 
     fn provider_for_profile(profile: Option<&str>) -> Option<Provider> {
@@ -260,7 +250,7 @@ mod local {
         // or process-wide session identifiers.
         Ok(payload["id"]
             .as_str()
-            .filter(|id| valid_id(id))
+            .filter(|id| valid_session_id(id))
             .map(str::to_owned))
     }
 
@@ -323,7 +313,7 @@ mod local {
                 }
                 value["sessionId"]
                     .as_str()
-                    .filter(|id| valid_id(id))
+                    .filter(|id| valid_session_id(id))
                     .map(str::to_owned)
             }
         }
@@ -565,7 +555,7 @@ mod local {
     }
 
     fn evidence_path(runtime: &Path, id: &str) -> Result<PathBuf> {
-        ensure!(valid_id(id), "invalid Forge session ID");
+        ensure!(valid_session_id(id), "invalid Forge session ID");
         let dir = runtime.join("native-session-evidence");
         match fs::DirBuilder::new().mode(0o700).create(&dir) {
             Ok(()) => (),
@@ -647,9 +637,11 @@ mod local {
             }) => vec![anchor.id.as_str(), controller.as_str(), parent.as_str()],
             _ => vec![anchor.id.as_str()],
         };
-        let bound = chain
-            .into_iter()
-            .find_map(|id| forge_app::group_context::bound_group(&root, id).ok().flatten());
+        let bound = chain.into_iter().find_map(|id| {
+            forge_app::group_context::bound_group(&root, id)
+                .ok()
+                .flatten()
+        });
         let live = |s: &SessionInfo| s.is_agent && s.pid.is_some() && s.exit_code.is_none();
         if let Some((_, members)) = bound {
             let mut member_ids = BTreeSet::new();
@@ -1109,10 +1101,8 @@ mod local {
                 } else {
                     send().map(|_| None)
                 };
-                if !attempted.get() {
-                    if send().is_err() {
-                        bail!("input outcome uncertain; inspect terminal before retrying");
-                    }
+                if !attempted.get() && send().is_err() {
+                    bail!("input outcome uncertain; inspect terminal before retrying");
                 }
                 if !accepted.get() {
                     bail!("input outcome uncertain; inspect terminal before retrying");

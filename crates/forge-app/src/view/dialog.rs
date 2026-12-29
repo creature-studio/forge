@@ -40,6 +40,16 @@ impl DialogSize {
             ),
             PanelKind::Git(
                 forge_git::GitQuery::History(_)
+                | forge_git::GitQuery::SearchHistory(_)
+                | forge_git::GitQuery::Integration(_)
+                | forge_git::GitQuery::InteractiveRebase(_)
+                | forge_git::GitQuery::Operations
+                | forge_git::GitQuery::Summary(_)
+                | forge_git::GitQuery::ConflictReview(_)
+                | forge_git::GitQuery::RemoteBranches
+                | forge_git::GitQuery::Reflog
+                | forge_git::GitQuery::Recover(_)
+                | forge_git::GitQuery::UndoCommit
                 | forge_git::GitQuery::HistoryPage { .. }
                 | forge_git::GitQuery::Commit(_)
                 | forge_git::GitQuery::StashDiff(_),
@@ -125,7 +135,7 @@ mod tests {
     #[test]
     fn completed_result_uses_message_for_size_and_renders_like_native_form() {
         let mut panel = tools::Panel::new(tools::PanelKind::Text, "Completed");
-        panel.message = "Renamed to /home/fxh/tools/forge/wwww223".into();
+        panel.message = "Renamed to /home/user/tools/forge/wwww223".into();
         let size = DialogSize::tools(&panel, (118, 36));
         assert_eq!(size.height, 5);
         assert!(
@@ -149,7 +159,7 @@ mod tests {
         let screen: String = b.content().iter().map(|cell| cell.symbol()).collect();
         assert!(screen.contains("Completed"), "{screen}");
         assert!(
-            screen.contains("Renamed to /home/fxh/tools/forge/wwww223"),
+            screen.contains("Renamed to /home/user/tools/forge/wwww223"),
             "{screen}"
         );
         assert!(screen.contains("Esc close"), "{screen}");
@@ -398,6 +408,7 @@ impl FormMode {
                 ),
             ) => "Create",
             (Self::Prompt, tools::PanelKind::Prompt(PromptAction::OpenWorkspace)) => "Open",
+            (Self::Prompt, tools::PanelKind::Prompt(PromptAction::HistoryFilter(_))) => "Filter",
             (Self::Prompt, tools::PanelKind::Prompt(PromptAction::Copy(_))) => "Copy",
             (Self::Prompt, tools::PanelKind::Prompt(PromptAction::Move(_))) => "Move",
             (

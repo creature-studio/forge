@@ -3,12 +3,35 @@
 use anyhow::{bail, ensure, Context, Result};
 use std::{fs, path::Path};
 
-fn valid_id(id: &str) -> bool {
+/// Resolve the workspace for Agent and Group commands, including older sessions
+/// that only recorded a working directory.
+#[cfg(unix)]
+pub fn session_root(session: &forge_runtime::SessionInfo) -> Result<std::path::PathBuf> {
+    session
+        .workspace
+        .as_ref()
+        .unwrap_or(&session.cwd)
+        .canonicalize()
+        .context("workspace unavailable")
+}
+
+/// Identifier syntax shared by session lookup and parent selection.
+pub fn valid_session_id(id: &str) -> bool {
     !id.is_empty()
         && id.len() <= 128
         && id
             .bytes()
             .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+}
+
+#[test]
+fn session_id_accepts_only_bounded_ascii_components() {
+    assert!(valid_session_id("agent-A_09"));
+    assert!(valid_session_id(&"a".repeat(128)));
+    assert!(!valid_session_id(&"a".repeat(129)));
+    for invalid in ["", "a/b", "..", "a b", "中文"] {
+        assert!(!valid_session_id(invalid));
+    }
 }
 
 #[cfg(all(unix, test))]
@@ -89,7 +112,7 @@ pub fn create_launch(
     agent_name_custom: bool,
 ) -> Result<forge_runtime::Launch> {
     use crate::embedded_terminal::shell;
-    ensure!(valid_id(parent), "invalid parent session");
+    ensure!(valid_session_id(parent), "invalid parent session");
     let mut profiles = shell::local_profiles(&config.terminal);
     let id = if profile_id.contains(':') || profiles.iter().any(|p| p.id == profile_id) {
         profile_id.to_owned()

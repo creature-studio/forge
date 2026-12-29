@@ -1,8 +1,8 @@
 # Forge TUI
 
-**Your project. One terminal.** Open a repository, find a line of code, stage the part of the diff you meant to change, then switch to the shell where your tests are running. Forge keeps the file view, Git review and terminal sessions together. Built with Rust and Ratatui by Creature Studio.
+**Your project. One terminal. Your agents, together.** Forge is a native Rust/Ratatui terminal workspace for files, Git review, shells and independent coding CLIs. Open your repository, inspect or edit code, and let your own agents share findings and requests in a Group instead of manually copying messages between terminals.
 
-[Website](https://forge.runs-on.dev/en/) · [Guide](https://forge.runs-on.dev/en/guide/) · [中文指南](https://forge.runs-on.dev/guide/) · [Download](https://github.com/creature-studio/forge/releases/latest) · [Changelog](CHANGELOG.md)
+[Website](https://forge.runs-on.dev/en/) · [Guide](https://forge.runs-on.dev/en/guide/) · [中文指南](https://forge.runs-on.dev/guide/) · [Download](https://github.com/creature-studio/forge/releases/latest) · [Changelog](CHANGELOG.md) · [Group collaboration](docs/group-collaboration.md)
 
 ![Forge Files desktop with the project tree beside an open source file](web/public/assets/current/workspace.webp)
 
@@ -33,9 +33,11 @@ A new file isn't created until you save it. In the standalone editor, **Ctrl+S**
 
 ## Follow a change through Forge
 
+In v0.8.0, `forge` and `forge <directory>` open **Agent** without starting a session. Click **Files** to browse the workspace, or set `FORGE_DESKTOP=files` to start there. Opening a file directly still starts the editor.
+
 **1. Find the code.** In the **Files** desktop, use **Ctrl+P** to open a file or **Ctrl+K → Search file contents** to search the project. Read the source, switch Markdown between preview and code with **F3**, or press **Ctrl+E** to edit.
 
-**In development builds:** Ctrl+P also matches relative paths and fragments such as `src parser`; an empty query puts open files first. **Ctrl+F** searches the current document. **Ctrl+Shift+F** searches the workspace, including unsaved edits to existing files; use **Alt+/** in the editor if a terminal can't send Ctrl+Shift+F. Use **Alt+C / Alt+W / Alt+R** for case, whole word and regex, or **Enter** on a result to jump to its line and column. Workspace search respects ignored paths, returns at most 2,000 matching lines and skips files larger than 2 MiB.
+**In v0.8.0:** Ctrl+P also matches relative paths and fragments such as `src parser`; an empty query puts open files first. **Ctrl+F** searches the current document. **Ctrl+Shift+F** searches the workspace, including unsaved edits to existing files; use **Alt+/** in the editor if a terminal can't send Ctrl+Shift+F. Use **Alt+C / Alt+W / Alt+R** for case, whole word and regex, or **Enter** on a result to jump to its line and column. Workspace search respects ignored paths, returns at most 2,000 matching lines and skips files larger than 2 MiB.
 
 In the editor’s Replace prompt (**Ctrl+H**, or **Ctrl+R** on a classic terminal), replacement text is literal, even in regex mode: `$1` inserts `$1`. **Alt+A** replaces all matches as one undoable edit; if there are more than 10,000, nothing is changed.
 
@@ -57,7 +59,23 @@ On **Linux, WSL and macOS**, **F9 → Keep sessions in background** selects whic
 
 Choose **+ Agent** for a CLI already installed on your PATH, such as Codex, Claude Code, OpenCode, Gemini CLI or Droid. Add other commands through **+ Agent → Add custom Agent**. Forge doesn't bundle the models or sign in for you. Group related sessions in the sidebar and use **Review changes** to see what changed across the repository; that view doesn't assign each diff to a particular agent.
 
-**Experimental orchestration** is separate from opening a CLI. On a compatible Unix persistent runtime, **+ Orchestrator** can start a controller that hands a named task to a worker. The controller can read the worker's explicit report. Queuing terminal input or seeing an idle prompt does **not** establish that the task succeeded. When an agent needs login or approval, handle it in that agent's terminal. See the [controller workflow](docs/agent-controller.md) and [custom CLI setup](docs/orchestrator-skill.md#adding-a-custom-cli) before trying it.
+### Coordinate independent agents in a Group (v0.8.0)
+
+**Group** is a shared conversation for you and the coding agents you already run, not a new model provider or an additional orchestration framework. On an updated Unix runtime (Linux, WSL or macOS), create a Group and right-click its name to choose **New agent in group** for each installed compatible CLI. Click the Group name to open the chat. Each member keeps its own native CLI session and account; selected notes and requests go into the Group log instead of copying entire private conversations.
+
+1. Ask a member to investigate a file or test. Use **@name** to direct the request, or **Goal to all** to share an explicit goal.
+2. Members can use `forge group status`, `forge group catchup`, and `forge group send "message" --to @name` to discover one another, exchange evidence or ask for help. A reply is linked to its original message; long history is read on demand.
+3. Review the actual Git changes and run tests in Forge before committing. A queued reminder is not proof of receipt, authorization or completion. A busy agent or a draft is not interrupted.
+
+![Real Forge Group chat with two deterministic demo Agent sessions sharing evidence](web/public/assets/current/group-collaboration.webp)
+
+*Captured from a running Forge v0.8.0 in Windows Terminal / WSL, with a manual fixture handoff between two deterministic simulated Agents in an isolated workspace. This demonstrates actual Group messages, not automatic wake or model performance.
+
+[See the member picker](web/public/assets/current/group-mention.webp) · [See the image-reference composer](web/public/assets/current/group-image.webp) · [Editor find](web/public/assets/current/editor-find.webp).*
+
+Group does not force a permanent leader, allocate model accounts, bypass native CLI permissions, guarantee that agents avoid overlapping work, or transfer private terminal history. Automatic wake delivery is Unix-only and depends on a recognized safe composer and updated runtime; native Windows wake behavior is unverified. If a member is not woken automatically, it can read the shared log via catchup. See [the Group collaboration guide](docs/group-collaboration.md) for precise behavior, `@all` coordination, evidence and limitations. The older v0.7.2 download has no Group chat; check `forge --version` and [release availability](https://github.com/creature-studio/forge/releases) before trying the v0.8.0 workflow.
+
+**Experimental orchestration** is separate from opening a CLI or using Group chat. On a compatible Unix persistent runtime, **+ Orchestrator** can start a controller that hands a named task to a worker. The controller can read the worker's explicit report. Queuing terminal input or seeing an idle prompt does **not** establish that the task succeeded. When an agent needs login or approval, handle it in that agent's terminal. See the [controller workflow](docs/agent-controller.md) and [custom CLI setup](docs/orchestrator-skill.md#adding-a-custom-cli) before trying it.
 
 ## Shortcuts to start with
 
@@ -83,7 +101,7 @@ cargo build --release --locked -p forge
 cargo test --workspace
 ```
 
-The executable is `target/release/forge` (Windows: `target\release\forge.exe`). The examples above target [v0.7.2](https://github.com/creature-studio/forge/releases/tag/v0.7.2). Development builds can also support editing source directly in the Files pane and reading a session group's shared context with `forge context`, and letting Agents in a Group exchange notes and requests with `forge group` ([guide](docs/group-collaboration.md)). Those changes are not in v0.7.2; check `forge --version` and `forge --help` before following instructions for a development build.
+The executable is `target/release/forge` (Windows: `target\release\forge.exe`). The examples above describe v0.8.0; for a downloaded binary, confirm the matching tag is published in [GitHub Releases](https://github.com/creature-studio/forge/releases). Run `forge --version` and `forge --help` to check your active binary. An older retained runtime can still serve existing sessions after a client upgrade; save work and finish sessions before explicitly restarting it.
 
 - [Workspace capabilities](docs/workspace-capabilities.md) · [Session and runtime behavior](docs/runtime-orchestration.md)
 - [Release and update guide](docs/releasing.md) · [Themes](docs/themes.md) · [Syntax highlighting](docs/syntax-highlighting.md)

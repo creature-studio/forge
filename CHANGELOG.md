@@ -1,21 +1,30 @@
 # Changelog
 
-## [Unreleased]
+## [0.8.0] - 2026-12-29
 
 ### Added
-- `forge group` (status, post, ask, reply, catchup, log, show, search): Agents in one Group share an append-only record under the Group's Context directory, discover members from runtime facts and their own declared intent, send directed requests and get one guarded reminder when an answer or request is waiting. No leader, mode or new UI concept; the sidebar reuses the existing Waiting and Reply notices.
-- The Context discovery text and the `forge-context` skill point Agents at the Group commands.
+- Shared **Group** chat in the Agent desktop: members and the operator can exchange explicit notes, directed requests and replies, a shared goal, and references without a mandatory leader.
+- `forge group status`, `send`, `catchup`, `log`, `show`, and `search` provide bounded context and durable, Context-scoped communication. Replies link to the original message; ordinary notes do not wake teammates.
+- Directed reminders depend on safe, idle composer evidence. A Group goal displays distinct queued, fetched and replied evidence; these states are not task-completion claims. Explicit `@all` consultation can collect scopes before work notices are sent.
+- Group identities and placements survive reload and rename; a newly created same-name group receives a new identity. Offline persistent members can be explicitly started as a new session without replaying old directed messages.
+- Group chat can quote and copy text, and on supported clipboard paths can attach a local image by reference rather than transferring binary data to a model.
+- An ordinary bound Forge Agent can create child Agents on the user's request; task ownership and explicit reports remain separate from Group conversation.
 
-- An ordinary Forge Agent can create child Agents on the user's request (`forge session create`, `forge agent run`). It stays an ordinary Agent; its children, nested children, Group membership, task ownership and results work as for an Orchestrator.
+### Improved
+- Files/editor workflows: untitled buffer with Save As, relative path and fragment matching, current-document and workspace search (including unsaved edits), and literal replacement with an undoable Replace All.
+- Finer Git workbench and history flows, terminal selection and clipboard handling, image preview, and shared workspace layout recovery.
+- More bounded Group context, safer reminders, current member selection, and explicit runtime status for coordination. Context and Group messages do not enlarge native permissions.
+- Removed the shadow neural screen-classification path in favor of observed native status and guarded composer evidence.
 
 ### Fixed
-- Reminders and `agent results` hints no longer print Linux's `(deleted)` suffix after a rebuild; they use the existing quoted path or plain `forge`.
-- A CLI `forge session rename` now reaches open Agent sidebars and reconnects instead of being hidden by an older alias. Clearing an alias keeps the assigned name, a failed runtime update leaves the old name in place, and names stay unique within a Group even under concurrent create/rename (other Groups may reuse a name).
-- `forge group` `@name` prefers an exact member name over a profile type, so several Agents of one type remain addressable.
+- Reminders and agent results no longer display Linux's deleted-executable suffix after a rebuild.
+- CLI session renames reach the sidebar; exact member names take precedence over profile aliases for Group addressing.
+- Group composer placement and message reflow are independent of transient status updates; uncertain sends are not blindly replayed.
 
-### Notes
-- Wake needs a recognised composer layout (codex, claude, agy, opencode) and runtime agent-wake; other profiles can still use `forge group catchup`. Orchestrator task, mailbox and wake behavior is unchanged.
-- Verified with a real runtime daemon, real PTYs and mock Agents, plus one small codex+droid trial of the CLI. Wake delivery into native Agent TUIs, Windows and Orchestrator controllers without a Context binding are not verified. See docs/group-collaboration.md.
+### Compatibility and evidence
+- Group reminders require a compatible, up-to-date Unix runtime and a recognisable safe composer; native Windows wake is not verified. Agent authentication, approval and model behaviour remain the responsibility of the installed CLI.
+- The [Group guide](docs/group-collaboration.md) distinguishes deterministic runtime/PTY fixtures, opt-in real model trials and existing limitations. A stored message or reminder queued does not establish that an Agent read or completed the task.
+- Check v0.8.0 binary availability and checksums on GitHub Releases before upgrading.
 
 ## [0.7.2] - 2026-12-15
 

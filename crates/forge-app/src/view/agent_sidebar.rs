@@ -168,7 +168,10 @@ pub(super) fn draw_agent_sidebar(frame: &mut Frame<'_>, area: Rect, model: &mut 
         y += 1;
     }
     let active_chat = model.active_group_chat();
-    let active = active_chat.is_none().then(|| model.terminals.active.as_ref().map(|t| t.id)).flatten();
+    let active = active_chat
+        .is_none()
+        .then(|| model.terminals.active.as_ref().map(|t| t.id))
+        .flatten();
     model.acknowledge_agent_badges();
     // Flat presentation rows with group headers. Keep the viewport bounded
     // and make all sessions reachable even when the sidebar is short.
@@ -205,7 +208,9 @@ pub(super) fn draw_agent_sidebar(frame: &mut Frame<'_>, area: Rect, model: &mut 
         let indent = if grouped { "   " } else { " " };
         let action = if kind == DormantKind::Offline {
             AgentAction::Offline(tab.offline_hit().expect("offline Agent identity"))
-        } else { AgentAction::Saved(index) };
+        } else {
+            AgentAction::Saved(index)
+        };
         rows.push((
             action,
             format!("{indent}{title}"),
@@ -231,7 +236,12 @@ pub(super) fn draw_agent_sidebar(frame: &mut Frame<'_>, area: Rect, model: &mut 
     let in_place = |i: usize| {
         matches!(
             kinds.get(i),
-            Some(DormantKind::Background | DormantKind::Finishing | DormantKind::Unverified | DormantKind::Offline)
+            Some(
+                DormantKind::Background
+                    | DormantKind::Finishing
+                    | DormantKind::Unverified
+                    | DormantKind::Offline
+            )
         )
     };
     let entry_for = |block| match block {
@@ -346,47 +356,18 @@ pub(super) fn draw_agent_sidebar(frame: &mut Frame<'_>, area: Rect, model: &mut 
             continue;
         };
         let (ended, unread, status, disconnected) = App::agent_session_badge(term);
-        let report = term.persistent_id().and_then(|session| {
-            let pending = model
-                .desktop
-                .reports
-                .iter()
-                .filter(|r| r.controller == session)
-                .count();
-            if pending > 0 {
-                let single_peer = (pending == 1)
-                    .then(|| {
-                        model
-                            .desktop
-                            .reports
-                            .iter()
-                            .find(|r| r.controller == session)
-                            .and_then(|r| {
-                                r.worker_name.clone().or_else(|| {
-                                    model
-                                        .terminals
-                                        .inactive()
-                                        .iter()
-                                        .chain(model.terminals.active.iter())
-                                        .find(|t| t.persistent_id() == Some(r.worker.as_str()))
-                                        .and_then(|t| t.effective_agent_name().map(str::to_owned))
-                                })
-                            })
-                    })
-                    .flatten();
-                Some(match single_peer {
-                    Some(peer) => format!("{pending} pending · {peer}"),
-                    None => format!("{pending} pending"),
-                })
-            } else {
+        let notice = term.persistent_id().and_then(|session| {
+            sidebar_notice(&model.desktop.reports, session, |id| {
                 model
-                    .desktop
-                    .reports
+                    .terminals
+                    .inactive()
                     .iter()
-                    .find(|r| r.worker == session)
-                    .map(|r| format!("{} · {}", r.label, r.task))
-            }
+                    .chain(model.terminals.active.iter())
+                    .find(|t| t.persistent_id() == Some(id))
+                    .and_then(|t| t.effective_agent_name().map(str::to_owned))
+            })
         });
+        let report = notice.as_ref().map(|n| n.text.clone());
         let title = model
             .desktop
             .agent_titles
@@ -394,7 +375,7 @@ pub(super) fn draw_agent_sidebar(frame: &mut Frame<'_>, area: Rect, model: &mut 
             .cloned()
             .unwrap_or_else(|| term.display_title());
         let grouped = term.sidebar_group.is_some();
-        let marker = if disconnected || report.is_some() {
+        let marker = if disconnected || notice.as_ref().is_some_and(|n| n.urgent) {
             "!"
         } else if ended {
             "×"
@@ -404,7 +385,7 @@ pub(super) fn draw_agent_sidebar(frame: &mut Frame<'_>, area: Rect, model: &mut 
                 Status::Blocked => "!",
                 Status::Done => "✓",
                 Status::Failed => "×",
-                _ if unread => "*",
+                _ if unread || notice.as_ref().is_some_and(|n| n.attention) => "*",
                 _ => "•",
             }
         };
@@ -480,12 +461,21 @@ pub(super) fn draw_agent_sidebar(frame: &mut Frame<'_>, area: Rect, model: &mut 
         let identity = report.unwrap_or(identity);
         // A native context binding is independent of visual grouping. Tell
         // the user when moving an existing Agent did not change its audience.
-        let shown_context = term.sidebar_group.as_deref()
+        let shown_context = term
+            .sidebar_group
+            .as_deref()
             .and_then(|name| model.terminals.group_id(&root, name))
-            .and_then(|id| model.terminals.group(&root, id)).map(|g| g.context_id());
-        let identity = if let Some(bound) = term.context_binding.id().filter(|id| Some(*id) != shown_context) {
+            .and_then(|id| model.terminals.group(&root, id))
+            .map(|g| g.context_id());
+        let identity = if let Some(bound) = term
+            .context_binding
+            .id()
+            .filter(|id| Some(*id) != shown_context)
+        {
             format!("Shared context #{bound} · {identity}")
-        } else { identity };
+        } else {
+            identity
+        };
         // The second row is useful for actual agents and titled sessions, not
         // for every ordinary shell. Keep simple shells compact.
         if !identity.is_empty()
@@ -532,10 +522,10 @@ pub(super) fn draw_agent_sidebar(frame: &mut Frame<'_>, area: Rect, model: &mut 
     model.desktop.agent_list_max_offset = max_offset;
     model.desktop.agent_list_offset = model.desktop.agent_list_offset.min(max_offset);
     if model.desktop.agent_reveal_selection && capacity > 0 {
-        if let Some(index) = rows.iter().position(
-            |(action, _, _, _, _, _)| matches!(action, AgentAction::Select(id) if Some(*id) == active)
-                || matches!(action, AgentAction::Group(id) if Some(*id) == active_chat),
-        ) {
+        if let Some(index) = rows.iter().position(|(action, _, _, _, _, _)| {
+            matches!(action, AgentAction::Select(id) if Some(*id) == active)
+                || matches!(action, AgentAction::Group(id) if Some(*id) == active_chat)
+        }) {
             let offset = model.desktop.agent_list_offset;
             let end = index
                 + rows[index..]
@@ -573,7 +563,10 @@ pub(super) fn draw_agent_sidebar(frame: &mut Frame<'_>, area: Rect, model: &mut 
             y += 1;
             continue;
         }
-        if matches!(action, AgentAction::SavedHeader | AgentAction::Saved(_) | AgentAction::Offline(_)) {
+        if matches!(
+            action,
+            AgentAction::SavedHeader | AgentAction::Saved(_) | AgentAction::Offline(_)
+        ) {
             let r = row(y);
             let style = if matches!(action, AgentAction::SavedHeader) {
                 normal.add_modifier(Modifier::BOLD)
@@ -696,7 +689,14 @@ pub(super) fn draw_agent_sidebar(frame: &mut Frame<'_>, area: Rect, model: &mut 
             // still owns clicks, context menu and drag gestures elsewhere.
             if label_area.width >= 2 {
                 let disclosure = Rect::new(full.x, full.y, 2, 1);
-                model.agent_hits.draw_text(frame, disclosure, AgentAction::ToggleGroup(*id), "", style, style);
+                model.agent_hits.draw_text(
+                    frame,
+                    disclosure,
+                    AgentAction::ToggleGroup(*id),
+                    "",
+                    style,
+                    style,
+                );
             }
         }
         model.agent_hits.draw_text(
@@ -817,5 +817,170 @@ pub(super) fn draw_agent_sidebar(frame: &mut Frame<'_>, area: Rect, model: &mut 
             normal.fg(p.accent),
             hover,
         );
+    }
+}
+
+struct SidebarNotice {
+    text: String,
+    /// Urgent notices (e.g. orchestrator task reports) override status markers with `!`.
+    urgent: bool,
+    /// Non-urgent incoming group notices show `*` when the session is not actively working.
+    attention: bool,
+}
+
+fn sidebar_notice(
+    reports: &[crate::ReportNotice],
+    session: &str,
+    resolve_name: impl Fn(&str) -> Option<String>,
+) -> Option<SidebarNotice> {
+    let incoming: Vec<&crate::ReportNotice> =
+        reports.iter().filter(|r| r.controller == session).collect();
+    if !incoming.is_empty() {
+        let urgent = incoming
+            .iter()
+            .any(|r| r.kind == crate::NoticeKind::TaskReport);
+        let text = if incoming.len() == 1 {
+            let r = incoming[0];
+            let peer = r.worker_name.clone().or_else(|| resolve_name(&r.worker));
+            match (r.kind, peer) {
+                (crate::NoticeKind::GroupAsk | crate::NoticeKind::GroupReply, Some(peer)) => {
+                    format!("Pending {} · {peer}", r.task)
+                }
+                (crate::NoticeKind::GroupAsk | crate::NoticeKind::GroupReply, None) => {
+                    format!("Pending {}", r.task)
+                }
+                (crate::NoticeKind::TaskReport, Some(peer)) => format!("1 pending · {peer}"),
+                (crate::NoticeKind::TaskReport, None) => "1 pending".to_owned(),
+            }
+        } else {
+            format!("{} pending", incoming.len())
+        };
+        return Some(SidebarNotice {
+            text,
+            urgent,
+            attention: !urgent,
+        });
+    }
+
+    let outgoing: Vec<&crate::ReportNotice> =
+        reports.iter().filter(|r| r.worker == session).collect();
+    if outgoing.is_empty() {
+        return None;
+    }
+    if let Some(r) = outgoing
+        .iter()
+        .find(|r| r.kind == crate::NoticeKind::TaskReport)
+    {
+        return Some(SidebarNotice {
+            text: format!("{} · {}", r.label, r.task),
+            urgent: true,
+            attention: false,
+        });
+    }
+    let waiting: Vec<&crate::ReportNotice> = outgoing
+        .iter()
+        .copied()
+        .filter(|r| r.kind == crate::NoticeKind::GroupAsk)
+        .collect();
+    if !waiting.is_empty() {
+        let mut names: Vec<String> = Vec::new();
+        for r in &waiting {
+            let name = resolve_name(&r.controller)
+                .or_else(|| r.controller_name.clone())
+                .unwrap_or_else(|| r.task.clone());
+            if !names.iter().any(|existing| existing == &name) {
+                names.push(name);
+            }
+        }
+        let text = match names.as_slice() {
+            [only] => format!("Waiting for {only}"),
+            [first, rest @ ..] => format!("Waiting for {first} +{}", rest.len()),
+            [] => format!("{} · {}", waiting[0].label, waiting[0].task),
+        };
+        return Some(SidebarNotice {
+            text,
+            urgent: false,
+            attention: false,
+        });
+    }
+    let first = outgoing[0];
+    Some(SidebarNotice {
+        text: format!("{} · {}", first.label, first.task),
+        urgent: false,
+        attention: false,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{NoticeKind, ReportNotice};
+
+    #[test]
+    fn group_ask_shows_waiting_for_target_without_urgent_alert() {
+        let reports = vec![ReportNotice {
+            kind: NoticeKind::GroupAsk,
+            controller: "atlas-id".into(),
+            controller_name: Some("atlas".into()),
+            worker: "nova-id".into(),
+            worker_name: Some("nova".into()),
+            task: "#18".into(),
+            label: "Unreplied",
+        }];
+        let sender = sidebar_notice(&reports, "nova-id", |id| {
+            (id == "atlas-id").then(|| "Atlas".into())
+        })
+        .unwrap();
+        assert_eq!(sender.text, "Waiting for Atlas");
+        assert!(!sender.urgent);
+        assert!(!sender.attention);
+
+        let receiver = sidebar_notice(&reports, "atlas-id", |_| None).unwrap();
+        assert_eq!(receiver.text, "Pending #18 · nova");
+        assert!(!receiver.urgent);
+        assert!(receiver.attention);
+    }
+
+    #[test]
+    fn group_ask_aggregates_multiple_targets_and_preserves_task_report_urgency() {
+        let multi = vec![
+            ReportNotice {
+                kind: NoticeKind::GroupAsk,
+                controller: "atlas-id".into(),
+                controller_name: Some("Atlas".into()),
+                worker: "nova-id".into(),
+                worker_name: Some("Nova".into()),
+                task: "#18".into(),
+                label: "Unreplied",
+            },
+            ReportNotice {
+                kind: NoticeKind::GroupAsk,
+                controller: "orion-id".into(),
+                controller_name: Some("Orion".into()),
+                worker: "nova-id".into(),
+                worker_name: Some("Nova".into()),
+                task: "#18".into(),
+                label: "Unreplied",
+            },
+        ];
+        let sender = sidebar_notice(&multi, "nova-id", |_| None).unwrap();
+        assert_eq!(sender.text, "Waiting for Atlas +1");
+        assert!(!sender.urgent);
+
+        let task = vec![ReportNotice {
+            kind: NoticeKind::TaskReport,
+            controller: "lead-id".into(),
+            controller_name: None,
+            worker: "worker-id".into(),
+            worker_name: Some("Worker".into()),
+            task: "task-7".into(),
+            label: "Failed",
+        }];
+        let worker = sidebar_notice(&task, "worker-id", |_| None).unwrap();
+        assert_eq!(worker.text, "Failed · task-7");
+        assert!(worker.urgent);
+        let lead = sidebar_notice(&task, "lead-id", |_| None).unwrap();
+        assert_eq!(lead.text, "1 pending · Worker");
+        assert!(lead.urgent);
     }
 }

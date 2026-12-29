@@ -108,7 +108,7 @@ impl PointerCapture {
 /// Immutable routing inputs. Resolving a key never mutates a domain.
 #[derive(Default)]
 struct InputContext {
-    modal: Option<KeyOwner>,
+    priority_owner: Option<KeyOwner>,
     find_open: bool,
     find_active: bool,
     terminal_focused: bool,
@@ -116,8 +116,8 @@ struct InputContext {
 
 impl InputContext {
     fn typing_owner(&self) -> KeyOwner {
-        if let Some(modal) = self.modal {
-            return modal;
+        if let Some(owner) = self.priority_owner {
+            return owner;
         }
         if self.find_open && self.find_active {
             return KeyOwner::Find;
@@ -130,7 +130,7 @@ impl InputContext {
 
     fn owner(&self, key: KeyEvent) -> KeyOwner {
         let owner = self.typing_owner();
-        if self.modal.is_some() {
+        if self.priority_owner.is_some() {
             return owner;
         }
         if owner == KeyOwner::Find && matches!(key.code, KeyCode::F(1) | KeyCode::F(2)) {
@@ -157,10 +157,17 @@ impl App {
             (self.keys.open, KeyOwner::Shortcuts),
             (self.session.help_open, KeyOwner::Help),
             (self.blame.popup.is_some(), KeyOwner::Blame),
-            (self.tools.editor_quick_open && self.tools.panel.is_some(), KeyOwner::Tools),
-            (self.editing.active() && (!self.editing.in_preview
-                || self.session.focus == PaneFocus::Preview
-                || self.editing.exit_confirmation()), KeyOwner::Editor),
+            (
+                self.tools.editor_quick_open && self.tools.panel.is_some(),
+                KeyOwner::Tools,
+            ),
+            (
+                self.editing.active()
+                    && (!self.editing.in_preview
+                        || self.session.focus == PaneFocus::Preview
+                        || self.editing.exit_confirmation()),
+                KeyOwner::Editor,
+            ),
             (self.tools.panel.is_some(), KeyOwner::Tools),
             (self.session.context_menu.is_some(), KeyOwner::Menu),
         ]
@@ -174,18 +181,25 @@ impl App {
 
     pub(super) fn navigation_modal_open(&self) -> bool {
         match self.modal_owner() {
-            Some(KeyOwner::Editor) if self.editing.in_preview && !self.editing.exit_confirmation() => false,
+            Some(KeyOwner::Editor)
+                if self.editing.in_preview && !self.editing.exit_confirmation() =>
+            {
+                false
+            }
             Some(_) => true,
             None => false,
         }
     }
 
     fn input_context(&self) -> InputContext {
+        let agent = self.agent_desktop();
         InputContext {
-            modal: self.modal_owner(),
-            find_open: !self.agent_desktop() && self.preview_state.find.open,
-            find_active: !self.agent_desktop() && self.preview_state.find.input_active,
-            terminal_focused: self.agent_desktop()
+            priority_owner: self
+                .modal_owner()
+                .or_else(|| self.active_group_chat().map(|_| KeyOwner::GroupChat)),
+            find_open: !agent && self.preview_state.find.open,
+            find_active: !agent && self.preview_state.find.input_active,
+            terminal_focused: agent
                 && self
                     .terminals
                     .active
@@ -195,17 +209,11 @@ impl App {
     }
 
     pub(super) fn key_owner(&self, key: KeyEvent) -> KeyOwner {
-        if self.modal_owner().is_none() && self.active_group_chat().is_some() {
-            return KeyOwner::GroupChat;
-        }
         self.input_context().owner(key)
     }
 
     /// Text/paste/cursor use the same owner without inventing a key event.
     pub(super) fn typing_owner(&self) -> KeyOwner {
-        if self.modal_owner().is_none() && self.active_group_chat().is_some() {
-            return KeyOwner::GroupChat;
-        }
         self.input_context().typing_owner()
     }
 
@@ -243,7 +251,10 @@ impl App {
     }
 
     pub(super) fn focus_terminal_input(&mut self) {
-        if self.active_group_chat().is_some() { self.park_group_chat_terminal(); return; }
+        if self.active_group_chat().is_some() {
+            self.park_group_chat_terminal();
+            return;
+        }
         self.transfer_input(KeyOwner::Terminal);
     }
 
@@ -275,7 +286,10 @@ impl App {
     pub(super) fn reconcile_terminal_focus(&mut self) {
         // A registry update may install or reactivate a runtime child. It
         // must never transfer an in-progress chat draft to that PTY.
-        if self.active_group_chat().is_some() { self.park_group_chat_terminal(); return; }
+        if self.active_group_chat().is_some() {
+            self.park_group_chat_terminal();
+            return;
+        }
         self.record_main_terminal_selection();
         if self
             .terminals
@@ -292,7 +306,9 @@ impl App {
             KeyOwner::Shortcuts => self.keys.paste(text),
             KeyOwner::Editor => self.handle_editor_paste(text),
             KeyOwner::Tools => {
-                if self.paste_search_query(text) { return true; }
+                if self.paste_search_query(text) {
+                    return true;
+                }
                 if self.tools.panel.as_ref().is_some_and(|p| p.is_input()) {
                     for ch in text.chars().filter(|c| !c.is_control()) {
                         self.handle_tools_key(KeyEvent::new(KeyCode::Char(ch), KeyModifiers::NONE));
@@ -395,8 +411,9 @@ mod tests {
     #[test]
     fn typing_owner_matches_ordinary_keys_for_every_focus_combination() {
         let key = KeyEvent::new(KeyCode::Char('x'), KeyModifiers::NONE);
-        for modal in [
+        for priority_owner in [
             None,
+            Some(KeyOwner::GroupChat),
             Some(KeyOwner::Editor),
             Some(KeyOwner::Menu),
             Some(KeyOwner::Commit),
@@ -405,12 +422,12 @@ mod tests {
                 for find_active in [false, true] {
                     for terminal_focused in [false, true] {
                         let ctx = InputContext {
-                            modal,
+                            priority_owner,
                             find_open,
                             find_active,
                             terminal_focused,
                         };
-                        let expected = modal.unwrap_or(if find_open && find_active {
+                        let expected = priority_owner.unwrap_or(if find_open && find_active {
                             KeyOwner::Find
                         } else if terminal_focused {
                             KeyOwner::Terminal
@@ -436,11 +453,11 @@ mod tests {
         assert_eq!(context.owner(esc), KeyOwner::Terminal);
         context.find_active = true;
         assert_eq!(context.owner(esc), KeyOwner::Find);
-        context.modal = Some(KeyOwner::Editor);
+        context.priority_owner = Some(KeyOwner::Editor);
         assert_eq!(context.owner(esc), KeyOwner::Editor);
         context.terminal_focused = false;
         assert_eq!(context.owner(esc), KeyOwner::Editor);
-        context.modal = None;
+        context.priority_owner = None;
         assert_eq!(context.owner(esc), KeyOwner::Find);
         context.find_open = false;
         assert_eq!(context.owner(esc), KeyOwner::Workspace);

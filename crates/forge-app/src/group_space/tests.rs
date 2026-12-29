@@ -1,5 +1,58 @@
 use super::*;
 
+#[test]
+fn broadcast_projection_is_ordered_scoped_and_conservative() {
+    use coordination::{Phase, Round};
+    let (_dir, log) = space();
+    let post = log
+        .append_user_message(
+            "@all @b please review".into(),
+            vec![who("a"), who("b")],
+            false,
+            None,
+        )
+        .unwrap()
+        .entry;
+    assert!(post.is_broadcast());
+    assert!(log.wake_pending("a", 0).unwrap().is_empty());
+    let intent = |from: &str, mode: &str| {
+        let mut d = draft(from, Kind::Post, "scope");
+        d.tag = Some("intent".into());
+        d.refs = vec![format!("#{}", post.seq), format!("plan:{mode}")];
+        log.append(d).unwrap().entry
+    };
+    let mut round = None;
+    Round::observe(&mut round, &post);
+    let mut early = intent("b", "work");
+    assert!(!Round::observe(&mut round, &early));
+    assert!(!Round::observe(&mut round, &intent("other", "work")));
+    assert!(!Round::observe(&mut round, &intent("a", "unknown")));
+    let a = intent("a", "review");
+    assert!(Round::observe(&mut round, &a));
+    assert!(!Round::observe(&mut round, &a));
+    assert!(round.as_ref().unwrap().phase("a", a.at).is_none());
+    let b = intent("b", "review");
+    assert!(Round::observe(&mut round, &b));
+    let replay = round.as_ref().unwrap();
+    assert_eq!(replay.phase("a", b.at).unwrap().phase, Phase::Review);
+    assert!(replay.phase("a", b.at + 120_000).is_none());
+
+    Round::observe(&mut round, &post);
+    Round::observe(&mut round, &a);
+    Round::observe(&mut round, &early);
+    assert!(round.as_ref().unwrap().phase("b", b.at).is_none());
+    Round::observe(&mut round, &post);
+    early.at = post.at + 120_001;
+    assert!(Round::observe(&mut round, &early));
+    assert!(round.as_ref().unwrap().phase("b", early.at).is_none());
+    let followup = log
+        .append_user_message("stop".into(), vec![], false, None)
+        .unwrap()
+        .entry;
+    Round::observe(&mut round, &followup);
+    assert!(round.is_none());
+}
+
 fn space() -> (tempfile::TempDir, Space) {
     let dir = tempfile::tempdir().unwrap();
     let space = Space::in_directory(dir.path().to_path_buf());
@@ -237,7 +290,12 @@ fn unanswered_directed_messages_never_block_further_sends() {
     assert!(open_asks(&s.all().unwrap()).is_empty());
     for i in 0..10 {
         let target = if i < 5 { "b" } else { "c" };
-        assert!(s.append(ask("a", target, &format!("directed {i}"))).unwrap().entry.wake);
+        assert!(
+            s.append(ask("a", target, &format!("directed {i}")))
+                .unwrap()
+                .entry
+                .wake
+        );
     }
     assert_eq!(open_asks(&s.all().unwrap()).len(), 10);
     assert_eq!(s.wake_pending("b", 0).unwrap().len(), 6);
@@ -432,6 +490,32 @@ fn limits_and_wake_state() {
 }
 
 #[test]
+fn human_quote_validates_parent_without_copying_text_or_adding_targets() {
+    let (_dir, s) = space();
+    let source = s
+        .append(draft("a", Kind::Post, "@b original"))
+        .unwrap()
+        .entry;
+    let send = |id| {
+        s.append_user_post(
+            "my response".into(),
+            vec![],
+            false,
+            Some("quote-test".into()),
+            Some(id),
+        )
+    };
+    assert!(send(source.seq + 1).is_err());
+    let sent = send(source.seq).unwrap().entry;
+    assert_eq!(sent.re, Some(source.seq));
+    assert_eq!(sent.text, "my response");
+    assert!(sent.to.is_empty() && !sent.wake);
+    assert!(send(source.seq).unwrap().duplicate);
+    assert!(send(sent.seq).is_err());
+    assert_eq!(s.all().unwrap().len(), 2);
+}
+
+#[test]
 fn explicit_user_messages_share_log_without_impersonating_agents() {
     let (_dir, s) = space();
     assert!(!valid_session(USER_AUTHOR));
@@ -531,10 +615,13 @@ fn user_targets_are_explicit_valid_and_unique() {
 fn linked_directed_message_neither_answers_nor_wakes_parent_author() {
     let (_d, s) = space();
     let original = s.append(ask("a", "b", "first")).unwrap().entry;
-    let delegated = s.append(Draft {
-        re: Some(original.seq),
-        ..ask("b", "c", "forward this")
-    }).unwrap().entry;
+    let delegated = s
+        .append(Draft {
+            re: Some(original.seq),
+            ..ask("b", "c", "forward this")
+        })
+        .unwrap()
+        .entry;
     assert_eq!(delegated.re, Some(original.seq));
     assert!(delegated.wake);
     assert_eq!(delegated.to, vec![who("c")]);
@@ -554,36 +641,57 @@ fn linked_directed_message_neither_answers_nor_wakes_parent_author() {
     let done = s.append(reply("b", original.seq, "result")).unwrap().entry;
     assert_eq!(done.to, vec![who("a")]);
     assert!(done.wake);
-    assert!(s.append(reply("b", original.seq, "updated result")).unwrap().entry.wake);
-    assert!(!s.append(reply("b", original.seq, "extra detail")).unwrap().entry.wake);
+    assert!(
+        s.append(reply("b", original.seq, "updated result"))
+            .unwrap()
+            .entry
+            .wake
+    );
+    assert!(
+        !s.append(reply("b", original.seq, "extra detail"))
+            .unwrap()
+            .entry
+            .wake
+    );
     assert!(!s.append(reply("a", done.seq, "thanks")).unwrap().entry.wake);
     assert!(open_asks(&s.all().unwrap()).is_empty());
-    assert!(s.append(Draft {
-        re: Some(999),
-        ..ask("b", "c", "no such parent")
-    }).is_err());
+    assert!(s
+        .append(Draft {
+            re: Some(999),
+            ..ask("b", "c", "no such parent")
+        })
+        .is_err());
 }
 
 #[test]
 fn text_mentions_are_not_addresses_and_metadata_remains_distinct() {
     let (_d, s) = space();
-    let note = s.append(draft("a", Kind::Post, "@b quoted @c a@b.example")).unwrap().entry;
+    let note = s
+        .append(draft("a", Kind::Post, "@b quoted @c a@b.example"))
+        .unwrap()
+        .entry;
     assert!(!note.wake && note.to.is_empty());
-    let one = s.append(Draft {
-        tag: Some("intent".into()),
-        ..draft("a", Kind::Post, "same")
-    }).unwrap();
-    let two = s.append(Draft {
-        tag: Some("decision".into()),
-        ..draft("a", Kind::Post, "same")
-    }).unwrap();
-    assert!(!two.duplicate && two.entry.seq == one.entry.seq+1);
-    let three = s.append(Draft {
-        tag: Some("decision".into()),
-        refs: vec!["different.md".into()],
-        ..draft("a", Kind::Post, "same")
-    }).unwrap();
-    assert!(!three.duplicate && three.entry.seq == two.entry.seq+1);
+    let one = s
+        .append(Draft {
+            tag: Some("intent".into()),
+            ..draft("a", Kind::Post, "same")
+        })
+        .unwrap();
+    let two = s
+        .append(Draft {
+            tag: Some("decision".into()),
+            ..draft("a", Kind::Post, "same")
+        })
+        .unwrap();
+    assert!(!two.duplicate && two.entry.seq == one.entry.seq + 1);
+    let three = s
+        .append(Draft {
+            tag: Some("decision".into()),
+            refs: vec!["different.md".into()],
+            ..draft("a", Kind::Post, "same")
+        })
+        .unwrap();
+    assert!(!three.duplicate && three.entry.seq == two.entry.seq + 1);
 }
 
 #[test]
@@ -598,7 +706,7 @@ fn explicit_key_for_plain_send_survives_tail_churn() {
         let body = format!("churn {i} {}", "x".repeat(4000));
         s.append(draft("b", Kind::Post, &body)).unwrap();
     }
-    assert!(s.len() > TAIL_WINDOW as u64);
+    assert!(s.len() > TAIL_WINDOW);
     let retry = s.append(keyed()).unwrap();
     assert!(retry.duplicate);
     assert_eq!(retry.entry.seq, first.seq);
@@ -614,34 +722,44 @@ fn explicit_key_for_plain_send_survives_tail_churn() {
 fn repeated_original_address_normalizes_before_dedup_and_return_budget() {
     let (_d, s) = space();
     let original = s.append(ask("a", "b", "request")).unwrap().entry;
-    let ack = s.append(Draft {
-        re: Some(original.seq),
-        key: Some("ack".into()),
-        ..ask("b", "a", "ack")
-    }).unwrap().entry;
+    let ack = s
+        .append(Draft {
+            re: Some(original.seq),
+            key: Some("ack".into()),
+            ..ask("b", "a", "ack")
+        })
+        .unwrap()
+        .entry;
     assert_eq!(ack.kind, Kind::Reply);
     assert_eq!(ack.to, vec![who("a")]);
     assert!(ack.wake);
-    let retry = s.append(Draft {
-        key: Some("ack".into()),
-        ..reply("b", original.seq, "ack")
-    }).unwrap();
+    let retry = s
+        .append(Draft {
+            key: Some("ack".into()),
+            ..reply("b", original.seq, "ack")
+        })
+        .unwrap();
     assert!(retry.duplicate);
     assert_eq!(retry.entry.seq, ack.seq);
     assert!(open_asks(&s.all().unwrap()).is_empty());
 
     let done = s.append(reply("b", original.seq, "result")).unwrap().entry;
     assert!(done.wake);
-    let same_result = s.append(Draft {
-        re: Some(original.seq),
-        ..ask("b", "a", "result")
-    }).unwrap();
+    let same_result = s
+        .append(Draft {
+            re: Some(original.seq),
+            ..ask("b", "a", "result")
+        })
+        .unwrap();
     assert!(same_result.duplicate);
     assert_eq!(same_result.entry.seq, done.seq);
-    let quiet = s.append(Draft {
-        re: Some(original.seq),
-        ..ask("b", "a", "extra")
-    }).unwrap().entry;
+    let quiet = s
+        .append(Draft {
+            re: Some(original.seq),
+            ..ask("b", "a", "extra")
+        })
+        .unwrap()
+        .entry;
     assert_eq!(quiet.kind, Kind::Reply);
     assert!(!quiet.wake);
     assert!(!s.append(reply("a", done.seq, "thanks")).unwrap().entry.wake);
@@ -650,23 +768,31 @@ fn repeated_original_address_normalizes_before_dedup_and_return_budget() {
     // Explicit other/multiple audiences are new directed messages; neither
     // an unaddressed participant nor a multi-recipient send answers the parent.
     let another = s.append(ask("a", "b", "another request")).unwrap().entry;
-    let outsider = s.append(Draft {
-        re: Some(another.seq),
-        ..ask("c", "a", "outsider notice")
-    }).unwrap().entry;
+    let outsider = s
+        .append(Draft {
+            re: Some(another.seq),
+            ..ask("c", "a", "outsider notice")
+        })
+        .unwrap()
+        .entry;
     assert_eq!(outsider.kind, Kind::Ask);
     assert!(outsider.wake);
-    let multi = s.append(Draft {
-        re: Some(another.seq),
-        to: vec![who("a"), who("c")],
-        ..draft("b", Kind::Ask, "new multi")
-    }).unwrap().entry;
+    let multi = s
+        .append(Draft {
+            re: Some(another.seq),
+            to: vec![who("a"), who("c")],
+            ..draft("b", Kind::Ask, "new multi")
+        })
+        .unwrap()
+        .entry;
     assert_eq!(multi.kind, Kind::Ask);
     assert_eq!(multi.to, vec![who("a"), who("c")]);
     assert!(multi.wake);
     let entries = s.all().unwrap();
     let pending = open_asks(&entries);
-    assert!(pending.iter().any(|o| o.ask.seq == another.seq && o.waiting.iter().any(|t| t.id == "b")));
+    assert!(pending
+        .iter()
+        .any(|o| o.ask.seq == another.seq && o.waiting.iter().any(|t| t.id == "b")));
     assert!(pending.iter().any(|o| o.ask.seq == outsider.seq));
     assert!(pending.iter().any(|o| o.ask.seq == multi.seq));
 }
@@ -674,40 +800,93 @@ fn repeated_original_address_normalizes_before_dedup_and_return_budget() {
 #[test]
 fn goal_receipt_identity_survives_same_offset_archive_and_is_bounded() {
     let (_dir, s) = space();
-    let target = Target { id: "original".into(), name: "Atlas".into() };
-    let goal = s.append_user_message("objective".into(), vec![target], true, Some("goal-test".into())).unwrap().entry;
-    let identity = GoalIdentity { seq: goal.seq, at: goal.at };
+    let target = Target {
+        id: "original".into(),
+        name: "Atlas".into(),
+    };
+    let goal = s
+        .append_user_message(
+            "objective".into(),
+            vec![target],
+            true,
+            Some("goal-test".into()),
+        )
+        .unwrap()
+        .entry;
+    let identity = GoalIdentity {
+        seq: goal.seq,
+        at: goal.at,
+    };
     let cursor = s.end().unwrap();
-    s.store_cursor("original",cursor).unwrap();
-    assert!(!s.goal_fetched("original",identity).unwrap(), "bare cursor is not exact receipt");
-    s.store_cursor_with_goal("original",cursor,Some(identity)).unwrap();
-    assert!(s.goal_fetched("original",identity).unwrap());
-    assert!(!s.goal_fetched("same-name-new-runtime",identity).unwrap());
-    let observe = |id:&str, status| s.observe_goal_wake(id, GoalWakeObservation {
-        seq: identity.seq, at: identity.at, status,
-    }).unwrap();
+    s.store_cursor("original", cursor).unwrap();
+    assert!(
+        !s.goal_fetched("original", identity).unwrap(),
+        "bare cursor is not exact receipt"
+    );
+    s.store_cursor_with_goal("original", cursor, Some(identity))
+        .unwrap();
+    assert!(s.goal_fetched("original", identity).unwrap());
+    assert!(!s.goal_fetched("same-name-new-runtime", identity).unwrap());
+    let observe = |id: &str, status| {
+        s.observe_goal_wake(
+            id,
+            GoalWakeObservation {
+                seq: identity.seq,
+                at: identity.at,
+                status,
+            },
+        )
+        .unwrap()
+    };
     observe("original", GoalWakeStatus::CursorHidden);
     let unchanged = std::fs::read(s.goal_wake_path()).unwrap();
     observe("original", GoalWakeStatus::CursorHidden);
     assert_eq!(std::fs::read(s.goal_wake_path()).unwrap(), unchanged);
     observe("original", GoalWakeStatus::Queued);
-    assert_eq!(s.goal_wake_observation("original").unwrap().unwrap().status,GoalWakeStatus::Queued);
-    for id in 0..70 { observe(&format!("other-{id}"),GoalWakeStatus::Settling); }
-    let map = read_json::<GoalWakeMap>(&s.goal_wake_path()).unwrap().unwrap();
-    assert_eq!(map.members.len(),64);
+    assert_eq!(
+        s.goal_wake_observation("original").unwrap().unwrap().status,
+        GoalWakeStatus::Queued
+    );
+    for id in 0..70 {
+        observe(&format!("other-{id}"), GoalWakeStatus::Settling);
+    }
+    let map = read_json::<GoalWakeMap>(&s.goal_wake_path())
+        .unwrap()
+        .unwrap();
+    assert_eq!(map.members.len(), 64);
     // Deliberately reproduce a manual archival collision: identical byte
     // length and seq, but a different Goal timestamp.
     let mut new_goal = goal.clone();
     new_goal.at += 1;
     let mut bytes = serde_json::to_vec(&new_goal).unwrap();
     bytes.push(b'\n');
-    assert_eq!(bytes.len() as u64,cursor.offset);
-    std::fs::rename(s.log(),s.directory().join("archive.jsonl")).unwrap();
+    assert_eq!(bytes.len() as u64, cursor.offset);
+    std::fs::rename(s.log(), s.directory().join("archive.jsonl")).unwrap();
     std::fs::write(s.log(), bytes).unwrap();
     assert!(s.checkpoint_matches(cursor).unwrap());
-    let new_identity = GoalIdentity { seq:new_goal.seq,at:new_goal.at };
-    assert!(!s.goal_fetched("original",new_identity).unwrap(), "old cursor can't prove new goal");
-    s.observe_goal_wake("original",GoalWakeObservation {seq:new_identity.seq,at:new_identity.at,status:GoalWakeStatus::Settling}).unwrap();
-    assert_eq!(s.goal_wake_observation("original").unwrap().unwrap().at,new_identity.at);
-    assert!(s.goal_wake_observation("other-0").unwrap().is_none(),"old map reclaimed");
+    let new_identity = GoalIdentity {
+        seq: new_goal.seq,
+        at: new_goal.at,
+    };
+    assert!(
+        !s.goal_fetched("original", new_identity).unwrap(),
+        "old cursor can't prove new goal"
+    );
+    s.observe_goal_wake(
+        "original",
+        GoalWakeObservation {
+            seq: new_identity.seq,
+            at: new_identity.at,
+            status: GoalWakeStatus::Settling,
+        },
+    )
+    .unwrap();
+    assert_eq!(
+        s.goal_wake_observation("original").unwrap().unwrap().at,
+        new_identity.at
+    );
+    assert!(
+        s.goal_wake_observation("other-0").unwrap().is_none(),
+        "old map reclaimed"
+    );
 }

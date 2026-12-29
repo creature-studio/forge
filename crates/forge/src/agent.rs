@@ -169,6 +169,7 @@ pub enum BlockReason {
 mod local {
     use super::*;
     use anyhow::{bail, ensure, Context, Result};
+    use forge_app::session_ops::session_root as workspace;
     use forge_runtime::{
         launcher::Endpoint,
         unix::{Request, Response},
@@ -969,8 +970,10 @@ mod local {
                     continue;
                 };
                 notices.push(forge_app::ReportNotice {
+                    kind: forge_app::NoticeKind::TaskReport,
                     task: task.id,
                     controller: task.controller,
+                    controller_name: None,
                     worker: task.worker,
                     worker_name: task.worker_name,
                     label: match event.report.as_ref().map(|r| r.status) {
@@ -1074,11 +1077,8 @@ mod local {
                 &task.controller,
                 task.controller_name.as_deref(),
             );
-            task.worker_name = session_name(
-                Some(sessions),
-                &task.worker,
-                task.worker_name.as_deref(),
-            );
+            task.worker_name =
+                session_name(Some(sessions), &task.worker, task.worker_name.as_deref());
             if !task.tracked {
                 let report = read_record(&self.report_path(&task.id)?)?;
                 return Ok(TaskView {
@@ -1128,11 +1128,8 @@ mod local {
                     &task.controller,
                     task.controller_name.as_deref(),
                 );
-                task.worker_name = session_name(
-                    Some(sessions),
-                    &task.worker,
-                    task.worker_name.as_deref(),
-                );
+                task.worker_name =
+                    session_name(Some(sessions), &task.worker, task.worker_name.as_deref());
                 let mut decision = None;
                 let attempt_id = if task.tracked {
                     let state = self.state(&task)?;
@@ -1327,15 +1324,6 @@ mod local {
         }
     }
 
-    fn workspace(session: &SessionInfo) -> Result<PathBuf> {
-        session
-            .workspace
-            .as_ref()
-            .unwrap_or(&session.cwd)
-            .canonicalize()
-            .context("workspace unavailable")
-    }
-
     fn live(session: &SessionInfo) -> bool {
         session.is_agent && session.pid.is_some() && session.exit_code.is_none()
     }
@@ -1395,6 +1383,8 @@ mod local {
         })
     }
 
+    // Keep distinct tracking, authorization, preparation and delivery inputs at the send boundary.
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn tracked_send(
         runtime: &Path,
         sessions: &[SessionInfo],
@@ -2386,9 +2376,7 @@ mod local {
 }
 
 #[cfg(unix)]
-pub(crate) use local::{
-    composer_state, report_notices, start_file_report_pump, tracked_send,
-};
+pub(crate) use local::{composer_state, report_notices, start_file_report_pump, tracked_send};
 
 #[cfg(unix)]
 pub fn run(command: AgentCommand) -> anyhow::Result<()> {

@@ -6,8 +6,9 @@ leader or another Group type. Click the existing sidebar Group name to open
 its chat. Chat and Agent CLI collaboration share the existing Context binding
 and guarded runtime notification path.
 
-Status: development build. The Group-chat surface is not part of an older
-published Forge binary; an existing running instance retains its own code.
+Version: v0.8.0. Group chat is not in the older
+v0.7.2 download. Check the published GitHub release and `forge --version`
+before trying this guide; an existing running instance retains its own code.
 Mechanics are covered by real runtime/PTY tests with mock Agents. Separate
 opt-in trials used real models and real native Droid sessions
 (see [Evidence](#evidence)). These are not guarantees for every Agent profile
@@ -24,11 +25,36 @@ or every task.
   (`FORGE_SESSION_ID`, otherwise process ancestry). A human Send has a reserved
   non-session author, displayed as `You` in the chat and `User (Group UI)` by
   the CLI. JSON includes `author_is_user`.
-- An existing guarded reminder to a quiet Agent when directed work, an answer,
-  or an explicitly addressed human message is waiting. It is a fixed line
-  without message content, not a direct injection of the chat text.
+- A guarded reminder to a quiet Agent when directed work, an answer,
+  or an explicitly addressed human message is waiting. Small relevant
+  unread messages may be included as bounded data; longer updates remain
+  available through `group catchup` and `group show`.
+- One durable Group registry per workspace, separate from a window's
+  layout/recovery snapshot. Updated Forge windows share Group identities,
+  names, placements and Context bindings. A short transaction validates
+  exact changes against current state; another window's stale edits cannot
+  replace the whole registry. A newly created same-name Group gets a new
+  identity; deleting a placement does not merge its old Context history.
+  Window layout writer ownership and explicit offline-replacement safeguards
+  remain independent. On first use, the registry imports the previous
+  durable snapshot once; an absent or damaged initialized registry never
+  silently re-imports that snapshot.
 
 ## Group chat
+
+![Real Group chat in a Windows Terminal / WSL isolated fixture](../web/public/assets/current/group-collaboration.webp)
+
+*Two deterministic demonstration agents exchange actual Group messages through a manual fixture handoff; automatic wake and live model inference are not demonstrated.*
+
+[Member mention picker](../web/public/assets/current/group-mention.webp) · [Local image-reference composer](../web/public/assets/current/group-image.webp).
+
+Click a message body to select the entire message, including folded lines.
+Drag within a message to select a passage. Use **Copy** (Ctrl+C) or **Quote**
+(Ctrl+R) above the composer. Quote previews the selected passage above your
+draft. Click × to remove it or quote another message to replace it. Esc
+clears a selection first, then the attached quote. Send stores the original
+message number in `re` alongside your own text. The preview stays local.
+Use @mentions in your draft to notify members.
 
 Open the Agent desktop and click the Group name (its expand/collapse control
 remains separate). The panel displays the recent Group log and extends history
@@ -45,7 +71,10 @@ the panel identifies the shared context.
   Embedded email addresses are not mentions. The picker shows actual live
   members and their known profiles; unknown/ambiguous names and members that
   leave before confirmation cannot silently retarget the selection. Sending
-  uses the chosen runtime ID and rechecks live membership.
+  uses the chosen runtime ID and rechecks live membership. Use `@all`
+  with **Send** to consult the connected members in turn. Named mentions
+  such as `@Atlas @Nova` still notify those members directly. Naming someone
+  again next to `@all` keeps the wording and only includes that ID once.
 - Ctrl+G or **Goal to all** sends a shared goal to the current effective live
   members. It is an explicit snapshot of recipients; later joiners are not
   addressed or woken retroactively. A first catchup can show them the most
@@ -57,12 +86,82 @@ the panel identifies the shared context.
   existing process/session separate. Chat owns the keyboard, paste and cursor
   below existing modal precedence; merely opening chat parks the terminal
   instead of stopping it, and registry changes do not transfer a draft to a PTY.
+- Pasting an image (Ctrl+V with an image on the system clipboard, or an
+  OSC 5522 paste from the outer terminal) saves it as a PNG/JPEG up to 4 MiB
+  and displays an `[Image #n]` label in the draft; the actual text retains its
+  absolute path so the recipient can read it. Nothing is sent until you send. Files live in a mode-0700 `forge-group-images-<uid>` directory under
+  the temp directory (mode 0600), for 7 days and at most 64 files, so
+  same-user Agents on the node can read the path later. Binary data is never
+  sent to an Agent. An outer paste is bound to the exact visible draft: a
+  different Group, a sent draft, any key or click, or an 8 second delay
+  discards it. Text paste is unchanged.
 
 Ordinary notes can be stored offline. An addressed send needs a successful
 current membership lookup; a goal needs at least one live member. Lookup or
 append failure keeps the draft. Retrying an unconfirmed append reuses the
 original send ID and recipient snapshot. A stored message is not a claim of
 Agent delivery, acceptance or task completion.
+
+### How @all works
+
+For ordinary single and multi-recipient human mentions, the reminder gives
+the recipient's name at send time when unambiguous. It asks for an opinion
+only on discussion prompts, read-only investigation for analysis, and an
+explicit assignment before making changes. These direct sends still notify
+independently. Only an explicit @all Send uses the sequential round below.
+
+Check `forge runtime status` for `Group @all coordination`. An older
+runtime may still be serving existing sessions after a client upgrade.
+If coordination is unavailable, Send keeps the draft. For an independent
+discussion, replace `@all` with individual mentions such as `@Atlas @Nova`.
+To enable ordered turns, save terminal work and finish active sessions
+before running `forge runtime restart` with the updated binary. Restarting
+closes sessions. Send a fresh request after checking availability.
+
+Write normally. For example, “@all What do you think of caching here?”
+invites discussion. “@all Review the cache without changing files” requests
+read-only work. “@all Implement the agreed cache plan” asks members to
+declare their scopes before implementation. The Agents interpret the
+request. Forge does not classify natural language by keywords.
+
+The Group card shows response counts and the next name while the post is
+loaded. The reminder status reflects the latest member snapshot. An
+attempt does not confirm receipt or a reply. The order follows the frozen recipients, including any names
+explicitly mentioned before @all. Each turn allows two minutes from the
+post or previous response. A skipped turn cannot count toward a work
+notice. A new human message supersedes pending coordination in this Context,
+even a plain note. It cannot retract input already queued or stop running
+work. Send a fresh @all to start over.
+
+The following protocol is for Agents. No additional human commands are
+needed. Each initial reminder includes the user request or a lookup pointer
+and earlier contributions. A direct reply to the original post counts as
+discussion. For a larger contribution the current recipient posts one
+quiet intent starting with two references in this order, for example
+`group send --intent --ref '#42' --ref plan:review 'Inspect cache invalidation'`.
+Use `plan:work` only for explicit implementation or `plan:pass` to abstain.
+For work, optionally append up to six file references, for example
+`group send --intent --ref '#42' --ref plan:work --ref write:src/cache.rs 'Implement eviction'`.
+Use workspace-relative file paths. Absolute paths, colons, parent traversal
+and unrelated extra references invalidate this turn response.
+Unrelated intents, other authors and late replies remain visible but cannot
+advance a turn. A read cursor alone never counts as a response.
+
+After all responses, reviewers can receive a read-only notice. Work notices
+go only to work declarants when all responses are work or pass and scopes
+pass the following checks. Equal work descriptions after lowercasing and
+collapsing whitespace, or the same declared file across members, hold the
+whole round. The card identifies both entry IDs. Clarify and send a fresh
+@all. Paths compare case-sensitively with either slash and ignore empty
+segments and dots. Undeclared files, aliases, symlinks and paraphrases can
+still overlap. Members should ask when unsure.
+Discussion alone produces no second notice. The final notice window is two
+minutes. Both stages use the normal guarded composer and reminder budget.
+The response count says nothing about delivery or completion. The native
+client still controls tool execution. An Agent may misunderstand or ignore
+the directions. Agreements do not grant permissions or lock files.
+Use an updated runtime host and UI together. Older hosts process tagged
+posts as ordinary notifications.
 
 ## Joining and reading context
 
@@ -97,8 +196,13 @@ The Agent selects useful commands: `forge group catchup` for updates, `status`
 for peer discovery, `search` or `show` for detail. Read `forge context` when
 shared facts matter; simple exchanges need no fixed read sequence. The
 version-matched manual is available through `forge skill show context`.
-Launch instructions and wake notices resolve the same shell-safe executable;
-the manual also renders examples for that executable. A single short direct
+Launch or first binding supplies the shell-safe executable and the turn
+protocol once per rules version. Later reminders omit the executable and
+command examples. Consultation includes the user request or a lookup pointer
+and up to 256 bytes of earlier contributions plus lookup pointers. Review
+and Work notices identify the post and each declaration by number, marking
+the recipient's declaration. Use `group show ID` for each needed entry.
+The manual also renders examples for the current executable. A single short direct
 user message may be quoted as complete message data with its entry ID,
 so an Agent can reply directly. Long, multiple, peer or group-goal messages
 stay in the log. A preview or reply does not advance the unread cursor;
@@ -122,7 +226,11 @@ model-turn state transitions were not exercised by that no-credentials test.
 
 Grok screen fallback: the guarded Group wake recognizes the observed Grok 1.0.116
 alternate-screen, single-line boxed composer with an empty body and the
-caret at its input origin. The model/permission-mode footer is structural
+caret at its input origin. For a hidden cursor, Group wake requires native
+`Done`, bracketed paste, the exact `Ctrl+.:shortcuts` layout and the
+`Build anything` placeholder in the observed foreground and background
+colors (#4e4e4e on #141414). Other themes may need manual catchup.
+The model/permission-mode footer is structural
 evidence only, not authorization; known working controls, permission/menu
 cues, nonempty content, invalid cursor/box or unknown layout prevent wake.
 The normal two-sample/epoch/revision and native-state gates still apply.
@@ -153,7 +261,7 @@ post. The user-authored Context is not an Agent scratchpad.
 | `forge group send "text" [--to @name[,@b]] [--reply ID] [--intent / --decision] [--ref R] [--key K]` | Send once to the shared log. No recipient means ordinary quiet chat; explicit `--to` queues a safe directed notification. `--reply` links a message independently; answering a directed parent without new recipients may notify its author (up to two direct replies per addressee). `--intent` declares work; `--decision` records a conclusion. |
 | `forge group catchup [--peek] [--max-bytes N] [--json]` | First: latest goal background if not addressed to you, decisions, recent entries, open requests and direct traffic; later: only new entries. Excess direct traffic is paged, not skipped. `--peek` does not advance |
 | `forge group log [--since N] [--limit N] [--from M] [--tag T] [--full] [--json]` | Read the record |
-| `forge group show <id>` | One entry in full with replies |
+| `forge group show <id> [--full] [--json]` | Selected entry in full; bounded recent reply excerpts by default, all direct reply bodies with `--full` |
 | `forge group search words… [--from] [--tag] [--ref] [--limit] [--full]` | Search the whole record |
 
 Text can come from stdin (omit the argument). Use one send command for normal
@@ -166,11 +274,15 @@ only its author again is equivalent to an ordinary reply, not a new request.
 A plain reply to an ordinary message does not start a new notification chain. A directed message is a request for attention, not an
 assignment or required reply. Writes print a receipt with the entry number,
 notification state (queued is not receipt), and your unread count. If a
-member has an existing read cursor and exactly one short, structurally related
-new peer message, a successful nonduplicate send can show it as a bounded
-preview. This is working data only, does not advance the read cursor, and
-never authorizes an action or produces another reminder. Long, multiple or
-unrelated messages stay available through catchup.
+member has an existing read cursor, a successful nonduplicate send can include
+complete short related peer messages in a bounded preview (512 bytes).
+Only shared or caller-addressed messages are previewed; other messages stay
+available through explicit Group reads. JSON `preview.entries` contains the
+included messages, and `unpreviewed` counts the remaining unread entries.
+A preview is working data, not a read acknowledgement: it never moves the
+cursor, authorizes an action or creates another reminder. Use catchup for
+unread context that matters before making a decision, and for omitted
+messages; a send receipt just supplements subsequent decisions.
 Errors say what to do next (unknown or ambiguous `@name` lists the members;
 an unbound session explains how to bind; a departed member says so).
 Write commands are idempotent with `--key`: the same author and key with the
@@ -179,15 +291,26 @@ Identical Agent entries from the same author within 120 s are de-duplicated as
 well. A deliberate new human send is distinct; its retry key, not repeated
 text alone, deduplicates an uncertain write.
 
-`--ref` takes a file path, `commit:SHA` or `task:ID`, and `search --ref` finds
-entries about it.
+`--ref` takes a file path, `commit:SHA`, `task:ID` or an exact Group entry
+number written as `'#12'`, and `search --ref` finds entries about it. For
+substantial shared work, consider a quiet, topic-linked declaration:
+`forge group send --intent --ref '#12' "reviewing the image cache"`.
+The same receipt can include a bounded summary of other connected members'
+latest declarations in that topic, using the existing reply ancestry
+(`--reply 12` also supplies an anchor but retains normal reply delivery).
+It does not infer task ownership, require exclusive claims, change read
+cursors or wake anyone. Missing peers may have no matching declaration;
+unresolved or conflicting anchors yield no view. A later intent from the
+same member replaces the older one, including when they switch topics.
+Use `group show ID` for the original declaration and preserve the chat history.
 
 ## Member status: three kinds of fact
 
 `status` never mixes sources.
 
 - **Observed** (runtime): alive or exited, profile, stable Agent name (`Atlas`, `Nova`, or custom `--name`/rename, separate from CLI type and dynamic window titles), pid.
-- **Declared** (the member's own `send --intent`): what it says it is doing.
+- **Declared** (the member's own `send --intent`): a short preview of what it
+  says it is doing, with the exact declaration entry ID for `show`.
 - **Left**: authors in the log whose session is gone. They stay listed so that
   a directed message to them remains visible as unreplied or departed.
 
@@ -260,6 +383,11 @@ Wake only works where Forge can recognise the Agent composer (currently the
 agent-wake. For other profiles nothing is typed; `catchup` still works and
 `status` tells the member who is waiting on them.
 
+An idle Droid can receive reminders again after ordinary keyboard or mouse
+input once the PTY produces fresh output and Forge verifies the styled empty
+placeholder twice. A blank line alone cannot clear the input guard. A timed-out
+coordination turn needs a new request.
+
 ## Context cost
 
 - Bootstrap: one short, optional collaboration hint added to the existing Context
@@ -277,7 +405,14 @@ agent-wake. For other profiles nothing is typed; `catchup` still works and
   a cursor does not prove that the model consumed the output. The newest non-addressed human goal on
   first catchup is a separate historical summary (JSON `background_goal`,
   `history_only: true`), capped at half the display budget and at 512 bytes.
-  JSON framing and metadata are extra.
+  JSON framing and metadata are extra. The short safety note identifies
+  message provenance and keeps scope/native approvals explicit; one reply
+  hint is sufficient even for several addressed entries.
+- Progressive detail: `show ID` returns that entry in full, with up to six
+  recent reply previews under a shared 1536-byte display budget; omitted
+  replies are counted. Use a reply's own ID for its full body or
+  `show ID --full` for every direct reply. Neither status nor show advances
+  the unread cursor.
 - Entry text limit 4096 bytes, Agent refs ≤ 8, Agent ask recipients ≤ 4,
   explicit human recipients ≤ 64. Input validation rejects invalid keys or
   recipients and NUL; the UI filters control characters, and CLI rendering

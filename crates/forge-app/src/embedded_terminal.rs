@@ -28,6 +28,7 @@ type MouseTracking = (
 );
 
 mod cwd;
+mod inline_images;
 mod input;
 mod location;
 mod paint;
@@ -37,7 +38,7 @@ mod remote;
 mod retained_history;
 pub(super) use recovery::RestorableTab;
 pub(super) use retained_history::HistorySnapshot;
-mod clipboard_bridge;
+pub(crate) mod clipboard_bridge;
 mod protocol;
 mod search;
 mod selection;
@@ -88,15 +89,24 @@ struct TerminalCallbacks {
     program_status: forge_runtime::program_status::ProgramStatus,
     colors: forge_runtime::terminal_colors::TerminalColors,
     clipboard: clipboard_bridge::Bridge,
+    inline_images: Arc<Mutex<inline_images::InlineImageStore>>,
 }
 
 impl vt100::Callbacks for TerminalCallbacks {
     fn full_reset(&mut self, _: &mut vt100::Screen) {
         self.program_status.full_reset();
+        if let Ok(mut imgs) = self.inline_images.lock() {
+            imgs.clear();
+        }
     }
-    fn unhandled_osc(&mut self, _: &mut vt100::Screen, params: &[&[u8]]) {
+    fn unhandled_osc(&mut self, screen: &mut vt100::Screen, params: &[&[u8]]) {
         if self.clipboard.osc(params) {
             return;
+        }
+        if let Ok(mut imgs) = self.inline_images.lock() {
+            if imgs.handle_osc(screen, self.discarded_rows, params) {
+                return;
+            }
         }
         if let Some(reply) = self.colors.osc(params) {
             if !reply.is_empty() {
@@ -410,6 +420,8 @@ impl EmbeddedTerminal {
         let _ = (name, custom);
         Ok(())
     }
+    // Preserve the launch fields at the remote/local boundary.
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn start_persistent(
         cwd: &Path,
         width: u16,
@@ -563,7 +575,11 @@ impl EmbeddedTerminal {
                 Some(&profile.id),
                 profile.is_agent,
             )?;
-            forge_runtime::launch_env::normalize_grok_terminal(&mut cmd, Some(&profile.id), profile.is_agent);
+            forge_runtime::launch_env::normalize_grok_terminal(
+                &mut cmd,
+                Some(&profile.id),
+                profile.is_agent,
+            );
         }
         let child = pty.slave.spawn_command(cmd)?;
         // A shell's own foreground group is not a mouse-aware child. Explicit
@@ -602,6 +618,7 @@ impl EmbeddedTerminal {
                 colors: forge_runtime::terminal_colors::TerminalColors::from_colorfgbg(
                     std::env::var("COLORFGBG").ok().as_deref(),
                 ),
+                inline_images: Default::default(),
             },
         )));
         // Seed only the local display parser before the PTY reader starts.
@@ -672,6 +689,12 @@ impl EmbeddedTerminal {
                         } else {
                             break;
                         };
+                        if bytes[..n].windows(4).any(|w| w == b"\x1b[2J") {
+                            let alt = parser.screen().alternate_screen();
+                            if let Ok(mut imgs) = parser.callbacks().inline_images.lock() {
+                                imgs.clear_screen(alt);
+                            }
+                        }
                         protocol.output(&mut parser, foreground, &bytes[..n]);
                         let parsed_revision =
                             read_parser_revision.fetch_add(1, Ordering::Release) + 1;
@@ -1410,7 +1433,13 @@ impl EmbeddedTerminal {
             && self.is_focused()
         {
             self.service_clipboard_reads(false);
-            let data = clipboard_bridge::Payload::native();
+            let target = self.capture_image_target();
+            // Only consume a one-shot image for a verified attachment target.
+            // Other children may read the clipboard themselves on Ctrl+V.
+            let data = clipboard_bridge::Payload::native(target.is_some());
+            if target.is_some() && data.image_bytes().is_some() {
+                return self.paste_image_payload(data, target);
+            }
             if let Ok(mut parser) = self.parser.lock() {
                 parser.callbacks_mut().clipboard.grant(data);
             }
@@ -2074,6 +2103,18 @@ impl EmbeddedTerminal {
                         scrolled_back: screen.scrollback() != 0,
                         first_row: Self::first_buffer_row(&parser),
                         colors: parser.callbacks().colors.clone(),
+                        inline_images: parser
+                            .callbacks()
+                            .inline_images
+                            .lock()
+                            .map(|mut imgs| {
+                                imgs.visible_for_screen(
+                                    screen,
+                                    Self::first_buffer_row(&parser),
+                                    size,
+                                )
+                            })
+                            .unwrap_or_default(),
                     },
                 ));
             } else if !waiting_for_frame {
@@ -2128,6 +2169,7 @@ impl EmbeddedTerminal {
                         scrolled_back: true,
                         first_row,
                         colors,
+                        inline_images: Vec::new(),
                     },
                 ));
             } else if let Some(frame) = self.selection_frame.as_mut() {
@@ -2189,6 +2231,7 @@ impl EmbeddedTerminal {
                 host_selection: self.selection.is_some(),
                 block_selection: self.selection_gesture.unit == selection::Unit::Block,
                 search: &self.search,
+                image_protocol: crate::outer_image_protocol::current(),
             },
         );
         if self.search.open {
@@ -2460,6 +2503,7 @@ mod native_pty_tests {
                     program_status: Default::default(),
                     clipboard: Default::default(),
                     colors: Default::default(),
+                    inline_images: Default::default(),
                 },
             );
             (parser, title)
@@ -2586,6 +2630,7 @@ mod native_pty_tests {
                 program_status: Default::default(),
                 clipboard: Default::default(),
                 colors: Default::default(),
+                inline_images: Default::default(),
             },
         );
         parser.process(b"\x1b[3;7H\x1b[");
@@ -3271,6 +3316,7 @@ mod tests {
                 program_status: Default::default(),
                 clipboard: Default::default(),
                 colors: Default::default(),
+                inline_images: Default::default(),
             },
         );
         parser.process(b"\x1b]52;c;Rk9SR0VfTkFUSVZFX0NPUFk=");
@@ -3318,6 +3364,7 @@ mod tests {
                 program_status: Default::default(),
                 clipboard: Default::default(),
                 colors: Default::default(),
+                inline_images: Default::default(),
             },
         )));
         term.parser
@@ -3470,6 +3517,7 @@ mod tests {
                 program_status: Default::default(),
                 clipboard: Default::default(),
                 colors: Default::default(),
+                inline_images: Default::default(),
             },
         )));
         term.parser
@@ -3789,6 +3837,7 @@ mod tests {
                 program_status: Default::default(),
                 clipboard: Default::default(),
                 colors: Default::default(),
+                inline_images: Default::default(),
             },
         )));
         term.parser.lock().unwrap().process(b"alpha beta\r\nsecond");
@@ -3913,6 +3962,7 @@ mod tests {
                 program_status: Default::default(),
                 clipboard: Default::default(),
                 colors: Default::default(),
+                inline_images: Default::default(),
             },
         )));
         {
@@ -4050,6 +4100,7 @@ mod tests {
                 program_status: Default::default(),
                 clipboard: Default::default(),
                 colors: Default::default(),
+                inline_images: Default::default(),
             },
         );
         embedded.parser.lock().unwrap().process(b"\x1b[2J\x1b[HOLD");
@@ -4266,6 +4317,7 @@ mod tests {
                 program_status: Default::default(),
                 clipboard: Default::default(),
                 colors: Default::default(),
+                inline_images: Default::default(),
             },
         )));
         // Isolate revisions and sync gate from the real child reader.
@@ -4334,6 +4386,7 @@ mod tests {
                 program_status: Default::default(),
                 clipboard: Default::default(),
                 colors: Default::default(),
+                inline_images: Default::default(),
             },
         )));
         embedded.visible = true;

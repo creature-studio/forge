@@ -259,9 +259,6 @@ impl App {
     }
 
     pub(super) fn reveal_file_with_focus(&mut self, path: PathBuf, line: usize, focus: PaneFocus) {
-        // A fresh explicit location (e.g. a search result) supersedes a
-        // previously requested tab bookmark, even for the same path.
-        self.workspace_tabs.cancel_unrelated_restore(None);
         // Git may discover a repository above the current Files root. The
         // target cannot appear in that narrower tree until it is rooted at
         // the repository, so switch only when the target is actually outside.
@@ -273,12 +270,17 @@ impl App {
                     return;
                 }
                 self.switch_workspace(repo);
-                if !path.starts_with(self.files.root()) { return; }
+                if !path.starts_with(self.files.root()) {
+                    return;
+                }
             } else {
                 self.session.status = "File is outside the current workspace".into();
                 return;
             }
         }
+        // Only an accepted location supersedes a pending bookmark, even
+        // when both requests refer to the same file.
+        self.workspace_tabs.cancel_unrelated_restore(None);
         self.session.activity = ActivityTab::Files;
         self.session.focus = PaneFocus::List;
         self.files.begin_reveal(&path);
@@ -334,8 +336,12 @@ impl App {
         if self.write_busy() || path == self.files.root() {
             return;
         }
-        if !self.request_editor_exit() { return; }
-        if self.editing.in_preview { self.park_inline_editor(); }
+        if !self.request_editor_exit() {
+            return;
+        }
+        if self.editing.in_preview {
+            self.park_inline_editor();
+        }
         self.change_desktop(desktop::Desktop::Files);
         self.save_workspace_state();
         // Capture identity (absolute path) rather than a fragile row index.

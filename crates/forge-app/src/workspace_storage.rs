@@ -9,6 +9,9 @@ use std::{
     fs::{File, OpenOptions},
 };
 
+mod shared_groups;
+use shared_groups::{SharedGroups, Stamp};
+
 const VERSION: u32 = 1;
 const MAX_BYTES: u64 = 1024 * 1024;
 const MAX_TERMINAL_BYTES: u64 = 8 * 1024 * 1024;
@@ -52,6 +55,7 @@ pub(super) struct Store {
     // A denied session cannot later overwrite a newer snapshot.
     leases: HashMap<PathBuf, Option<File>>,
     protected_files: HashSet<PathBuf>,
+    shared_baselines: std::sync::Mutex<HashMap<PathBuf, (SharedGroups, Stamp)>>,
     written: std::sync::Mutex<HashMap<PathBuf, [u8; 32]>>,
 }
 
@@ -77,6 +81,7 @@ impl Store {
             directory,
             leases: HashMap::new(),
             protected_files: HashSet::new(),
+            shared_baselines: Default::default(),
             written: Default::default(),
         }
     }
@@ -197,10 +202,10 @@ impl Store {
     }
 
     pub(super) fn terminal_snapshot_path(&self, root: &Path) -> Result<PathBuf> {
-        Ok(self.identity(root)?.1.with_file_name("terminals.json"))
+        Ok(self.identity(root)?.1.with_file_name("groups.json"))
     }
 
-    pub(super) fn load_tabs(&self, root: &Path) -> Result<terminal_sessions::RestorableGroup> {
+    fn load_legacy_tabs(&self, root: &Path) -> Result<terminal_sessions::RestorableGroup> {
         let (identity, path) = self.identity(root)?;
         let Some(state): Option<TerminalSnapshot> =
             read_json(&path.with_file_name("terminals.json"), MAX_TERMINAL_BYTES)?
@@ -211,9 +216,39 @@ impl Store {
             state.version == VERSION && state.root == identity,
             "terminal state identity/version mismatch"
         );
-        let mut group = state.group;
-        crate::group_context::import_bindings(&mut group);
-        Ok(group)
+        Ok(state.group)
+    }
+
+    pub(super) fn load_tabs(&self, root: &Path) -> Result<terminal_sessions::RestorableGroup> {
+        let shared = self.load_shared_groups(root)?;
+        // Once shared authority exists, an absent/broken old window record
+        // must not hide its groups or bindings. The App separately protects
+        // malformed presentation files from replacement.
+        let mut local = self.load_legacy_tabs(root).unwrap_or_default();
+        // Legacy presentations used sparse first-member ranks. Normalize
+        // selected/index ranks before the independent registry adds modern
+        // Group records, otherwise restore_descriptors cannot detect them.
+        if local.groups.is_empty() && local.next_group_id == 0 {
+            local.selected_rank = local.selected_rank.and_then(|rank| {
+                local
+                    .tabs
+                    .iter()
+                    .position(|tab| tab.sidebar_rank == Some(rank))
+                    .map(|i| i as u64)
+            });
+            for (i, tab) in local.tabs.iter_mut().enumerate() {
+                tab.sidebar_rank = Some(i as u64);
+            }
+        }
+        Ok(shared.overlay(local))
+    }
+
+    /// Group authority, independent of any window snapshot being readable.
+    pub(super) fn load_group_tabs(
+        &self,
+        root: &Path,
+    ) -> Result<terminal_sessions::RestorableGroup> {
+        self.read_group_tabs(root)
     }
 
     fn save_tabs(&self, root: &Path, group: terminal_sessions::RestorableGroup) -> Result<()> {
@@ -259,25 +294,59 @@ impl App {
     /// Atomically replace one offline launch record on disk. Do not mutate
     /// the in-memory old descriptor until this exact workspace save succeeds.
     pub(super) fn persist_offline_replacement(
-        &mut self, root: &Path, old_id: &str, new_id: &str,
+        &mut self,
+        root: &Path,
+        old_id: &str,
+        new_id: &str,
     ) -> anyhow::Result<()> {
-        let store = self.workspace_storage.as_mut()
+        let store = self
+            .workspace_storage
+            .as_mut()
             .ok_or_else(|| anyhow::anyhow!("Workspace persistence unavailable"))?;
         let mut groups = self.terminals.snapshot_groups(self.config.terminal_history);
-        let mut group = groups.remove(root)
+        let mut group = groups
+            .remove(root)
             .ok_or_else(|| anyhow::anyhow!("Workspace terminal snapshot unavailable"))?;
-        anyhow::ensure!(group.tabs.iter().filter(|t| t.runtime_id.as_deref() == Some(old_id)).count() == 1
-            && group.tabs.iter().filter(|t| t.runtime_id.as_deref() == Some(new_id)).count() == 1,
-            "Offline replacement snapshot identity mismatch");
-        group.tabs.retain(|tab| tab.runtime_id.as_deref() != Some(old_id));
+        anyhow::ensure!(
+            group
+                .tabs
+                .iter()
+                .filter(|t| t.runtime_id.as_deref() == Some(old_id))
+                .count()
+                == 1
+                && group
+                    .tabs
+                    .iter()
+                    .filter(|t| t.runtime_id.as_deref() == Some(new_id))
+                    .count()
+                    == 1,
+            "Offline replacement snapshot identity mismatch"
+        );
+        group
+            .tabs
+            .retain(|tab| tab.runtime_id.as_deref() != Some(old_id));
         group.manually_detached.remove(old_id);
+        // Offline launch replacement also changes a window recovery record;
+        // preserve the existing writer/commit guard and leave in-memory
+        // descriptors untouched until the caller confirms the replacement.
         store.claim(root)?;
-        store.save_tabs(root, group)
+        let shared = store.save_shared_groups(root, &group)?;
+        store.save_tabs(root, shared.overlay(group))
     }
 
-    pub(super) fn save_workspace_state(&mut self) {
+    pub(super) fn save_workspace_state(&mut self) -> bool {
         let Some(store) = &mut self.workspace_storage else {
-            return;
+            // Pure UI unit fixtures explicitly disable persistence and test
+            // only their in-memory projection. Actual Store fixtures and
+            // PTY integration tests exercise the transaction path; shipping
+            // builds never report Group edits successful without a Store.
+            #[cfg(test)]
+            return true;
+            #[cfg(not(test))]
+            {
+                self.session.status = "Group persistence unavailable".into();
+                return false;
+            }
         };
         let mut errors = Vec::new();
         if let Err(error) = store.claim(self.files.root()).and_then(|()| {
@@ -291,20 +360,110 @@ impl App {
                 },
             )
         }) {
-            errors.push(format!("Workspace save: {error}"));
+            errors.push(format!(
+                "Window layout save: {error} (Group state is shared)"
+            ));
         }
         // Independently persist all visited PTY groups, never move a live
         // terminal to the currently visible project's identity.
+        let active_root = terminal_sessions::TerminalSessions::root_key(self.files.root());
         let groups = self.terminals.snapshot_groups(self.config.terminal_history);
+        let mut group_ok = true;
         for (root, group) in groups {
+            // Group state is independent of the lifetime window writer lease.
+            // Compare against this window's last observed authority, merge only
+            // changed identities, and repaint the authoritative result.
+            let shared = match store.save_shared_groups(&root, &group) {
+                Ok(shared) => shared,
+                Err(error) => {
+                    if root == active_root {
+                        group_ok = false;
+                    }
+                    let status = format!("Group state not saved: {error}; refresh and retry");
+                    self.session.status = status.clone();
+                    errors.push(status);
+                    if let Ok(current) = store.load_shared_groups(&root) {
+                        self.terminals
+                            .apply_shared_groups(&root, current.overlay(group));
+                    }
+                    continue;
+                }
+            };
+            let merged = shared.overlay(group);
+            self.terminals.apply_shared_groups(&root, merged.clone());
             if let Err(error) = store
                 .claim(&root)
-                .and_then(|()| store.save_tabs(&root, group))
+                .and_then(|()| store.save_tabs(&root, merged))
             {
-                errors.push(format!("Terminal state save {}: {error}", root.display()));
+                errors.push(format!(
+                    "Window terminal layout {}: {error} (Group state is shared)",
+                    root.display()
+                ));
             }
         }
         self.session.persistence_error = (!errors.is_empty()).then(|| errors.join("; "));
+        group_ok
+    }
+
+    pub(super) fn shared_placement_exists(
+        &self,
+        root: &Path,
+        id: u64,
+        context: u64,
+    ) -> Result<bool> {
+        #[cfg(test)]
+        if self.workspace_storage.is_none() {
+            return Ok(self
+                .terminals
+                .group(root, id)
+                .is_some_and(|g| g.context_id() == context));
+        }
+        let store = self
+            .workspace_storage
+            .as_ref()
+            .context("Group persistence unavailable")?;
+        store.shared_placement_exists(root, id, context)
+    }
+
+    pub(super) fn shared_groups_changed(&self) -> bool {
+        self.workspace_storage
+            .as_ref()
+            .is_some_and(|store| store.shared_groups_changed(self.files.root()))
+    }
+
+    /// Pull authoritative peer-window edits without replacing a local PTY,
+    /// active selection, or input draft. Called before Group mutations and on
+    /// the existing cheap Group metadata tick.
+    pub(super) fn refresh_shared_groups(&mut self) -> bool {
+        let root = terminal_sessions::TerminalSessions::root_key(self.files.root());
+        let Some(store) = &self.workspace_storage else {
+            #[cfg(test)]
+            return true;
+            #[cfg(not(test))]
+            {
+                self.session.status = "Group persistence unavailable".into();
+                return false;
+            }
+        };
+        if !store.shared_groups_changed(&root) {
+            return true;
+        }
+        match store.load_shared_groups(&root) {
+            Ok(shared) => {
+                let snapshot = self
+                    .terminals
+                    .snapshot_groups(self.config.terminal_history)
+                    .remove(&root)
+                    .unwrap_or_default();
+                self.terminals
+                    .apply_shared_groups(&root, shared.overlay(snapshot));
+                true
+            }
+            Err(error) => {
+                self.session.status = format!("Group state unavailable: {error}");
+                false
+            }
+        }
     }
 
     pub(super) fn restore_workspace_state(&mut self) {
@@ -316,6 +475,9 @@ impl App {
             let message = format!("Workspace persistence read-only: {error}");
             self.session.status = message.clone();
             self.session.write_status = Some(message);
+        }
+        if store.load_legacy_tabs(&root).is_err() {
+            store.protect(&root, "terminals.json");
         }
         let loaded = if self.terminals.has_loaded(&root) {
             None
@@ -591,8 +753,8 @@ mod tests {
     #[cfg(unix)]
     #[tokio::test]
     async fn group_context_binding_survives_move_and_can_be_shared() {
-        use std::os::unix::fs::PermissionsExt;
         use crate::group_context::Binding;
+        use std::os::unix::fs::PermissionsExt;
         let temp = tempfile::tempdir().unwrap();
         let root = temp.path().join("repo");
         std::fs::create_dir(&root).unwrap();
@@ -615,32 +777,70 @@ mod tests {
         std::fs::write(&one_file, "first").unwrap();
         std::fs::write(&two_file, "second").unwrap();
         app.shell_profiles = Some(vec![embedded_terminal::shell::ShellProfile {
-            id: "fixture:agy".into(), name: "AGY fixture".into(), is_agent: true,
-            command: executable, args: vec![], env: Default::default(), cwd: None,
+            id: "fixture:agy".into(),
+            name: "AGY fixture".into(),
+            is_agent: true,
+            command: executable,
+            args: vec![],
+            env: Default::default(),
+            cwd: None,
         }]);
         app.choose_group_agent_profile(root.clone(), one, 0);
         let id = app.terminals.active.as_ref().unwrap().id;
-        assert_eq!(app.terminals.active.as_ref().unwrap().context_binding, Binding::Bound(one));
-        let rule = std::fs::read_to_string(root.join(format!(".forge/contexts/{one}/agy/AGENTS.md"))).unwrap();
+        assert_eq!(
+            app.terminals.active.as_ref().unwrap().context_binding,
+            Binding::Bound(one)
+        );
+        let rule =
+            std::fs::read_to_string(root.join(format!(".forge/contexts/{one}/agy/AGENTS.md")))
+                .unwrap();
         assert!(rule.contains(one_file.to_str().unwrap()));
         assert!(app.set_session_group(id, "Two"));
-        assert_eq!(app.terminals.get(id).unwrap().context_binding, Binding::Bound(one));
+        assert_eq!(
+            app.terminals.get(id).unwrap().context_binding,
+            Binding::Bound(one)
+        );
         assert!(app.set_session_group(id, ""));
-        assert_eq!(app.terminals.get(id).unwrap().context_binding, Binding::Bound(one));
+        assert_eq!(
+            app.terminals.get(id).unwrap().context_binding,
+            Binding::Bound(one)
+        );
         assert!(app.bind_group_context(&root, two, "One"));
         app.choose_group_agent_profile(root.clone(), two, 0);
         let other = app.terminals.active.as_ref().unwrap().id;
-        assert_eq!(app.terminals.active.as_ref().unwrap().context_binding, Binding::Bound(one));
+        assert_eq!(
+            app.terminals.active.as_ref().unwrap().context_binding,
+            Binding::Bound(one)
+        );
         assert!(app.bind_group_context(&root, two, ""));
-        assert_eq!(app.terminals.get(other).unwrap().context_binding, Binding::Bound(one));
-        let saved = app.workspace_storage.as_ref().unwrap().load_tabs(&root).unwrap();
-        assert_eq!(saved.tabs.iter().filter(|t| t.context_binding == Binding::Bound(one)).count(), 2);
+        assert_eq!(
+            app.terminals.get(other).unwrap().context_binding,
+            Binding::Bound(one)
+        );
+        let saved = app
+            .workspace_storage
+            .as_ref()
+            .unwrap()
+            .load_tabs(&root)
+            .unwrap();
+        assert_eq!(
+            saved
+                .tabs
+                .iter()
+                .filter(|t| t.context_binding == Binding::Bound(one))
+                .count(),
+            2
+        );
         assert!(!root.join(".forge/sessions").exists());
         app.close_terminal_tab_now(id);
         app.close_terminal_tab_now(other);
         assert_eq!(std::fs::read_to_string(&one_file).unwrap(), "first");
         assert_eq!(std::fs::read_to_string(&two_file).unwrap(), "second");
-        assert!(app.session.persistence_error.is_none(), "{:?}", app.session.persistence_error);
+        assert!(
+            app.session.persistence_error.is_none(),
+            "{:?}",
+            app.session.persistence_error
+        );
     }
 
     #[test]
@@ -792,31 +992,60 @@ mod tests {
         let new = tab("new", 1);
         let mut store = Store::new(temp.path().join("state"));
         store.claim(&root).unwrap();
-        store.save_tabs(&root, terminal_sessions::RestorableGroup {
-            tabs: vec![old.clone(), other.clone()],
-            ..Default::default()
-        }).unwrap();
+        store
+            .save_tabs(
+                &root,
+                terminal_sessions::RestorableGroup {
+                    tabs: vec![old.clone(), other.clone()],
+                    ..Default::default()
+                },
+            )
+            .unwrap();
         app.workspace_storage = Some(store);
         app.terminals.put_saved_back(&root, 0, old.clone());
         app.terminals.put_saved_back(&root, 1, other.clone());
         // Before a unique new ID exists, reject and preserve both slots.
-        assert!(app.persist_offline_replacement(&root, "old", "new").is_err());
+        assert!(app
+            .persist_offline_replacement(&root, "old", "new")
+            .is_err());
         assert_eq!(app.terminals.saved_tabs(&root).len(), 2);
         app.terminals.put_saved_back(&root, 2, new.clone());
         // Simulate an actual competing workspace writer veto.
         let mut read_only = Store::new(temp.path().join("state"));
         assert!(read_only.claim(&root).is_err());
         let writer = app.workspace_storage.replace(read_only).unwrap();
-        assert!(app.persist_offline_replacement(&root, "old", "new").is_err());
+        assert!(app
+            .persist_offline_replacement(&root, "old", "new")
+            .is_err());
         assert!(app.terminals.saved_tabs(&root).contains(&old));
-        assert!(writer.load_tabs(&root).unwrap().tabs.iter().any(|t| t.runtime_id.as_deref()==Some("old")));
+        assert!(writer
+            .load_tabs(&root)
+            .unwrap()
+            .tabs
+            .iter()
+            .any(|t| t.runtime_id.as_deref() == Some("old")));
         app.workspace_storage = Some(writer);
-        app.persist_offline_replacement(&root, "old", "new").unwrap();
-        let saved = app.workspace_storage.as_ref().unwrap().load_tabs(&root).unwrap();
+        app.persist_offline_replacement(&root, "old", "new")
+            .unwrap();
+        let saved = app
+            .workspace_storage
+            .as_ref()
+            .unwrap()
+            .load_tabs(&root)
+            .unwrap();
         assert_eq!(saved.tabs.len(), 2);
-        assert!(saved.tabs.iter().any(|t| t.runtime_id.as_deref()==Some("new")));
-        assert!(saved.tabs.iter().any(|t| t.runtime_id.as_deref()==Some("other")));
-        assert!(app.terminals.saved_tabs(&root).contains(&old), "commit helper must not remove in-memory record");
+        assert!(saved
+            .tabs
+            .iter()
+            .any(|t| t.runtime_id.as_deref() == Some("new")));
+        assert!(saved
+            .tabs
+            .iter()
+            .any(|t| t.runtime_id.as_deref() == Some("other")));
+        assert!(
+            app.terminals.saved_tabs(&root).contains(&old),
+            "commit helper must not remove in-memory record"
+        );
     }
 
     #[tokio::test]

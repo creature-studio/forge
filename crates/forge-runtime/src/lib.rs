@@ -341,6 +341,15 @@ impl Session {
             }
         }
         command.env("TERM", "xterm-256color");
+        command.env_remove("TMUX");
+        command.env_remove("TMUX_PANE");
+        if command
+            .get_env("TERM_PROGRAM")
+            .and_then(|v| v.to_str())
+            .is_none_or(|v| v.trim().is_empty())
+        {
+            command.env("TERM_PROGRAM", "iTerm.app");
+        }
         // Override any inherited ID; each child belongs to exactly this PTY.
         command.env("FORGE_SESSION_ID", id);
         // Role is derived from authoritative launch metadata, never inherited.
@@ -714,11 +723,26 @@ pub struct HostInfo {
     /// Only an explicit positive capability permits wake-enabled dispatch.
     #[serde(default)]
     pub agent_wake: bool,
+    /// Older hosts can deliver direct reminders but cannot schedule @all turns.
+    #[serde(default)]
+    pub group_coordination: bool,
     #[serde(default)]
     pub guarded_input: bool,
     #[serde(default)]
     pub session_rename: bool,
 }
+#[test]
+fn legacy_agent_wake_does_not_imply_group_coordination() {
+    let host = Host::default();
+    assert!(!host.status().group_coordination);
+    host.set_agent_wake(true);
+    assert!(host.status().group_coordination);
+    let mut legacy = serde_json::to_value(host.status()).unwrap();
+    legacy.as_object_mut().unwrap().remove("group_coordination");
+    let info: HostInfo = serde_json::from_value(legacy).unwrap();
+    assert!(info.agent_wake && !info.group_coordination);
+}
+
 struct Registry {
     shutting_down: bool,
     next: u64,
@@ -792,13 +816,15 @@ impl Host {
 
     pub fn status(&self) -> HostInfo {
         let reg = self.registry.lock().unwrap();
+        let wake = self.agent_wake.load(Ordering::Acquire);
         HostInfo {
             pid: std::process::id(),
             generation: self.generation.clone(),
             sessions: reg.sessions.len(),
             shutting_down: reg.shutting_down,
             raw_protocol: 1,
-            agent_wake: self.agent_wake.load(Ordering::Acquire),
+            agent_wake: wake,
+            group_coordination: wake,
             guarded_input: true,
             session_rename: true,
         }
@@ -1040,7 +1066,14 @@ impl Host {
             && buffer.terminal.as_ref().is_some_and(|t| {
                 let (status, working) = t.wake_status();
                 t.revision() == revision
-                    && current.permits(placeholder, revision, status, working, t.wake_scope())
+                    && current.permits(
+                        placeholder,
+                        revision,
+                        buffer.end,
+                        status,
+                        working,
+                        t.wake_scope(),
+                    )
             }))
     }
 
@@ -1084,22 +1117,15 @@ impl Host {
         let mut epoch = session.input_epoch.lock().unwrap();
         epoch.epoch += 1;
         epoch.mark = None;
-        let mark = group_input::Action::from_input(session.launch.profile_id.as_deref(), data)
-            .and_then(|action| {
-                session
-                    .output
-                    .0
-                    .lock()
-                    .unwrap()
-                    .terminal
-                    .as_ref()
-                    .and_then(|t| action.observed(t))
-            });
+        let output = (session.launch.profile_id.as_deref() == Some("agent:droid"))
+            .then(|| session.output.0.lock().unwrap());
         session
             .writer
             .try_send(InputPacket::Bytes(data.to_vec()))
             .map_err(|e| anyhow!("PTY input queue: {e}"))?;
-        epoch.mark = mark;
+        epoch.mark = output
+            .as_deref()
+            .and_then(|buffer| group_input::Mark::after_input(buffer, Some(data)));
         Ok(())
     }
     pub fn image_path(
@@ -1149,6 +1175,8 @@ impl Host {
             let mut epoch = session.input_epoch.lock().unwrap();
             epoch.epoch += 1;
             epoch.mark = None;
+            let output = (session.launch.profile_id.as_deref() == Some("agent:droid"))
+                .then(|| session.output.0.lock().unwrap());
             session
                 .writer
                 .try_send(InputPacket::Mouse {
@@ -1156,6 +1184,9 @@ impl Host {
                     owner,
                 })
                 .map_err(|e| anyhow!("PTY mouse input queue: {e}"))?;
+            epoch.mark = output
+                .as_deref()
+                .and_then(|buffer| group_input::Mark::after_input(buffer, None));
         }
         Ok(())
     }

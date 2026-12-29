@@ -86,7 +86,9 @@ pub fn resolve_requested<'a>(
         .into_iter()
         .any(|existing| !existing.trim().is_empty() && key(existing) == target)
     {
-        return Err(format!("Agent name '{name}' is already in use in this group"));
+        return Err(format!(
+            "Agent name '{name}' is already in use in this group"
+        ));
     }
     Ok(name)
 }
@@ -171,6 +173,9 @@ mod tests {
         assert!(validate(&"a".repeat(MAX_LEN + 1)).is_err());
         assert!(resolve_requested("atlas", ["Atlas"]).is_err());
         assert!(resolve_requested("Auth Reviewer", ["auth-reviewer"]).is_err());
-        assert_eq!(resolve_requested("Auth Reviewer", ["Atlas"]).unwrap(), "Auth Reviewer");
+        assert_eq!(
+            resolve_requested("Auth Reviewer", ["Atlas"]).unwrap(),
+            "Auth Reviewer"
+        );
     }
 }

@@ -33,7 +33,9 @@ impl App {
             self.keys.open = true;
             return;
         }
-        if self.search_clipboard_key(key) { return; }
+        if self.search_clipboard_key(key) {
+            return;
+        }
         if key.code == KeyCode::Char('c') && key.modifiers.contains(KeyModifiers::CONTROL) {
             self.close_tools();
             return;
@@ -44,6 +46,23 @@ impl App {
         let Some(panel) = &mut self.tools.panel else {
             return;
         };
+        if panel.is_menu_dropdown() && key.modifiers.is_empty() {
+            match key.code {
+                KeyCode::Left => {
+                    if let Some(menu) = panel.menu {
+                        self.open_command_menu(menu.adjacent(-1));
+                        return;
+                    }
+                }
+                KeyCode::Right => {
+                    if let Some(menu) = panel.menu {
+                        self.open_command_menu(menu.adjacent(1));
+                        return;
+                    }
+                }
+                _ => {}
+            }
+        }
         if matches!(panel.kind, PanelKind::Content) && key.modifiers == KeyModifiers::ALT {
             match key.code {
                 KeyCode::Char('r' | 'R') => panel.regex = !panel.regex,
@@ -253,9 +272,52 @@ impl App {
                 }
             }
             RowValue::Git(item) => match kind {
-                PanelKind::Git(GitQuery::History(_) | GitQuery::HistoryPage { .. }) => {
-                    self.open_history_child(PanelKind::Git(GitQuery::Commit(item.id)))
+                PanelKind::Git(GitQuery::InteractiveRebase(_)) => {
+                    let Some(panel) = &mut self.tools.panel else {
+                        return;
+                    };
+                    let rows = panel.rows.iter().filter_map(|row| match &row.value {
+                        RowValue::Git(item) => Some(item),
+                        _ => None,
+                    });
+                    match forge_git::GitPlan::interactive_rebase(rows) {
+                        Ok(plan) => {
+                            let detail = plan.confirmation().to_owned();
+                            self.confirm(
+                                Operation::Git(GitAction::Execute(Box::new(plan))),
+                                detail,
+                                Some(PanelKind::Git(GitQuery::Operations)),
+                            );
+                        }
+                        Err(error) => panel.message = error.to_string(),
+                    }
                 }
+                PanelKind::Git(GitQuery::RemoteBranches) => {
+                    self.open_history_child(PanelKind::Git(GitQuery::Integration(item.id)));
+                }
+                PanelKind::Git(GitQuery::Reflog) => {
+                    self.open_history_child(PanelKind::Git(GitQuery::Recover(item.id)));
+                }
+                PanelKind::Git(
+                    GitQuery::Integration(_)
+                    | GitQuery::Operations
+                    | GitQuery::Recover(_)
+                    | GitQuery::UndoCommit,
+                ) => {
+                    if let Some(plan) = item.plan {
+                        let detail = plan.confirmation().to_owned();
+                        self.confirm(
+                            Operation::Git(GitAction::Execute(plan)),
+                            detail,
+                            Some(PanelKind::Git(GitQuery::Operations)),
+                        );
+                    }
+                }
+                PanelKind::Git(
+                    GitQuery::History(_)
+                    | GitQuery::HistoryPage { .. }
+                    | GitQuery::SearchHistory(_),
+                ) => self.open_history_child(PanelKind::Git(GitQuery::Commit(item.id))),
                 PanelKind::Git(GitQuery::Commit(oid)) => {
                     if let Some(path) = item.path {
                         self.open_history_child(PanelKind::Git(GitQuery::CommitFile { oid, path }));
@@ -293,7 +355,7 @@ impl App {
                     // directly to the Files/Git workspace.
                     self.open_history_child(PanelKind::Git(GitQuery::StashDiff(item.id)))
                 }
-                PanelKind::Git(GitQuery::Conflicts) => {
+                PanelKind::Git(GitQuery::Conflicts | GitQuery::ConflictReview(_)) => {
                     if let Some(path) = item.path {
                         if let Some(root) = self.repo_root() {
                             self.close_tools();
@@ -320,46 +382,64 @@ impl App {
             self.open_history_child(PanelKind::Commands);
             return;
         }
-        if matches!(key, KeyCode::Char('[') | KeyCode::Char(']')) {
-            let history = match &kind {
-                PanelKind::Git(GitQuery::History(path)) => Some((path.clone(), 0)),
-                PanelKind::Git(GitQuery::HistoryPage { path, skip }) => Some((path.clone(), *skip)),
-                _ => None,
-            };
-            if let Some((path, skip)) = history {
-                if self.tools.pending_read.is_some() {
-                    return;
-                }
-                if key == KeyCode::Char(']')
-                    && !self
-                        .tools
-                        .panel
-                        .as_ref()
-                        .is_some_and(|p| p.history_has_older)
-                {
-                    return;
-                }
-                if key == KeyCode::Char('[') && skip == 0 {
-                    return;
-                }
-                self.open_tools(PanelKind::Git(GitQuery::HistoryPage {
-                    path,
-                    skip: if key == KeyCode::Char(']') {
-                        skip + 200
-                    } else {
-                        skip.saturating_sub(200)
-                    },
-                }));
-                return;
-            }
-        }
         let kind = match kind {
-            PanelKind::Git(GitQuery::HistoryPage { path, .. }) => {
-                PanelKind::Git(GitQuery::History(path))
+            PanelKind::Git(query) => {
+                if let Some(search) = query.history() {
+                    match key {
+                        KeyCode::Char('/') => {
+                            let input = search.input().to_owned();
+                            self.prompt(
+                                PromptAction::HistoryFilter(Box::new(search)),
+                                "Filter history · empty clears",
+                                input,
+                                "Message text · author:Alice · sha:abcd · path:\"src/file name.rs\"\nsince:2025-01-01 until:2025-12-31 · combine with spaces",
+                            );
+                            return;
+                        }
+                        KeyCode::Char('[' | ']') => {
+                            let older = key == KeyCode::Char(']');
+                            if self.tools.pending_read.is_some()
+                                || (older
+                                    && !self
+                                        .tools
+                                        .panel
+                                        .as_ref()
+                                        .is_some_and(|p| p.history_has_older))
+                            {
+                                return;
+                            }
+                            if let Some(page) = search.page(older) {
+                                self.open_tools(PanelKind::Git(page));
+                            }
+                            return;
+                        }
+                        _ => PanelKind::Git(GitQuery::History(search.path().map(str::to_owned))),
+                    }
+                } else {
+                    PanelKind::Git(query)
+                }
             }
             other => other,
         };
         match (&kind, key) {
+            (PanelKind::Git(GitQuery::Branches), KeyCode::Char('R')) => {
+                self.open_history_child(PanelKind::Git(GitQuery::RemoteBranches));
+                return;
+            }
+            (PanelKind::Git(GitQuery::Sync), KeyCode::Char('I')) => {
+                self.open_history_child(PanelKind::Git(GitQuery::Integration(
+                    "@{upstream}".into(),
+                )));
+                return;
+            }
+            (PanelKind::Git(GitQuery::Sync | GitQuery::Conflicts), KeyCode::Char('O')) => {
+                self.open_history_child(PanelKind::Git(GitQuery::Operations));
+                return;
+            }
+            (PanelKind::Git(GitQuery::Operations), KeyCode::Char('C')) => {
+                self.open_history_child(PanelKind::Git(GitQuery::Conflicts));
+                return;
+            }
             (PanelKind::Git(GitQuery::Branches), KeyCode::Char('A')) => {
                 self.prompt(
                     PromptAction::Branch,
@@ -445,6 +525,40 @@ impl App {
         };
         let after = Some(kind.clone());
         match (kind, key) {
+            (PanelKind::Git(GitQuery::History(None)), KeyCode::Char('I')) => {
+                self.open_history_child(PanelKind::Git(GitQuery::InteractiveRebase(item.id)))
+            }
+            (PanelKind::Git(GitQuery::InteractiveRebase(_)), KeyCode::Char(ch)) => {
+                let Some(panel) = &mut self.tools.panel else {
+                    return;
+                };
+                let i = panel.selected;
+                let Some(row) = panel.rows.get_mut(i) else {
+                    return;
+                };
+                let verb = match ch {
+                    'J' | 'K' => {
+                        let next = i.saturating_add_signed(if ch == 'J' { 1 } else { -1 });
+                        if next < panel.rows.len() {
+                            panel.rows.swap(i, next);
+                            panel.select_row(next);
+                            panel.message.clear();
+                        }
+                        return;
+                    }
+                    'p' => "pick",
+                    's' => "squash",
+                    'f' => "fixup",
+                    'd' => "drop",
+                    _ => return,
+                };
+                if let RowValue::Git(item) = &mut row.value {
+                    if item.set_rebase_action(verb) {
+                        row.label.clone_from(&item.label);
+                        panel.message.clear();
+                    }
+                }
+            }
             (PanelKind::Git(GitQuery::History(_)), KeyCode::Char(' ')) => {
                 self.tools.pinned = Some(item.clone());
                 if let Some(p) = &mut self.tools.panel {
@@ -476,6 +590,12 @@ impl App {
                 format!("Create a commit reverting {}?", item.label),
                 after,
             ),
+            (PanelKind::Git(GitQuery::Branches), KeyCode::Char('I')) => {
+                self.open_history_child(PanelKind::Git(GitQuery::Integration(format!(
+                    "refs/heads/{}",
+                    item.id
+                ))))
+            }
             (PanelKind::Git(GitQuery::Branches), KeyCode::Char('r')) => self.prompt(
                 PromptAction::RenameBranch(item.id.clone()),
                 "Rename branch",
@@ -513,6 +633,9 @@ impl App {
                 format!("Permanently drop {}?", item.label),
                 after,
             ),
+            (PanelKind::Git(GitQuery::Conflicts), KeyCode::Char('V')) => {
+                self.open_history_child(PanelKind::Git(GitQuery::ConflictReview(item.id)));
+            }
             (PanelKind::Git(GitQuery::Conflicts), KeyCode::Char('o') | KeyCode::Char('t')) => self
                 .confirm(
                     Operation::Git(GitAction::Resolve {

@@ -309,7 +309,8 @@ impl App {
         // already have excluded another live buffer at the destination.
         if let Some(duplicate) = self.workspace_tabs.for_path(new).map(|tab| tab.id) {
             if duplicate != id {
-                self.tab_interaction.forget(tab_group::TabKey::Document(duplicate));
+                self.tab_interaction
+                    .forget(tab_group::TabKey::Document(duplicate));
                 self.workspace_tabs.close(duplicate);
             }
         }
@@ -536,7 +537,8 @@ impl App {
                 } else {
                     self.active_workspace_tab()
                 };
-                let Some(content) = self.workspace_tabs.get(id).map(|tab| tab.content.clone()) else {
+                let Some(content) = self.workspace_tabs.get(id).map(|tab| tab.content.clone())
+                else {
                     return;
                 };
                 if let TabContent::File(path) = &content {
@@ -574,6 +576,21 @@ impl App {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn only_accepted_reveals_supersede_a_tab_bookmark() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut app = create_workspace_at(ColorMode::Ansi16, dir.path().to_owned());
+        let path = dir.path().join("current.txt");
+        std::fs::write(&path, "first\nsecond").unwrap();
+        let id = app.workspace_tabs.pin(path.clone(), Bookmark::default());
+        app.workspace_tabs.restore = Some(id);
+
+        app.reveal_file(dir.path().with_extension("outside"), 1);
+        assert_eq!(app.workspace_tabs.restore, Some(id));
+        app.reveal_file(path, 2);
+        assert_eq!(app.workspace_tabs.restore, None);
+    }
 
     #[test]
     fn stable_identity_duplicate_paths_and_neighbor_close() {

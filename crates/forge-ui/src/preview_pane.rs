@@ -13,6 +13,8 @@ use crate::markdown::wrap_line;
 use crate::style::{self, fg_bg, rgb};
 use crate::MarkdownPreview;
 
+mod word_diff;
+
 /// Lightweight language hint for plain-text preview coloring.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub enum TextLang {
@@ -316,16 +318,63 @@ pub struct SplitRowsCache {
     lines_ptr: usize,
     lines_len: usize,
     full_new_lines: Option<Vec<String>>,
-    rows: Vec<SplitRow>,
+    rows: std::sync::Arc<Vec<SplitRow>>,
     max_columns: usize,
 }
 
+#[derive(Clone)]
+pub struct DiffSnapshot(std::sync::Arc<Vec<SplitRow>>);
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DiffColumn {
+    Old,
+    New,
+    Both,
+}
+
+impl DiffColumn {
+    /// Code cell ranges, excluding the accent, gutters and separator.
+    pub fn windows(self, width: usize) -> impl Iterator<Item = std::ops::Range<usize>> {
+        let (left, right) = split_half_widths(width).unwrap_or_default();
+        [
+            (self != Self::New && left > 6).then_some(7..1 + left),
+            (self != Self::Old && right > 6).then_some(left + 8..left + 2 + right),
+        ]
+        .into_iter()
+        .flatten()
+    }
+}
+
+impl DiffSnapshot {
+    /// Read in visual order, yielding identical context only once.
+    pub fn code(&self) -> impl Iterator<Item = (usize, DiffColumn, &str)> {
+        self.0.iter().enumerate().flat_map(|(row, pair)| {
+            let cells = match &pair.kind {
+                SplitRowKind::Pair { old, new, .. } if old == new => {
+                    [old.as_deref().map(|s| (row, DiffColumn::Both, s)), None]
+                }
+                SplitRowKind::Pair { old, new, .. } => [
+                    old.as_deref().map(|s| (row, DiffColumn::Old, s)),
+                    new.as_deref().map(|s| (row, DiffColumn::New, s)),
+                ],
+                _ => [None, None],
+            };
+            cells.into_iter().flatten()
+        })
+    }
+}
+
 impl SplitRowsCache {
+    pub fn snapshot(&mut self, lines: &[DiffLine]) -> DiffSnapshot {
+        self.rows_for(lines);
+        DiffSnapshot(self.rows.clone())
+    }
+
     pub fn clear(&mut self) {
         self.lines_ptr = 0;
         self.lines_len = 0;
         self.full_new_lines = None;
-        self.rows.clear();
+        self.rows = Default::default();
         self.max_columns = 0;
     }
 
@@ -342,12 +391,13 @@ impl SplitRowsCache {
             self.lines_ptr = ptr;
             self.lines_len = len;
             let partial = build_split_rows(lines);
-            self.rows = self
+            let mut rows = self
                 .full_new_lines
                 .as_deref()
                 .and_then(|full| build_complete_split_rows(partial.clone(), full))
                 .unwrap_or(partial);
-            annotate_split_line_numbers(&mut self.rows);
+            annotate_split_line_numbers(&mut rows);
+            self.rows = std::sync::Arc::new(rows);
             use unicode_width::UnicodeWidthStr;
             self.max_columns = self
                 .rows
@@ -700,11 +750,7 @@ fn build_visible_lines(
                 .iter()
                 .map(|row| match &row.kind {
                     SplitRowKind::Pair { old, .. } => {
-                        if diff_x > 0 {
-                            old.clone().unwrap_or_default()
-                        } else {
-                            fit_cell(old.as_deref().unwrap_or(""), left_w.saturating_sub(6))
-                        }
+                        diff_syntax_prefix(old.as_deref(), diff_x, left_w)
                     }
                     _ => String::new(),
                 })
@@ -713,11 +759,7 @@ fn build_visible_lines(
                 .iter()
                 .map(|row| match &row.kind {
                     SplitRowKind::Pair { new, .. } => {
-                        if diff_x > 0 {
-                            new.clone().unwrap_or_default()
-                        } else {
-                            fit_cell(new.as_deref().unwrap_or(""), right_w.saturating_sub(6))
-                        }
+                        diff_syntax_prefix(new.as_deref(), diff_x, right_w)
                     }
                     _ => String::new(),
                 })
@@ -1339,32 +1381,57 @@ fn fit_cell(s: &str, width: usize) -> String {
     out
 }
 
-/// Preserve syntax colors while hard-clipping to the assigned terminal cells.
-/// Adding line numbers must never cause code to spill into the other pane.
-fn fit_cell_window(value: &str, offset: usize, width: usize) -> String {
-    let line = Line::from(value.to_owned());
-    fit_styled_window(&line, offset, width, ratatui::style::Color::Reset)
-        .iter()
-        .map(|span| span.content.as_ref())
+/// Keep exact source bytes for syntax and word marks. Padding here would
+/// underline an empty cell when a changed wide character straddles the edge.
+fn diff_syntax_prefix(source: Option<&str>, offset: usize, pane_width: usize) -> String {
+    let mut remaining = offset.saturating_add(pane_width.saturating_sub(6));
+    source
+        .unwrap_or_default()
+        .chars()
+        .take_while(|ch| {
+            let width = UnicodeWidthChar::width(*ch).unwrap_or(0);
+            if width > remaining {
+                return false;
+            }
+            remaining -= width;
+            true
+        })
         .collect()
 }
 
+/// Apply source-byte marks before clipping and padding to terminal columns.
 fn fit_styled_window(
     line: &Line<'_>,
     offset: usize,
     width: usize,
     bg: ratatui::style::Color,
+    changed: &[bool],
 ) -> Vec<Span<'static>> {
     let mut spans = Vec::new();
+    let mut byte = 0;
     let mut column = 0usize;
     let mut used = 0usize;
     let end = offset.saturating_add(width);
     for span in &line.spans {
         let mut out = String::new();
+        let mut style = span.style.bg(bg);
         for ch in span.content.chars() {
+            let marked = changed.get(byte).copied().unwrap_or(false);
+            byte += ch.len_utf8();
             let cw = UnicodeWidthChar::width(ch).unwrap_or(0);
             let next = column.saturating_add(cw);
             if column >= offset && next <= end {
+                let next_style = if marked {
+                    span.style
+                        .bg(bg)
+                        .add_modifier(Modifier::BOLD | Modifier::UNDERLINED)
+                } else {
+                    span.style.bg(bg)
+                };
+                if next_style != style && !out.is_empty() {
+                    spans.push(Span::styled(std::mem::take(&mut out), style));
+                }
+                style = next_style;
                 out.push(ch);
                 used += cw;
             } else if column < offset && next > offset && next <= end {
@@ -1377,7 +1444,7 @@ fn fit_styled_window(
             }
         }
         if !out.is_empty() {
-            spans.push(Span::styled(out, span.style.bg(bg)));
+            spans.push(Span::styled(out, style));
         }
         if column >= end {
             break;
@@ -1481,10 +1548,13 @@ fn render_split_row_with_offset(
         } => {
             let old_gutter = left_w.min(6);
             let new_gutter = right_w.min(6);
-            let left_txt =
-                fit_cell_window(old.as_deref().unwrap_or(""), offset, left_w - old_gutter);
-            let right_txt =
-                fit_cell_window(new.as_deref().unwrap_or(""), offset, right_w - new_gutter);
+            let old = old.as_deref().unwrap_or_default();
+            let new = new.as_deref().unwrap_or_default();
+            let (removed, added) = if *old_del && *new_add {
+                word_diff::marks(old, new)
+            } else {
+                Default::default()
+            };
             let number_text = |number: Option<usize>, width: usize| -> String {
                 if let Some(number) = number {
                     fit_cell(&format!("{:>5} ", number), width)
@@ -1494,59 +1564,44 @@ fn render_split_row_with_offset(
             };
             let numbers_style = Style::default().fg(rgb(theme.muted)).bg(rgb(base_bg));
 
-            let left_style = if *old_del {
-                Style::default()
-                    .fg(rgb(theme.diff_del))
-                    .bg(rgb(theme.diff_del_bg))
-            } else if old.is_some() {
-                Style::default().fg(rgb(theme.fg)).bg(rgb(base_bg))
+            let plain;
+            let (left, right) = if let Some(lines) = syntax {
+                lines
             } else {
-                Style::default().fg(rgb(theme.muted)).bg(rgb(base_bg))
+                let left_fg = if *old_del { theme.diff_del } else { theme.fg };
+                let right_fg = if *new_add { theme.diff_add } else { theme.fg };
+                plain = (
+                    Line::styled(old, Style::default().fg(rgb(left_fg))),
+                    Line::styled(new, Style::default().fg(rgb(right_fg))),
+                );
+                (&plain.0, &plain.1)
             };
-            let right_style = if *new_add {
-                Style::default()
-                    .fg(rgb(theme.diff_add))
-                    .bg(rgb(theme.diff_add_bg))
-            } else if new.is_some() {
-                Style::default().fg(rgb(theme.fg)).bg(rgb(base_bg))
-            } else {
-                Style::default().fg(rgb(theme.muted)).bg(rgb(base_bg))
-            };
-
+            let left_bg = if *old_del { theme.diff_del_bg } else { base_bg };
+            let right_bg = if *new_add { theme.diff_add_bg } else { base_bg };
             let mut spans = vec![Span::styled(accent_ch.to_string(), accent_style)];
             spans.push(Span::styled(
                 number_text(row.old_num, old_gutter),
                 numbers_style,
             ));
-            if let Some((left, right)) = syntax {
-                let left_bg = if *old_del { theme.diff_del_bg } else { base_bg };
-                let right_bg = if *new_add { theme.diff_add_bg } else { base_bg };
-                spans.extend(fit_styled_window(
-                    left,
-                    offset,
-                    left_w - old_gutter,
-                    rgb(left_bg),
-                ));
-                spans.push(Span::styled("│".to_string(), sep_style));
-                spans.push(Span::styled(
-                    number_text(row.new_num, new_gutter),
-                    numbers_style,
-                ));
-                spans.extend(fit_styled_window(
-                    right,
-                    offset,
-                    right_w - new_gutter,
-                    rgb(right_bg),
-                ));
-            } else {
-                spans.push(Span::styled(left_txt, left_style));
-                spans.push(Span::styled("│".to_string(), sep_style));
-                spans.push(Span::styled(
-                    number_text(row.new_num, new_gutter),
-                    numbers_style,
-                ));
-                spans.push(Span::styled(right_txt, right_style));
-            }
+            spans.extend(fit_styled_window(
+                left,
+                offset,
+                left_w - old_gutter,
+                rgb(left_bg),
+                &removed,
+            ));
+            spans.push(Span::styled("│".to_string(), sep_style));
+            spans.push(Span::styled(
+                number_text(row.new_num, new_gutter),
+                numbers_style,
+            ));
+            spans.extend(fit_styled_window(
+                right,
+                offset,
+                right_w - new_gutter,
+                rgb(right_bg),
+                &added,
+            ));
             Line::from(spans)
         }
     }
@@ -1911,22 +1966,68 @@ mod tests {
             src_indices: vec![0, 1],
         };
         let line = render_split_row(&theme, &row, 40, false, None);
-        let spans: Vec<_> = line.spans.iter().collect();
-        assert!(spans.len() >= 6);
-        assert_eq!(spans[3].content.as_ref(), "│");
-        assert_eq!(
-            spans[2].style.bg,
-            Some(crate::style::rgb(theme.diff_del_bg))
+        let sep = line.spans.iter().position(|s| s.content == "│").unwrap();
+        assert_eq!(line.spans[..sep].iter().map(Span::width).sum::<usize>(), 20);
+        assert_eq!(line.width(), 40);
+        assert!(line.spans[2..sep]
+            .iter()
+            .all(|s| s.style.bg == Some(rgb(theme.diff_del_bg))));
+        assert!(line.spans[sep + 2..]
+            .iter()
+            .all(|s| s.style.bg == Some(rgb(theme.diff_add_bg))));
+        assert_eq!(line.spans[sep].style.fg, Some(rgb(theme.muted)));
+        assert_ne!(line.spans[sep].style.fg, Some(rgb(theme.border_focus)));
+    }
+
+    #[test]
+    fn clipped_wide_change_does_not_mark_padding() {
+        let prefix = diff_syntax_prefix(Some("a中"), 0, 8);
+        assert_eq!(prefix, "a");
+        assert_eq!(diff_syntax_prefix(Some("a中"), 1, 8), "a中");
+        let (mask, _) = word_diff::marks("a中", "a文");
+        let spans = fit_styled_window(
+            &Line::from(prefix),
+            0,
+            2,
+            rgb(Theme::modern_ide().panel_bg),
+            &mask,
         );
-        assert_eq!(
-            spans[5].style.bg,
-            Some(crate::style::rgb(theme.diff_add_bg))
-        );
-        assert_eq!(spans[3].style.fg, Some(crate::style::rgb(theme.muted)));
-        assert_ne!(
-            spans[3].style.fg,
-            Some(crate::style::rgb(theme.border_focus))
-        );
+        assert_eq!(underlined(&Line::from(spans)), "");
+    }
+
+    #[test]
+    fn word_marks_follow_source_bytes_when_panning_past_wide_text() {
+        let theme = Theme::modern_ide();
+        let lines = [
+            DiffLine {
+                kind: DiffLineKind::Header,
+                text: "@@ -1 +1 @@".into(),
+            },
+            DiffLine {
+                kind: DiffLineKind::Delete,
+                text: "-中文 old end".into(),
+            },
+            DiffLine {
+                kind: DiffLineKind::Add,
+                text: "+中文 new end".into(),
+            },
+        ];
+        let rows = build_split_rows(&lines);
+        let row = rows.last().unwrap();
+        for (offset, expected) in [(0, "oldnew"), (6, "ldew"), (8, "")] {
+            let line = render_split_row_with_offset(&theme, row, 48, true, None, offset);
+            assert_eq!(line.width(), 48);
+            assert_eq!(underlined(&line), expected);
+        }
+        assert_eq!(row.src_indices, vec![1, 2]);
+    }
+
+    fn underlined(line: &Line<'_>) -> String {
+        line.spans
+            .iter()
+            .filter(|s| s.style.add_modifier.contains(Modifier::UNDERLINED))
+            .map(|s| s.content.as_ref())
+            .collect()
     }
 
     #[test]
@@ -2334,6 +2435,7 @@ mod tests {
             Some((&old_lines[0], &new_lines[0])),
         );
         assert_eq!(rendered.width(), width);
+        assert_eq!(underlined(&rendered), "old1next2");
         assert!(rendered
             .spans
             .iter()

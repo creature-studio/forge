@@ -78,7 +78,10 @@ const localTranslatedPath = hasTranslation ? translatedUrl.replace('https://forg
     <meta property="og:title" content={title} />
     <meta property="og:description" content={description} />
     <meta property="og:url" content={canonical} />
-    <meta property="og:image" content="https://forge.runs-on.dev/assets/og-cover.png" />
+    <meta property="og:image" content="https://forge.runs-on.dev/assets/og-cover-v080.png" />
+    <meta property="og:image:alt" content={english ? "Real Forge v0.8.0 Source Control with a project tree and selected diff in Windows Terminal / WSL" : "Windows Terminal / WSL 中 Forge v0.8.0 真实 Git 差异界面"} />
+    <meta property="og:image:width" content="1936" />
+    <meta property="og:image:height" content="1048" />
     <meta name="twitter:card" content="summary_large_image" />
     <script type="application/ld+json" set:html={JSON.stringify(structured)} />
     {kind === "home" && path === "/" && <script type="application/ld+json" set:html={JSON.stringify({ "@context": "https://schema.org", "@type": "WebSite", name: "Forge TUI", url: "https://forge.runs-on.dev/" })} />}

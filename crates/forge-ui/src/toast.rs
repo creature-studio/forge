@@ -2,11 +2,11 @@
 use crate::{style::rgb, wrap_text_line};
 use forge_theme::Theme;
 use ratatui::{
-    Frame,
     layout::{Position, Rect},
     style::{Modifier, Style},
     text::Line,
     widgets::{Block, BorderType, Borders, Clear, Paragraph},
+    Frame,
 };
 use std::{
     collections::VecDeque,
@@ -255,7 +255,7 @@ impl ToastStack {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use ratatui::{Terminal, backend::TestBackend};
+    use ratatui::{backend::TestBackend, Terminal};
 
     #[test]
     fn bounded_dedup_and_expiry() {

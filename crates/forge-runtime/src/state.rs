@@ -176,6 +176,7 @@ pub fn csi_query_reply(
             Some(b"\x1b[?1;2c".to_vec())
         }
         (None, None, [p], 'n') if *p == [5] => Some(b"\x1b[0n".to_vec()),
+        (None, None, [p], 't') if *p == [16] => Some(b"\x1b[6;16;8t".to_vec()),
         (None | Some(b'?'), None, [p], 'n') if *p == [6] => {
             let (row, col) = cursor;
             let prefix = if i1.is_some() { "?" } else { "" };

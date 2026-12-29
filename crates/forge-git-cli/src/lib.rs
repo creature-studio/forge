@@ -14,7 +14,7 @@ use forge_model::{DiffHunk, DiffLine, DiffLineKind, DiffSide, FileDiff};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::process::Command;
 mod workbench;
-pub use workbench::{CommitFileStat, GitAction, GitItem, GitQuery};
+pub use workbench::{CommitFileStat, GitAction, GitItem, GitPlan, GitQuery, HistorySearch};
 
 /// Errors from the git CLI write / diff backend.
 #[derive(Debug, thiserror::Error)]
@@ -482,12 +482,21 @@ impl CliWriteBackend {
 
     /// Read live upstream divergence after a pull, not the UI's cached counts.
     /// No network request or repository mutation.
-    pub async fn upstream_counts(&self, repo: impl AsRef<Path>) -> Result<(u64, u64), GitWriteError> {
+    pub async fn upstream_counts(
+        &self,
+        repo: impl AsRef<Path>,
+    ) -> Result<(u64, u64), GitWriteError> {
         let output = run_git_raw(
             repo.as_ref(),
             "rev-list",
-            vec!["rev-list".into(), "--left-right".into(), "--count".into(), "@{upstream}...HEAD".into()],
-        ).await?;
+            vec![
+                "rev-list".into(),
+                "--left-right".into(),
+                "--count".into(),
+                "@{upstream}...HEAD".into(),
+            ],
+        )
+        .await?;
         if !output.status.success() {
             return summarize_remote(output, "rev-list").map(|_| unreachable!());
         }

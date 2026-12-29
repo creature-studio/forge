@@ -42,14 +42,22 @@ impl RestorableTab {
         self.runtime_id.is_some()
             && self.context_binding.id().is_some()
             && self.sidebar_group.is_some()
-            && self.profile_id.as_deref().is_some_and(|p| !p.trim().is_empty())
-            && self.agent_name.as_deref().is_some_and(|n| !n.trim().is_empty())
+            && self
+                .profile_id
+                .as_deref()
+                .is_some_and(|p| !p.trim().is_empty())
+            && self
+                .agent_name
+                .as_deref()
+                .is_some_and(|n| !n.trim().is_empty())
     }
 
     /// Ephemeral hit target identity, not a persisted or delivery identity.
     pub(crate) fn offline_hit(&self) -> Option<u64> {
         use std::hash::{Hash, Hasher};
-        if !self.offline_group_agent() { return None; }
+        if !self.offline_group_agent() {
+            return None;
+        }
         let mut hasher = std::collections::hash_map::DefaultHasher::new();
         self.runtime_id.hash(&mut hasher);
         Some(hasher.finish())

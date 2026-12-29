@@ -122,9 +122,8 @@ pub(super) fn launch(
         .display_name()
         .map(|n| format!("{n} ({})", worker.id))
         .unwrap_or_else(|| worker.id.clone());
-    dispatch(&mut client, store, me, &worker, &id, args).with_context(|| {
-        format!("created Worker {label} for task {id}; inspect before retrying")
-    })
+    dispatch(&mut client, store, me, &worker, &id, args)
+        .with_context(|| format!("created Worker {label} for task {id}; inspect before retrying"))
 }
 
 fn dispatch(

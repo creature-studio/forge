@@ -19,9 +19,11 @@ anyhow = { workspace = true }
 tokio = { workspace = true }
 crossterm = { workspace = true, features = ["osc52"] }
 ratatui = { workspace = true }
+ratatui-crossterm = "0.1.2"
 ratatui-kit = { workspace = true }
 arboard = { workspace = true, features = ["image-data"] }
-image = { version = "=0.25.6", default-features = false, features = ["png"] }
+image = { version = "=0.25.6", default-features = false, features = ["png", "jpeg", "gif", "webp"] }
+ratatui-image = { version = "=10.0.1", default-features = false }
 base64 = "0.22.1"
 notify = { workspace = true }
 unicode-width = { workspace = true }

@@ -10,12 +10,11 @@ use std::time::{Duration, Instant};
 use anyhow::{Context, Result};
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
 use forge_config::Config;
-use forge_fs::{Entry, EntryKind, FsError, FsService, Preview, PreviewContent, TextPage};
+use forge_fs::{Entry, EntryKind, FsError, FsService, Preview, PreviewContent};
 use forge_git::{
     DiffHunk, DiffSide, FileDiff, GitReadError, GitService, GitWriteError, StatusSnapshot,
 };
 use forge_jobs::{JobError, JobHandle, JobPriority, JobScheduler};
-use forge_model::JobId;
 use forge_theme::{detect_color_mode, ColorMode};
 use forge_ui::{
     build_scm_rows_with_compact, compact_tree_rows, diff_items, diff_render_hunk_start,
@@ -32,12 +31,12 @@ mod agent_awareness;
 pub use agent_awareness::{grok_group_wake_prompt, prompt_state, wake_prompt, PromptState};
 mod agent_screen_rules;
 pub mod agent_skill;
-pub mod group_context;
-pub mod executable;
-pub mod group_space;
-mod group_context_launch;
 mod desktop;
+pub mod executable;
 mod group_chat;
+pub mod group_context;
+mod group_context_launch;
+pub mod group_space;
 mod layout_state;
 mod navigation;
 #[cfg(unix)]
@@ -66,6 +65,7 @@ mod input_trace;
 mod mouse_hit;
 mod outer_clipboard;
 mod outer_clipboard_transport;
+mod outer_image_protocol;
 mod outer_input;
 mod pending_request;
 mod preview_selection;
@@ -76,6 +76,7 @@ mod editor_commands;
 mod embedded_terminal;
 mod git_sync_badge;
 mod history;
+mod host_clipboard;
 mod interaction;
 mod keybindings;
 mod tools;
@@ -86,30 +87,18 @@ use ratatui_kit::prelude::*;
 const DOUBLE_CLICK: Duration = Duration::from_millis(400);
 
 struct PendingList {
-    #[allow(dead_code)]
-    id: JobId,
     path: PathBuf,
     handle: JobHandle<Result<Vec<Entry>, FsError>>,
 }
 
-struct PendingPreviewPage {
-    path: PathBuf,
-    from_offset: u64,
-    handle: JobHandle<Result<TextPage, FsError>>,
-}
-
 struct PendingStatus {
     periodic: bool,
-    #[allow(dead_code)]
-    id: JobId,
     key: PathBuf,
     handle: JobHandle<Result<Option<StatusSnapshot>, GitReadError>>,
 }
 
 struct PendingPreview {
     kind: EntryKind,
-    #[allow(dead_code)]
-    id: JobId,
     path: PathBuf,
     handle: JobHandle<Result<Preview, FsError>>,
 }
@@ -124,20 +113,17 @@ enum DiffSource {
 }
 
 struct PendingDiff {
-    #[allow(dead_code)]
-    id: JobId,
     path: String,
     source: DiffSource,
     handle: JobHandle<Result<FileDiff, GitWriteError>>,
 }
 
-#[allow(dead_code)]
 enum WriteOp {
     Stage,
     Unstage,
     StageHunk,
     UnstageHunk,
-    Commit(String),
+    Commit,
     Push,
     Pull,
     Fetch,
@@ -145,8 +131,6 @@ enum WriteOp {
 }
 
 struct PendingWrite {
-    #[allow(dead_code)]
-    id: JobId,
     op: WriteOp,
     target: String,
     handle: JobHandle<Result<Option<String>, GitWriteError>>,
@@ -315,10 +299,21 @@ fn read_branch_name(repo_root: &Path) -> Option<String> {
     }
 }
 
+/// Kind of workspace notice shown in the Agent sidebar.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum NoticeKind {
+    #[default]
+    TaskReport,
+    GroupAsk,
+    GroupReply,
+}
+
 /// Read-only report metadata for the active workspace. No report body enters the UI.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ReportNotice {
+    pub kind: NoticeKind,
     pub controller: String,
+    pub controller_name: Option<String>,
     pub worker: String,
     pub worker_name: Option<String>,
     pub task: String,
@@ -564,8 +559,16 @@ fn create_workspace(color_mode: ColorMode) -> App {
 
 fn create_persistent_workspace(color_mode: ColorMode, cwd: PathBuf) -> App {
     let mut app = create_workspace_at(color_mode, cwd);
-    restore_persistent_workspace(&mut app);
+    start_workspace(&mut app);
     app
+}
+
+fn start_workspace(app: &mut App) {
+    restore_persistent_workspace(app);
+    // Choose the initial view without launching or reattaching a terminal.
+    if std::env::var("FORGE_DESKTOP").as_deref() != Ok("files") {
+        app.change_desktop(desktop::Desktop::Agent);
+    }
 }
 
 fn restore_persistent_workspace(app: &mut App) {
@@ -782,7 +785,7 @@ async fn run_async(
     let mut initial = match target {
         Some(LaunchTarget::Workspace(root)) => {
             let mut app = create_workspace_model(color_mode, root, false);
-            restore_persistent_workspace(&mut app);
+            start_workspace(&mut app);
             Some(app)
         }
         Some(LaunchTarget::File(document)) => {
@@ -892,14 +895,20 @@ impl App {
     }
 
     /// Result notices never create a panel or change the keyboard owner.
-    fn notify(&mut self, level: forge_ui::ToastLevel, title: impl Into<String>, body: impl Into<String>) {
+    fn notify(
+        &mut self,
+        level: forge_ui::ToastLevel,
+        title: impl Into<String>,
+        body: impl Into<String>,
+    ) {
         self.session.toasts.push(level, title, body);
     }
 
     fn notifications_visible(&self) -> bool {
         !self.session.toasts.is_empty()
             && (self.modal_owner().is_none()
-                || (self.editing.in_preview && self.modal_owner() == Some(input_router::KeyOwner::Editor)
+                || (self.editing.in_preview
+                    && self.modal_owner() == Some(input_router::KeyOwner::Editor)
                     && !self.editing.exit_confirmation()))
     }
 
@@ -934,8 +943,7 @@ impl App {
     }
 
     fn clamp_scm_selection(&mut self) {
-        self.scm
-            .clamp_selection(&self.history.view(), self.config.compact_folders);
+        self.scm.clamp_selection(&self.scm_rows());
     }
 
     fn scm_expanded_mut(&mut self, column: StagingColumn) -> &mut HashSet<String> {
@@ -1046,7 +1054,7 @@ impl App {
             Some(ScmRow::Section { column, .. }) => {
                 // Jump into first change if present; else no-op.
                 let rows = self.scm_rows();
-                self.scm.scm_selected = scm_jump_to_column(&rows, column);
+                self.scm.select_by_user(scm_jump_to_column(&rows, column));
                 if self.selected_scm_entry().is_some() {
                     self.request_diff_for_scm_selection();
                 }
@@ -1089,7 +1097,7 @@ impl App {
             ScmRow::Folder { .. } | ScmRow::Change { .. } => {
                 let rows = self.scm_rows();
                 if let Some(parent) = rows.parent(self.scm.scm_selected) {
-                    self.scm.scm_selected = parent;
+                    self.scm.select_by_user(parent);
                     if self.selected_scm_entry().is_none() {
                         self.preview_state.preview_mode = PreviewMode::Diff;
                         self.clear_diff_view();
@@ -1100,7 +1108,10 @@ impl App {
                 }
             }
             ScmRow::Section { .. } => {}
-            ScmRow::HistorySection { .. } => self.history.set_expanded(false),
+            ScmRow::HistorySection { .. } => {
+                self.scm.take_newest_commit_request();
+                self.history.set_expanded(false);
+            }
             ScmRow::Commit { .. } | ScmRow::CommitFolder { .. } | ScmRow::CommitFile { .. } => {
                 self.collapse_history_row(self.scm.scm_selected)
             }
@@ -1180,7 +1191,7 @@ impl App {
 
     fn cancel_pending_lists(&mut self) {
         for pending in self.files.pending_lists.drain(..) {
-            self.services.jobs.cancel(pending.id);
+            self.services.jobs.cancel(pending.handle.id);
         }
     }
 
@@ -1197,11 +1208,7 @@ impl App {
         }
         let handle = self.services.fs.list(&self.services.jobs, path.clone());
         self.session.status = format!("listing {}...", path.display());
-        self.files.pending_lists.push(PendingList {
-            id: handle.id,
-            path,
-            handle,
-        });
+        self.files.pending_lists.push(PendingList { path, handle });
     }
 
     fn request_missing_expanded(&mut self) {
@@ -1269,7 +1276,6 @@ impl App {
             });
         self.scm.pending_status = Some(PendingStatus {
             periodic,
-            id: handle.id,
             key: start,
             handle,
         });
@@ -1286,7 +1292,9 @@ impl App {
     /// tree, a navigation command, or another user-facing entry point.
     fn request_file_preview(&mut self, target: Option<(PathBuf, EntryKind)>) {
         if self.editing.in_preview
-            && target.as_ref().is_none_or(|(path, kind)| *kind != EntryKind::Directory && self.active_editor_path() != Some(path.as_path()))
+            && target.as_ref().is_none_or(|(path, kind)| {
+                *kind != EntryKind::Directory && self.active_editor_path() != Some(path.as_path())
+            })
         {
             if self.editing.exit_confirmation() {
                 return;
@@ -1325,7 +1333,7 @@ impl App {
         self.preview_state.pending_diff = None;
 
         let Some((path, kind)) = target else {
-            self.preview_state.preview = None;
+            self.preview_state.replace_document(None);
             self.preview_state.preview_loading = false;
             self.preview_state.presentation.preview_scroll = 0;
             self.preview_state.pending_preview = None;
@@ -1339,33 +1347,18 @@ impl App {
             .services
             .fs
             .preview(&self.services.jobs, path.clone(), kind);
-        self.preview_state.pending_preview = Some(PendingPreview {
-            kind,
-            id: handle.id,
-            path,
-            handle,
-        });
+        self.preview_state.pending_preview = Some(PendingPreview { kind, path, handle });
     }
 
     /// Reload the displayed/requested file only when the watcher reports a
     /// change to that file. Keep the old preview visible and preserve scroll
     /// while its replacement is read asynchronously.
     fn refresh_preview_if_affected(&mut self, changed_paths: &[PathBuf]) {
-        if !matches!(self.preview_state.preview_mode, PreviewMode::File) {
-            return;
-        }
-        let target = self
-            .preview_state
-            .pending_preview
-            .as_ref()
-            .map(|p| (p.path.clone(), p.kind))
-            .or_else(|| {
-                self.preview_state
-                    .preview
-                    .as_ref()
-                    .map(|p| (p.path.clone(), self.preview_state.document_kind()))
-            });
-        let Some((path, kind)) = target.filter(|(p, _)| changed_paths.contains(p)) else {
+        self.refresh_matching_preview(|path| changed_paths.iter().any(|p| p == path));
+    }
+
+    fn refresh_matching_preview(&mut self, affected: impl FnOnce(&Path) -> bool) {
+        let Some((path, kind)) = self.preview_state.refresh_target(affected) else {
             return;
         };
         let same_preview = self
@@ -1375,40 +1368,18 @@ impl App {
             .is_some_and(|preview| preview.path == path);
         self.cancel_preview_page();
         self.refresh_blame_in_place();
-        // Read through the visible source line before swapping the new
-        // snapshot in. Replacing a 2,000-line preview with the first 400
-        // lines would otherwise make the renderer clamp scroll to 0.
         let viewport = self.layout_state.geometry.preview_inner.height as usize;
-        let through_line = if self.preview_state.presentation.text_rows.line_count() > 0 {
-            self.preview_state
-                .presentation
-                .text_rows
-                .row_to_source(
-                    self.preview_state
-                        .presentation
-                        .preview_scroll
-                        .saturating_add(viewport),
-                )
-                .saturating_add(16)
-        } else {
-            self.preview_state
-                .presentation
-                .preview_scroll
-                .saturating_add(viewport)
-                .saturating_add(32)
-        };
+        let through_line = self
+            .preview_state
+            .presentation
+            .refresh_through_line(viewport);
         let handle = self.services.fs.preview_through_line(
             &self.services.jobs,
             path.clone(),
             kind,
             through_line,
         );
-        self.preview_state.pending_preview = Some(PendingPreview {
-            kind,
-            id: handle.id,
-            path,
-            handle,
-        });
+        self.preview_state.pending_preview = Some(PendingPreview { kind, path, handle });
         // Showing the generic Loading view would clamp its one-row content
         // and silently reset the scroll before the new file bytes arrive.
         self.preview_state.preview_loading = !same_preview;
@@ -1456,7 +1427,6 @@ impl App {
                     git.file_diff(&repo, &path, side).await
                 });
         self.preview_state.pending_diff = Some(PendingDiff {
-            id: handle.id,
             path: rela,
             source,
             handle,
@@ -1482,7 +1452,6 @@ impl App {
                     git.commit_file_diff(&repo, &oid, &path).await
                 });
         self.preview_state.pending_diff = Some(PendingDiff {
-            id: handle.id,
             path: rela,
             source,
             handle,
@@ -1593,7 +1562,6 @@ impl App {
         self.session.write_status = Some(self.session.status.clone());
         self.scm.follow_transfer(transfer);
         self.scm.pending_write = Some(PendingWrite {
-            id: handle.id,
             op: if stage {
                 WriteOp::Stage
             } else {
@@ -1613,28 +1581,34 @@ impl App {
             return;
         };
         let git = self.services.git;
-        let msg = message.clone();
         let handle =
             self.services
                 .jobs
                 .spawn(JobPriority::High, Some("git:write".into()), async move {
-                    git.commit(&repo, msg).await.map(|_| None)
+                    git.commit(&repo, message).await.map(|_| None)
                 });
         self.session.status = "committing...".into();
         self.session.write_status = Some(self.session.status.clone());
         self.scm.pending_write = Some(PendingWrite {
-            id: handle.id,
-            op: WriteOp::Commit(message),
+            op: WriteOp::Commit,
             target: "repository staged changes".into(),
             handle,
         });
     }
 
     fn clear_diff_view(&mut self) {
+        if self.preview_state.find.diff
+            || matches!(self.preview_state.preview_mode, PreviewMode::Diff)
+        {
+            self.reset_file_find();
+        }
         self.preview_state.clear_diff_view();
     }
 
     fn set_file_diff(&mut self, diff: FileDiff) {
+        if self.preview_state.find.diff {
+            self.reset_file_find();
+        }
         self.preview_state.set_file_diff(diff);
     }
 
@@ -1749,55 +1723,15 @@ impl App {
         }
     }
 
-    fn poll_pending_page(&mut self) -> bool {
-        let Some((pending, result)) =
-            pending_request::take_ready(&mut self.preview_state.pending_page, |pending| {
-                pending.handle.try_join()
-            })
-        else {
-            return false;
-        };
-        let path = pending.path;
-        let from_offset = pending.from_offset;
-        if !matches!(self.preview_state.preview_mode, PreviewMode::File)
-            || self.preview_state.pending_preview.is_some()
-        {
-            return true;
-        }
-        let Some(preview) = self.preview_state.preview.as_mut() else {
-            return true;
-        };
-        if preview.path != path {
-            return true;
-        }
-        let PreviewContent::Text {
-            lines,
-            truncated,
-            bytes_read,
-        } = &mut preview.content
-        else {
-            return true;
-        };
-        if !*truncated || *bytes_read as u64 != from_offset {
-            return true; // Stale page from an older file/selection generation.
-        }
-        match result {
-            Ok(Ok(page)) if page.next_offset > from_offset => {
-                lines.extend(page.lines);
-                *bytes_read = page.next_offset as usize;
-                *truncated = !page.eof;
-                // Keep scroll/focus intact. TextRowsCache will rebuild with
-                // updated byte and line counts at the next draw.
+    fn poll_pending_page(&mut self) {
+        match self.preview_state.poll_page() {
+            Some(Ok(())) => {
+                self.advance_file_find_jump();
+                self.advance_overview_jump();
             }
-            Ok(Ok(_)) => {
-                *truncated = false; // Do not loop forever on a stalled EOF.
-            }
-            Ok(Err(err)) => self.session.status = format!("preview page error: {err}"),
-            Err(JobError::Cancelled | JobError::Shutdown) => {}
+            Some(Err(err)) => self.session.status = format!("preview page error: {err}"),
+            None => {}
         }
-        self.advance_file_find_jump();
-        self.advance_overview_jump();
-        true
     }
 
     /// Advance a focus-ruler jump, loading additional pages only as needed.
@@ -1934,59 +1868,20 @@ impl App {
     }
 
     fn cancel_preview_page(&mut self) {
-        self.preview_state.pending_page = None;
-        self.services.jobs.cancel_key("fs:preview:page");
+        if let Some(id) = self.preview_state.take_page_job() {
+            self.services.jobs.cancel(id);
+        }
     }
 
-    /// Fetch the next source-line page when the viewport approaches the
-    /// current end, without eagerly scanning an entire large source file.
     fn maybe_request_preview_page(&mut self) {
-        if !matches!(self.preview_state.preview_mode, PreviewMode::File)
-            || self.preview_state.preview_loading
-            || self.preview_state.pending_preview.is_some()
-            || self.preview_state.pending_page.is_some()
-        {
-            return;
-        }
-        let Some(preview) = self.preview_state.preview.as_ref() else {
-            return;
-        };
-        let PreviewContent::Text {
-            truncated: true,
-            bytes_read,
-            ..
-        } = &preview.content
-        else {
-            return;
-        };
         let viewport = self.layout_state.geometry.preview_inner.height as usize;
-        let remaining = self.preview_total_lines().saturating_sub(
-            self.preview_state
-                .presentation
-                .preview_scroll
-                .saturating_add(viewport),
-        );
-        if remaining > viewport.max(32)
-            && self.preview_state.find.jump_target.is_none()
-            && self
-                .preview_state
-                .navigation
-                .pending_overview_line
-                .is_none()
-        {
-            return;
-        }
-        let path = preview.path.clone();
-        let from_offset = *bytes_read as u64;
-        let handle = self
-            .services
-            .fs
-            .preview_page(&self.services.jobs, path.clone(), from_offset);
-        self.preview_state.pending_page = Some(PendingPreviewPage {
-            path,
-            from_offset,
-            handle,
-        });
+        let rows = self.preview_total_lines();
+        self.preview_state
+            .request_page(viewport, rows, |path, offset| {
+                self.services
+                    .fs
+                    .preview_page(&self.services.jobs, path, offset)
+            });
     }
 
     fn poll_pending_diff(&mut self) -> bool {
@@ -2055,7 +1950,6 @@ impl App {
                 pending.handle.try_join()
             })
         {
-            let refresh = !matches!(&pending.op, WriteOp::Push | WriteOp::Fetch);
             let sync = matches!(&pending.op, WriteOp::Sync);
             let fetch = matches!(&pending.op, WriteOp::Fetch);
             let operation_name = match &pending.op {
@@ -2065,21 +1959,25 @@ impl App {
                 WriteOp::Sync => "Sync",
                 _ => "Git operation",
             };
-            let preserve_diff = matches!(
+            use workspace_changes::WorkspaceChange;
+            let refresh = match pending.op {
+                WriteOp::Stage | WriteOp::Unstage | WriteOp::StageHunk | WriteOp::UnstageHunk => {
+                    Some(WorkspaceChange::IndexWrite)
+                }
+                WriteOp::Commit => Some(WorkspaceChange::Commit),
+                WriteOp::Pull | WriteOp::Sync => Some(WorkspaceChange::WorktreeWrite),
+                WriteOp::Push | WriteOp::Fetch => None,
+            };
+            let remote = matches!(
                 &pending.op,
-                WriteOp::Stage
-                    | WriteOp::Unstage
-                    | WriteOp::StageHunk
-                    | WriteOp::UnstageHunk
-                    | WriteOp::Commit(_)
+                WriteOp::Pull | WriteOp::Push | WriteOp::Fetch | WriteOp::Sync
             );
-            let remote = matches!(&pending.op, WriteOp::Pull | WriteOp::Push | WriteOp::Fetch | WriteOp::Sync);
             let op = match pending.op {
                 WriteOp::Stage => "staged",
                 WriteOp::Unstage => "unstaged",
                 WriteOp::StageHunk => "hunk staged",
                 WriteOp::UnstageHunk => "hunk unstaged",
-                WriteOp::Commit(_) => "committed",
+                WriteOp::Commit => "committed",
                 WriteOp::Push => "pushed",
                 WriteOp::Pull => "pulled",
                 WriteOp::Fetch => "fetched",
@@ -2093,23 +1991,28 @@ impl App {
                     let detail = msg.unwrap_or_default();
                     if remote {
                         self.tools.remote_result = format!("{op}: {detail}");
-                        self.notify(forge_ui::ToastLevel::Success, format!("{operation_name} completed"),
-                            if detail.is_empty() { "Remote operation completed".into() } else { detail.clone() });
+                        self.notify(
+                            forge_ui::ToastLevel::Success,
+                            format!("{operation_name} completed"),
+                            if detail.is_empty() {
+                                "Remote operation completed".into()
+                            } else {
+                                detail.clone()
+                            },
+                        );
                         if fetch {
                             self.tools.last_fetch = detail.clone();
                         }
                         self.request_sync_status();
                     }
-                    if refresh {
+                    if let Some(change) = refresh {
                         self.reset_inline_diff();
                         self.session.status = if detail.is_empty() {
                             format!("{op} - refreshing...")
                         } else {
                             format!("{op} - {detail}")
                         };
-                        self.on_workspace_change(workspace_changes::WorkspaceChange::GitWrite {
-                            preserve_diff,
-                        });
+                        self.on_workspace_change(change);
                     } else {
                         self.session.status = if detail.is_empty() {
                             op
@@ -2123,25 +2026,34 @@ impl App {
                     self.session.status = format!("{op} failed: {err}");
                     self.session.write_status = Some(self.session.status.clone());
                     let detail = err.to_string();
-                    let hint = if detail.contains("unstaged changes") || detail.contains("uncommitted changes")
+                    let hint = if detail.contains("unstaged changes")
+                        || detail.contains("uncommitted changes")
                         || detail.contains("index contains uncommitted changes")
                     {
                         "Commit or stash your local changes, then retry."
-                    } else if detail.contains("Not possible to fast-forward") || detail.contains("divergent branches") {
+                    } else if detail.contains("Not possible to fast-forward")
+                        || detail.contains("divergent branches")
+                    {
                         "Branches have diverged. Resolve the divergence before retrying."
                     } else {
                         ""
                     };
-                    let body = if hint.is_empty() { detail } else { format!("{hint}\n{detail}") };
-                    self.notify(forge_ui::ToastLevel::Error, format!("{operation_name} failed"), body);
+                    let body = if hint.is_empty() {
+                        detail
+                    } else {
+                        format!("{hint}\n{detail}")
+                    };
+                    self.notify(
+                        forge_ui::ToastLevel::Error,
+                        format!("{operation_name} failed"),
+                        body,
+                    );
                     if remote {
                         self.tools.remote_result = self.session.status.clone();
                         self.request_sync_status();
                         if sync {
                             // Pull may already have succeeded before Push failed.
-                            self.on_workspace_change(workspace_changes::WorkspaceChange::GitWrite {
-                                preserve_diff: false,
-                            });
+                            self.on_workspace_change(WorkspaceChange::WorktreeWrite);
                         } else {
                             self.request_status();
                         }
@@ -2245,7 +2157,10 @@ impl App {
                     return;
                 }
                 let prior_row = self.selected_scm_row();
+                // Before the first snapshot, the restored row number may refer
+                // to a file that has not been loaded yet.
                 let keep_history = prior_row.as_ref().is_some_and(|row| row.commit().is_some());
+                let keep_row = self.scm.status().is_some() || keep_history;
                 let prior_selection = self.selected_scm_entry().cloned();
                 self.scm.branch = branch;
                 self.scm.set_status(Some(snap));
@@ -2253,13 +2168,15 @@ impl App {
                 self.request_sync_status();
                 let history = self.history.view();
                 let compact = self.config.compact_folders;
-                let retained = (periodic || keep_history)
+                // A write can shift rows after the user has moved to another file.
+                let retained = keep_row
                     && self.scm.retain_selected_row(
                         prior_row.as_ref(),
                         prior_selection.as_ref(),
-                        &history,
-                        compact,
+                        &self.scm_rows(),
                     );
+                // Keeping a heading selected does not keep an old file diff valid.
+                let keep_preview = retained && (periodic || keep_history);
                 self.scm.reconcile_transfer(&history, compact);
                 if let Some(resume) = self.navigation.diff_resume() {
                     let column = if resume.side == DiffSide::Unstaged {
@@ -2279,7 +2196,7 @@ impl App {
                 // leave keyboard focus in an empty preview whose selected
                 // row is now a group heading with no actionable file.
                 if self.in_git_sidebar()
-                    && !retained
+                    && !keep_preview
                     && self.session.focus == PaneFocus::Preview
                     && matches!(self.preview_state.preview_mode, PreviewMode::Diff)
                     && self.selected_scm_entry().is_none()
@@ -2300,7 +2217,7 @@ impl App {
                     if !periodic || !same_selected || !current_diff {
                         self.request_diff_for_scm_selection();
                     }
-                } else if self.in_git_sidebar() && !retained {
+                } else if self.in_git_sidebar() && !keep_preview {
                     self.preview_state.preview_mode = PreviewMode::Diff;
                     self.clear_diff_view();
                     self.preview_state.preview_loading = false;
@@ -2376,7 +2293,9 @@ impl App {
     #[track_caller]
     fn enter_git_sidebar(&mut self) {
         if self.editing.in_preview {
-            if self.editing.exit_confirmation() { return; }
+            if self.editing.exit_confirmation() {
+                return;
+            }
             self.remember_workspace_tab();
             self.park_inline_editor();
         }
@@ -2442,6 +2361,7 @@ impl App {
     }
 
     fn leave_git_sidebar(&mut self) {
+        self.scm.take_newest_commit_request();
         self.remember_workspace_tab();
         self.workspace_tabs.cancel_unrelated_restore(None);
         self.tools.marks.clear();
@@ -2454,7 +2374,7 @@ impl App {
         self.clear_diff_view();
         self.preview_state.presentation.markdown = MarkdownPreview::default();
         if let Some((preview, scroll, markdown_code, kind)) = self.files_preview.take() {
-            self.preview_state.preview = preview;
+            self.preview_state.replace_document(preview);
             self.preview_state.presentation.preview_scroll = scroll;
             self.preview_state.markdown_code = markdown_code;
             self.preview_state.set_document_kind(kind);
@@ -2543,7 +2463,7 @@ impl App {
             self.session.status = "Git changes have changed; open the menu again".into();
             return;
         };
-        self.scm.scm_selected = flat;
+        self.scm.select_by_user(flat);
         self.session.focus = PaneFocus::List;
         let has_staged = self
             .scm
@@ -2575,7 +2495,7 @@ impl App {
         let Some(ScmRow::Folder { column, path, .. }) = self.scm_rows().get(flat).cloned() else {
             return;
         };
-        self.scm.scm_selected = flat;
+        self.scm.select_by_user(flat);
         self.session.focus = PaneFocus::List;
         self.request_diff_for_scm_selection();
         let has_staged = self
@@ -2593,11 +2513,9 @@ impl App {
             };
         }
         items.retain(|item| item.action != ContextAction::OpenFile);
-        let can_discard = self
-            .repo_root()
-            .is_some_and(|root| {
-                column == StagingColumn::Staged || self.has_discardable_changes_under(&root.join(&path))
-            });
+        let can_discard = self.repo_root().is_some_and(|root| {
+            column == StagingColumn::Staged || self.has_discardable_changes_under(&root.join(&path))
+        });
         if !can_discard {
             items.retain(|item| item.action != ContextAction::DiscardChanges);
         }
@@ -2643,12 +2561,10 @@ impl App {
             .unstaged
             .iter()
             .any(|e| e.status == forge_git::GitStatus::Conflicted);
-        let discardable = status.unstaged.iter().any(|e| {
-            !matches!(
-                e.status,
-                forge_git::GitStatus::Conflicted
-            )
-        });
+        let discardable = status
+            .unstaged
+            .iter()
+            .any(|e| !matches!(e.status, forge_git::GitStatus::Conflicted));
         use forge_ui::ContextMenuItem;
         let items = match column {
             StagingColumn::Unstaged => vec![
@@ -2674,7 +2590,7 @@ impl App {
                 enabled: has_staged,
             }],
         };
-        self.scm.scm_selected = flat;
+        self.scm.select_by_user(flat);
         self.session.focus = PaneFocus::List;
         self.session.context_menu =
             ContextMenu::new(items, col, row, ContextTarget::StagingSection { column });
@@ -2723,7 +2639,6 @@ impl App {
         .into();
         self.session.write_status = Some(self.session.status.clone());
         self.scm.pending_write = Some(PendingWrite {
-            id: handle.id,
             op: if stage {
                 WriteOp::Stage
             } else {
@@ -2966,7 +2881,7 @@ impl App {
                     self.session.status = "Git changes have changed; open the menu again".into();
                     return;
                 };
-                self.scm.scm_selected = flat;
+                self.scm.select_by_user(flat);
                 self.session.focus = PaneFocus::List;
                 match action {
                     ContextAction::Stage => self.request_write_stage(true),
@@ -2996,7 +2911,7 @@ impl App {
                     self.session.status = "Folder changes have changed; select the folder again".into();
                     return;
                 };
-                self.scm.scm_selected = flat;
+                self.scm.select_by_user(flat);
                 self.session.focus = PaneFocus::List;
                 match action {
                     ContextAction::StageFolder => self.request_write_stage(true),
@@ -3070,10 +2985,11 @@ impl App {
     }
 
     fn copy_to_clipboard(&mut self, text: &str) {
-        match copy_path_clipboard(text) {
-            Ok(()) => self.session.status = format!("copied - {text}"),
-            Err(err) => self.session.status = format!("clipboard unavailable ({err}) - {text}"),
-        }
+        self.session.status = match host_clipboard::copy_text(text) {
+            host_clipboard::CopyOutcome::Native => format!("copied - {text}"),
+            host_clipboard::CopyOutcome::Osc52 => format!("copied via terminal (OSC 52) - {text}"),
+            host_clipboard::CopyOutcome::Unavailable => format!("clipboard unavailable - {text}"),
+        };
     }
 
     fn copy_selected_path(&mut self) {
@@ -3204,7 +3120,6 @@ impl App {
         };
         self.session.write_status = Some(self.session.status.clone());
         self.scm.pending_write = Some(PendingWrite {
-            id: handle.id,
             op: if stage {
                 WriteOp::StageHunk
             } else {
@@ -3243,7 +3158,6 @@ impl App {
         );
         self.session.write_status = Some(self.session.status.clone());
         self.scm.pending_write = Some(PendingWrite {
-            id: handle.id,
             op: if stage {
                 WriteOp::StageHunk
             } else {
@@ -3290,7 +3204,6 @@ impl App {
         self.session.status = "pushing...".into();
         self.session.write_status = Some(self.session.status.clone());
         self.scm.pending_write = Some(PendingWrite {
-            id: handle.id,
             op: WriteOp::Push,
             target: "repository".into(),
             handle,
@@ -3303,30 +3216,44 @@ impl App {
             self.session.status = "Save or close modified documents before Pull / Sync".into();
             return false;
         }
-        if self.editing.in_preview { self.park_inline_editor(); }
+        if self.editing.in_preview {
+            self.park_inline_editor();
+        }
         true
     }
 
     fn request_remote_fetch(&mut self) {
-        if self.write_busy() { return; }
+        if self.write_busy() {
+            return;
+        }
         let Some(repo) = self.repo_root() else {
             self.session.status = "not a git repository".into();
             return;
         };
         let git = self.services.git;
-        let handle = self.services.jobs.spawn(JobPriority::High, Some("git:write".into()), async move {
-            git.write.action(&repo, forge_git::GitAction::Fetch).await.map(Some)
-        });
+        let handle =
+            self.services
+                .jobs
+                .spawn(JobPriority::High, Some("git:write".into()), async move {
+                    git.write
+                        .action(&repo, forge_git::GitAction::Fetch)
+                        .await
+                        .map(Some)
+                });
         self.session.status = "fetching...".into();
         self.session.write_status = Some(self.session.status.clone());
         self.scm.pending_write = Some(PendingWrite {
-            id: handle.id, op: WriteOp::Fetch, target: "repository".into(), handle,
+            op: WriteOp::Fetch,
+            target: "repository".into(),
+            handle,
         });
     }
 
     /// Sync is a single serialized job. Never push after a failed pull.
     fn request_remote_sync(&mut self) {
-        if self.write_busy() { return; }
+        if self.write_busy() {
+            return;
+        }
         let Some(repo) = self.repo_root() else {
             self.session.status = "not a git repository".into();
             return;
@@ -3343,30 +3270,49 @@ impl App {
             self.request_push();
             return;
         }
-        if !self.remote_worktree_ready() { return; }
+        if !self.remote_worktree_ready() {
+            return;
+        }
         let git = self.services.git;
-        let handle = self.services.jobs.spawn(JobPriority::High, Some("git:write".into()), async move {
-            git.sync(&repo).await.map(Some)
-        });
+        let handle =
+            self.services
+                .jobs
+                .spawn(JobPriority::High, Some("git:write".into()), async move {
+                    git.sync(&repo).await.map(Some)
+                });
         self.session.status = "syncing (push only if needed)...".into();
         self.session.write_status = Some(self.session.status.clone());
         self.scm.pending_write = Some(PendingWrite {
-            id: handle.id, op: WriteOp::Sync, target: "repository".into(), handle,
+            op: WriteOp::Sync,
+            target: "repository".into(),
+            handle,
         });
     }
 
     fn open_remote_sync_menu(&mut self, col: u16, row: u16) {
-        let Some(root) = self.repo_root() else { return; };
+        let Some(root) = self.repo_root() else {
+            return;
+        };
         if self.editing.direct {
             self.session.focus = PaneFocus::List;
         }
         let enabled = self.scm.pending_write.is_none()
-            && self.tools.pending_task.is_none() && !self.editing.saving();
+            && self.tools.pending_task.is_none()
+            && !self.editing.saving();
         self.session.context_menu = ContextMenu::new(
-            [ContextAction::SyncRemote, ContextAction::FetchRemote, ContextAction::Pull,
-             ContextAction::Push, ContextAction::RemoteStatus]
-                .into_iter().map(|action| forge_ui::ContextMenuItem { action, enabled }).collect(),
-            col, row, ContextTarget::RemoteSync { root },
+            [
+                ContextAction::SyncRemote,
+                ContextAction::FetchRemote,
+                ContextAction::Pull,
+                ContextAction::Push,
+                ContextAction::RemoteStatus,
+            ]
+            .into_iter()
+            .map(|action| forge_ui::ContextMenuItem { action, enabled })
+            .collect(),
+            col,
+            row,
+            ContextTarget::RemoteSync { root },
         );
     }
 
@@ -3388,7 +3334,6 @@ impl App {
         self.session.status = "pulling...".into();
         self.session.write_status = Some(self.session.status.clone());
         self.scm.pending_write = Some(PendingWrite {
-            id: handle.id,
             op: WriteOp::Pull,
             target: "repository".into(),
             handle,
@@ -3480,17 +3425,4 @@ impl App {
         }
         self.session.focus = PaneFocus::Preview;
     }
-}
-
-#[allow(dead_code)]
-fn path_is_under(child: &Path, root: &Path) -> bool {
-    child.starts_with(root)
-}
-
-/// Copy `text` to the system clipboard. Falls back with an error on headless hosts.
-fn copy_path_clipboard(text: &str) -> Result<(), String> {
-    let mut clipboard = arboard::Clipboard::new().map_err(|e| e.to_string())?;
-    clipboard
-        .set_text(text.to_string())
-        .map_err(|e| e.to_string())
 }

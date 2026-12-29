@@ -6,7 +6,6 @@ use forge_ui::{ActivityIcon, Icons};
 const BAR_WIDTH: u16 = 5;
 
 pub(super) fn draw_activity_bar(frame: &mut Frame<'_>, area: Rect, model: &mut App, p: Palette) {
-    model.activity_hits.clear();
     model.layout_state.geometry.activity = area;
     if area.width == 0 || area.height == 0 {
         return;
@@ -270,6 +269,7 @@ mod tooltip_tests {
     }
 
     fn paint(app: &mut App, width: u16) -> String {
+        app.reset_rendered_hits(Rect::default());
         let mut terminal = Terminal::new(TestBackend::new(width, 26)).unwrap();
         terminal
             .draw(|frame| {

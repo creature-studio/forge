@@ -1,5 +1,5 @@
 //! Read-only hit testing against geometry recorded by the last frame.
-use super::{ActivityAction, PaneLayout, ScrollbarTarget};
+use super::{PaneLayout, ScrollbarTarget};
 use ratatui::layout::{Position, Rect};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -58,25 +58,8 @@ impl<'a> HitGeometry<'a> {
         }
     }
 
-    pub(super) fn activity(&self, point: Position) -> Option<ActivityAction> {
-        [
-            (self.layout.files_tab, ActivityAction::Files),
-            (self.layout.git_tab, ActivityAction::Git),
-            (self.layout.search_tab, ActivityAction::Search),
-            (self.layout.terminal_activity, ActivityAction::Terminal),
-            (self.layout.settings_tab, ActivityAction::Settings),
-            (self.layout.sidebar_toggle, ActivityAction::Collapse),
-        ]
-        .into_iter()
-        .find_map(|(rect, action)| rect.contains(point).then_some(action))
-    }
-
     pub(super) fn workspace(&self, point: Position) -> bool {
-        self.pane(point) != PaneHit::Outside
-            || self.layout.activity.contains(point)
-            || self.layout.files_tab.contains(point)
-            || self.layout.git_tab.contains(point)
-            || self.layout.sidebar_toggle.contains(point)
+        self.pane(point) != PaneHit::Outside || self.layout.activity.contains(point)
     }
 
     pub(super) fn header(&self, point: Position) -> Option<HeaderHit> {
@@ -225,8 +208,7 @@ mod tests {
             open_file_tab: Rect::new(35, 1, 12, 1),
             markdown_preview_tab: Rect::new(50, 1, 7, 1),
             markdown_code_tab: Rect::new(57, 1, 5, 1),
-            files_tab: Rect::new(0, 2, 4, 1),
-            git_tab: Rect::new(0, 3, 4, 1),
+            activity: Rect::new(0, 1, 4, 20),
             ..Default::default()
         };
         let hit = HitGeometry::new(&layout);
@@ -242,8 +224,8 @@ mod tests {
             Some(HeaderHit::MarkdownCode)
         );
         assert_eq!(hit.header(Position::new(62, 1)), None);
-        assert_eq!(hit.activity(Position::new(2, 3)), Some(ActivityAction::Git));
-        assert_eq!(hit.activity(Position::new(4, 3)), None);
+        assert!(hit.workspace(Position::new(2, 3)));
+        assert!(!hit.workspace(Position::new(4, 3)));
     }
 
     #[test]
@@ -285,5 +267,4 @@ mod tests {
             Some(ScrollbarTarget::Sidebar)
         );
     }
-
 }

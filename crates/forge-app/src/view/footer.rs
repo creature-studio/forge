@@ -44,7 +44,9 @@ impl FooterContext {
             input_router::KeyOwner::Menu => return Self::ContextMenu,
             input_router::KeyOwner::Find => return Self::Find,
             // Agent desktop renders its own Group-chat footer.
-            input_router::KeyOwner::Terminal | input_router::KeyOwner::GroupChat => return Self::Terminal,
+            input_router::KeyOwner::Terminal | input_router::KeyOwner::GroupChat => {
+                return Self::Terminal
+            }
             input_router::KeyOwner::Workspace => {}
         }
         match (
@@ -95,7 +97,7 @@ impl FooterModel {
                 } else if model.editing.has_selection() {
                     "Editor selection · Esc clears selection".into()
                 } else {
-                    "Editor · Ctrl+S save · Ctrl+Q quit".into()
+                    "Editor · Ctrl+F Find · Ctrl+G Go to line · Ctrl+W Close · F4 Shortcuts".into()
                 }
             }
             FooterContext::Tools => model
@@ -161,13 +163,9 @@ impl FooterModel {
         let notice = if result_dialog_open {
             None
         } else {
-            model
-                .session
-                .write_status
-                .as_deref()
-                .or_else(|| {
-                    error_status(&model.session.status).then_some(model.session.status.as_str())
-                })
+            model.session.write_status.as_deref().or_else(|| {
+                error_status(&model.session.status).then_some(model.session.status.as_str())
+            })
         };
         let notice = model.session.persistence_error.as_deref().or(notice);
         let is_error =
@@ -248,7 +246,8 @@ pub(super) fn draw_workspace_footer(
     }
     // Branch picker and remote sync own independent painted hit regions.
     let chip = if presentation.context.is_regular_pane()
-        || (presentation.context == FooterContext::Editor && model.editing.direct
+        || (presentation.context == FooterContext::Editor
+            && model.editing.direct
             && !model.editing.exit_confirmation())
     {
         git_status_chip(model, p, (area.width as usize / 2).min(46))
@@ -1177,7 +1176,7 @@ mod tests {
     async fn result_popup_does_not_echo_its_message_in_workspace_footer() {
         let dir = tempfile::tempdir().unwrap();
         let mut app = create_workspace_at(ColorMode::Ansi16, dir.path().to_owned());
-        let message = "Renamed to /home/fxh/tools/forge/new.rs";
+        let message = "Renamed to /home/user/tools/forge/new.rs";
         app.session.write_status = Some(message.into());
         app.tools.panel = Some(tools::Panel::new(tools::PanelKind::Text, "Completed"));
         app.tools.panel.as_mut().unwrap().message = message.into();

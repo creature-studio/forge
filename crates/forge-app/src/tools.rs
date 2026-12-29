@@ -100,6 +100,12 @@ struct SearchSession {
     whole_word: bool,
 }
 
+pub(super) struct PendingToolTask {
+    pub(super) handle: JobHandle<Result<String>>,
+    pub(super) after: Option<PanelKind>,
+    pub(super) git_plan: bool,
+}
+
 #[derive(Default)]
 pub(super) struct ToolsState {
     pub context_path: Option<PathBuf>,
@@ -115,7 +121,7 @@ pub(super) struct ToolsState {
     search_sessions: HashMap<PathBuf, SearchSession>,
     pub pending_read: Option<JobHandle<Result<ReadReply>>>,
     pending_picker: Option<JobHandle<Result<Vec<forge_ui::path_picker::PathEntry>>>>,
-    pub pending_task: Option<JobHandle<Result<String>>>,
+    pub pending_task: Option<PendingToolTask>,
     pending_discard_path: Option<PathBuf>,
     pub pending_sync: Option<JobHandle<Result<String>>>,
     cancel: Option<Arc<AtomicBool>>,
@@ -315,6 +321,7 @@ pub(super) enum PanelKind {
 
 #[derive(Clone)]
 pub(super) enum PromptAction {
+    HistoryFilter(Box<forge_git::HistorySearch>),
     AgentId,
     AgentName(String),
     AgentLaunch(String, String),
@@ -346,7 +353,10 @@ pub(super) enum PromptAction {
         root: PathBuf,
         id: u64,
     },
-    BindGroupContext { root: PathBuf, id: u64 },
+    BindGroupContext {
+        root: PathBuf,
+        id: u64,
+    },
     CreateSessionGroup,
 }
 
@@ -448,7 +458,11 @@ fn search_row(root: &Path, hit: forge_fs::workspace::SearchHit) -> ToolRow {
                 }
             )
         },
-        value: if hit.content { RowValue::Content(Arc::new(hit)) } else { RowValue::File(hit.path, hit.line) },
+        value: if hit.content {
+            RowValue::Content(Arc::new(hit))
+        } else {
+            RowValue::File(hit.path, hit.line)
+        },
     }
 }
 
@@ -475,6 +489,30 @@ impl CommandMenu {
             Self::All => "Commands",
         }
     }
+    pub(crate) fn is_dropdown(self) -> bool {
+        !matches!(self, Self::All)
+    }
+    pub(crate) fn anchor_x(self) -> u16 {
+        match self {
+            Self::File | Self::All => 0,
+            Self::Edit => 6,
+            Self::View => 12,
+            Self::Go => 18,
+            Self::Help => 22,
+        }
+    }
+    pub(crate) fn adjacent(self, delta: isize) -> Self {
+        const ORDER: [CommandMenu; 5] = [
+            CommandMenu::File,
+            CommandMenu::Edit,
+            CommandMenu::View,
+            CommandMenu::Go,
+            CommandMenu::Help,
+        ];
+        let idx = ORDER.iter().position(|&m| m == self).unwrap_or(0) as isize;
+        let next = (idx + delta).rem_euclid(ORDER.len() as isize) as usize;
+        ORDER[next]
+    }
     fn contains(self, command: Command) -> bool {
         use Command::*;
         match self {
@@ -492,7 +530,19 @@ impl CommandMenu {
             ),
             Self::Edit => matches!(
                 command,
-                EditText | Mark | MarkAll | ClearMarks | FindContent | Lines
+                EditorSave
+                    | EditorUndo
+                    | EditorRedo
+                    | EditorFind
+                    | EditorReplace
+                    | EditorGotoLine
+                    | EditorClose
+                    | EditText
+                    | Mark
+                    | MarkAll
+                    | ClearMarks
+                    | FindContent
+                    | Lines
             ),
             Self::View => matches!(
                 command,
@@ -522,6 +572,11 @@ impl CommandMenu {
                     | History
                     | Graph
                     | Branches
+                    | RemoteBranches
+                    | GitOperations
+                    | Reflog
+                    | UndoCommit
+                    | ChangeSummary
                     | Stashes
                     | Conflicts
                     | Workspaces
@@ -634,6 +689,11 @@ pub(super) enum Command {
     ShortcutSettings,
     Discard,
     Branches,
+    RemoteBranches,
+    GitOperations,
+    Reflog,
+    UndoCommit,
+    ChangeSummary,
     Stashes,
     Conflicts,
     Amend,
@@ -648,20 +708,55 @@ pub(super) enum Command {
     AbortRevert,
     ContinueCherryPick,
     ContinueRevert,
+    EditorSave,
+    EditorUndo,
+    EditorRedo,
+    EditorFind,
+    EditorReplace,
+    EditorGotoLine,
+    EditorClose,
 }
 
 const COMMANDS: &[(Command, &str)] = &[
     (
+        Command::EditorSave,
+        "Save                                     Ctrl+S",
+    ),
+    (
+        Command::EditorUndo,
+        "Undo                                     Ctrl+Z",
+    ),
+    (
+        Command::EditorRedo,
+        "Redo                                     Ctrl+Y",
+    ),
+    (
+        Command::EditorFind,
+        "Find in file                             Ctrl+F",
+    ),
+    (
+        Command::EditorReplace,
+        "Find and replace                         Ctrl+H",
+    ),
+    (
+        Command::EditorGotoLine,
+        "Go to line…                              Ctrl+G",
+    ),
+    (
+        Command::EditorClose,
+        "Close editor                             Ctrl+W",
+    ),
+    (
         Command::EditText,
-        "Edit text in Forge                       Ctrl-E",
+        "Edit text in Forge                       Ctrl+E",
     ),
     (
         Command::FindFile,
-        "Find file by fuzzy name                  Ctrl-P",
+        "Find file by fuzzy name                  Ctrl+P",
     ),
     (
         Command::FindContent,
-        "Search file contents / regex             Ctrl-Shift-F",
+        "Search file contents / regex             Ctrl+Shift+F",
     ),
     (
         Command::OpenFile,
@@ -688,7 +783,7 @@ const COMMANDS: &[(Command, &str)] = &[
     ),
     (
         Command::History,
-        "Commit history                           L",
+        "Commit history / interactive rebase      L",
     ),
     (Command::Graph, "Commit history in the Git sidebar        G"),
     (
@@ -726,7 +821,27 @@ const COMMANDS: &[(Command, &str)] = &[
     ),
     (
         Command::Branches,
-        "Branches: create / switch / rename / delete / diff   B",
+        "Branches: compare / merge / rebase / switch / create   B",
+    ),
+    (
+        Command::RemoteBranches,
+        "Remote branches: search / track / set upstream",
+    ),
+    (
+        Command::GitOperations,
+        "Git operations: status / continue / skip / abort",
+    ),
+    (
+        Command::Reflog,
+        "Git Reflog: recovery branch / soft or mixed reset",
+    ),
+    (
+        Command::UndoCommit,
+        "Undo last commit: review parent and reset…",
+    ),
+    (
+        Command::ChangeSummary,
+        "Git change summary: selected file / folder or repository",
     ),
     (
         Command::Stashes,
@@ -734,7 +849,7 @@ const COMMANDS: &[(Command, &str)] = &[
     ),
     (
         Command::Conflicts,
-        "Conflicts: ours / theirs / edit / resolve",
+        "Conflicts: three-way review / edit / resolve",
     ),
     (Command::Amend, "Amend latest commit…"),
     (Command::Sync, "Remote status / fetch / pull / push      S"),
@@ -758,17 +873,18 @@ const COMMANDS: &[(Command, &str)] = &[
 
 impl Panel {
     fn replace_rows(&mut self, rows: Vec<ToolRow>) {
-        let selected = self
-            .rows
-            .get(self.selected)
-            .and_then(|row| row.value.file_target().map(|(path, line)| (path.to_owned(), line)));
+        let selected = self.rows.get(self.selected).and_then(|row| {
+            row.value
+                .file_target()
+                .map(|(path, line)| (path.to_owned(), line))
+        });
         self.rows = rows;
         self.last_click = None; // reordering invalidates a prior row-position click
         self.selected = selected
             .and_then(|(path, line)| {
-                self.rows.iter().position(
-                    |row| row.value.file_target() == Some((path.as_path(), line)),
-                )
+                self.rows
+                    .iter()
+                    .position(|row| row.value.file_target() == Some((path.as_path(), line)))
             })
             .unwrap_or(self.selected)
             .min(self.rows.len().saturating_sub(1));
@@ -836,7 +952,14 @@ impl Panel {
             form_submit: Default::default(),
         }
     }
+    pub(crate) fn is_menu_dropdown(&self) -> bool {
+        matches!(self.kind, PanelKind::Commands) && self.menu.is_some_and(CommandMenu::is_dropdown)
+    }
+
     pub fn is_input(&self) -> bool {
+        if self.is_menu_dropdown() {
+            return false;
+        }
         matches!(
             self.kind,
             PanelKind::Commands
@@ -844,6 +967,7 @@ impl Panel {
                 | PanelKind::Content
                 | PanelKind::Workspaces
                 | PanelKind::Sessions
+                | PanelKind::Git(GitQuery::RemoteBranches)
                 | PanelKind::PathPicker(_)
                 | PanelKind::Prompt(_)
         )
@@ -1328,6 +1452,7 @@ impl App {
             PanelKind::Sessions => "Go to session",
             PanelKind::PathPicker(_) => "Open Folder",
             PanelKind::Git(q) => match q {
+                GitQuery::SearchHistory(_) => "Filtered history · / edit filter",
                 GitQuery::History(Some(_)) | GitQuery::HistoryPage { path: Some(_), .. } => {
                     "File history"
                 }
@@ -1336,9 +1461,18 @@ impl App {
                 }
                 GitQuery::Commit(_) => "Commit details · Enter file diff",
                 GitQuery::Branches => "Branches",
+                GitQuery::RemoteBranches => "Remote branches · Filter",
+                GitQuery::Integration(_) => "Branch comparison · Enter review action",
+                GitQuery::InteractiveRebase(_) => "Interactive rebase · J/K move · Enter review",
+                GitQuery::Operations => "Git operations · C conflicts",
+                GitQuery::Reflog => "HEAD reflog · Enter review recovery",
+                GitQuery::Recover(_) => "Recover commit",
+                GitQuery::UndoCommit => "Undo last commit · First parent",
+                GitQuery::Summary(_) => "Change summary",
                 GitQuery::Stashes => "Stashes",
                 GitQuery::StashDiff(_) => "Stash diff · Esc Stashes · PgUp/PgDn Scroll",
                 GitQuery::Conflicts => "Conflicts",
+                GitQuery::ConflictReview(_) => "Three-way review · Enter edit working file",
                 GitQuery::Worktrees => "Worktrees",
                 GitQuery::Sync => "Remote synchronization",
                 GitQuery::PublishRemotes(_) => "Publish Branch · Choose remote",
@@ -1361,8 +1495,11 @@ impl App {
         if matches!(panel.kind, PanelKind::Content) {
             panel.update_search_title();
             panel.detail = "Alt+C Match Case · Alt+W Whole Word · Alt+R Regex · Enter jump · max 2,000 matching lines / 2 MiB per file".into();
-            self.tools.search_overlays = Arc::new(self.editing.workspace_search_overlays(self.files.root()));
-        } else { self.tools.search_overlays = Arc::default(); }
+            self.tools.search_overlays =
+                Arc::new(self.editing.workspace_search_overlays(self.files.root()));
+        } else {
+            self.tools.search_overlays = Arc::default();
+        }
         if matches!(panel.kind, PanelKind::Files) {
             panel.detail = "Type a filename or path · separate fragments with spaces · Enter open · empty: open files first · best 2,000 files".into();
         }
@@ -1456,10 +1593,14 @@ impl App {
                     {
                         return None;
                     }
-                    let dynamic_title = term.is_agent().then(|| term.dynamic_task_title()).flatten();
+                    let dynamic_title =
+                        term.is_agent().then(|| term.dynamic_task_title()).flatten();
                     let label = match dynamic_title {
                         Some(task_title) => {
-                            format!("[{status}] {title} · {} · {task_title} · {project}", term.name)
+                            format!(
+                                "[{status}] {title} · {} · {task_title} · {project}",
+                                term.name
+                            )
                         }
                         None => format!("[{status}] {title} · {} · {project}", term.name),
                     };
@@ -1798,6 +1939,11 @@ impl App {
                                 | Command::History
                                 | Command::Graph
                                 | Command::Branches
+                                | Command::RemoteBranches
+                                | Command::GitOperations
+                                | Command::Reflog
+                                | Command::UndoCommit
+                                | Command::ChangeSummary
                                 | Command::Stashes
                                 | Command::Conflicts
                                 | Command::Amend
@@ -1827,6 +1973,34 @@ impl App {
                                 | Command::Hidden
                                 | Command::Exclusions
                         )
+                })
+                .filter(|(command, _)| {
+                    let is_editor_cmd = matches!(
+                        command,
+                        Command::EditorSave
+                            | Command::EditorUndo
+                            | Command::EditorRedo
+                            | Command::EditorFind
+                            | Command::EditorReplace
+                            | Command::EditorGotoLine
+                            | Command::EditorClose
+                    );
+                    if is_editor_cmd {
+                        return self.editing.active();
+                    }
+                    if self.editing.active()
+                        && panel.menu == Some(CommandMenu::Edit)
+                        && matches!(
+                            command,
+                            Command::EditText
+                                | Command::Mark
+                                | Command::MarkAll
+                                | Command::ClearMarks
+                        )
+                    {
+                        return false;
+                    }
+                    true
                 })
                 .filter(|(command, _)| panel.menu.is_none_or(|menu| menu.contains(*command)))
                 .filter(|(_, label)| label.to_lowercase().contains(&query.to_lowercase()))
@@ -1873,13 +2047,11 @@ impl App {
             } else {
                 String::new()
             };
-            panel.detail = format!(
-                "{} selected · filters: status={} extension={} hidden={} · Enter run",
-                self.tools.marks.len(),
-                self.workspace_filter.status,
-                self.workspace_filter.extension,
-                self.workspace_filter.show_hidden
-            );
+            panel.detail = if self.tools.marks.is_empty() {
+                String::new()
+            } else {
+                format!("{} selected", self.tools.marks.len())
+            };
             return;
         }
         if let PanelKind::Lines(diff) = kind {
@@ -1933,12 +2105,21 @@ impl App {
             matcher_slot = Some(slot);
         }
         let overlays = self.tools.search_overlays.clone();
-        let preferred = if matches!(kind, PanelKind::Files) && query.trim().is_empty() {
-            self.active_editor_path().map(Path::to_owned).into_iter()
-                .chain(self.workspace_tabs.tabs().iter().rev().filter_map(|t| match &t.content {
-                    crate::workspace_tabs::TabContent::File(path) => Some(path.clone()), _ => None
-                })).collect::<Vec<_>>()
-        } else { Vec::new() };
+        let preferred =
+            if matches!(kind, PanelKind::Files) && query.trim().is_empty() {
+                self.active_editor_path()
+                    .map(Path::to_owned)
+                    .into_iter()
+                    .chain(self.workspace_tabs.tabs().iter().rev().filter_map(
+                        |t| match &t.content {
+                            crate::workspace_tabs::TabContent::File(path) => Some(path.clone()),
+                            _ => None,
+                        },
+                    ))
+                    .collect::<Vec<_>>()
+            } else {
+                Vec::new()
+            };
         let generation = self.tools.search_generation;
         let index = if matches!(kind, PanelKind::Files) {
             if let Some(index) = self
@@ -2032,27 +2213,19 @@ impl App {
                 Ok(ReadReply { generation: Some(generation), history_has_older: false,
                     rows: hits.into_iter().map(|h| search_row(&root, h)).collect(), detail })
             } else if let PanelKind::Git(q) = kind {
-                let history = match &q {
-                    GitQuery::History(path) => Some((path.clone(), 0)),
-                    GitQuery::HistoryPage { path, skip } => Some((path.clone(), *skip)),
-                    _ => None,
-                };
-                let (items, mut detail) = git.write.query(&root,q).await?;
-                let mut history_has_older = false;
-                if let Some((path, skip)) = history {
-                    // A full page alone cannot distinguish 200 from 201 commits.
-                    if items.len() == 200 {
-                        let (older, _) = git.write.query(&root, GitQuery::HistoryPage {
-                            path, skip: skip.saturating_add(200),
-                        }).await?;
-                        history_has_older = !older.is_empty();
+                let (items, detail, history_has_older) = if let Some(search) = q.history() {
+                    let (items, older) = git.write.history_page(&root, &search).await?;
+                    let detail = search.description(items.len(), older);
+                    (items, detail, older)
+                } else {
+                    let filter_remotes = matches!(q, GitQuery::RemoteBranches);
+                    let (mut items, detail) = git.write.query(&root,q).await?;
+                    if filter_remotes && !query.is_empty() {
+                        let filter = query.to_lowercase();
+                        items.retain(|item| item.id.to_lowercase().contains(&filter));
                     }
-                    let range = if items.is_empty() { "No commits found".into() }
-                        else { format!("Commits {}–{}", skip + 1, skip + items.len()) };
-                    detail = format!("{range} · {} · {} · Enter details · Space pin version · D compare pinned → selected · C cherry-pick · R revert",
-                        if skip == 0 { "First page" } else { "[ newer" },
-                        if history_has_older { "] older" } else { "Last page" });
-                }
+                    (items, detail, false)
+                };
                 Ok(ReadReply { generation: None, history_has_older, rows: items.into_iter().map(|item| ToolRow { label: item.label.clone(), value: RowValue::Git(item) }).collect(), detail })
             } else { unreachable!() }
         }));
@@ -2077,13 +2250,17 @@ impl App {
     }
 
     pub(super) fn request_exit(&mut self) {
-        if !self.request_editor_exit() { return; }
+        if !self.request_editor_exit() {
+            return;
+        }
         if self.write_busy() {
             return;
         }
         self.cancel_pointer_capture();
         if self.config.confirm_exit {
-            if self.editing.in_preview { self.session.focus = PaneFocus::List; }
+            if self.editing.in_preview {
+                self.session.focus = PaneFocus::List;
+            }
             let (keep, stop) = self
                 .terminals
                 .active
@@ -2130,7 +2307,14 @@ impl App {
             Operation::CloseSession(_) | Operation::CloseRetainedSession { .. }
         ) {
             "Close session"
-        } else if matches!(&operation, Operation::Git(GitAction::Discard(_) | GitAction::RevertWorktree { .. } | GitAction::RevertStaged(_))) {
+        } else if matches!(
+            &operation,
+            Operation::Git(
+                GitAction::Discard(_)
+                    | GitAction::RevertWorktree { .. }
+                    | GitAction::RevertStaged(_)
+            )
+        ) {
             "Revert changes"
         } else if matches!(&operation, Operation::Files(FileOperation::Trash(_))) {
             "Move to trash"
@@ -2150,7 +2334,9 @@ impl App {
 
     pub(super) fn poll_tools(&mut self) {
         self.poll_path_picker();
-        if let Some(panel) = self.tools.panel.as_mut() { panel.adopt_search_matcher(); }
+        if let Some(panel) = self.tools.panel.as_mut() {
+            panel.adopt_search_matcher();
+        }
         self.request_search_context();
         if let Some((_, result)) =
             pending_request::take_ready(&mut self.tools.pending_context, JobHandle::try_join)
@@ -2264,12 +2450,33 @@ impl App {
                                 panel.detail
                             );
                         }
-                        panel.message = if matches!(panel.kind, PanelKind::Git(GitQuery::Sync)) {
-                            "F Fetch · p Pull · P Push / Publish".into()
+                        panel.message = if let PanelKind::Git(GitQuery::SearchHistory(search)) =
+                            &panel.kind
+                        {
+                            format!("Filter: {} · / edit", search.input())
+                        } else if matches!(
+                            panel.kind,
+                            PanelKind::Git(GitQuery::InteractiveRebase(_))
+                        ) {
+                            "p pick · f fixup · s squash · d drop · J/K move · Enter review".into()
+                        } else if matches!(panel.kind, PanelKind::Git(GitQuery::Sync)) {
+                            "F Fetch · p Pull · P Push / Publish · I Compare upstream · O Operations".into()
                         } else if matches!(panel.kind, PanelKind::Git(GitQuery::PublishRemotes(_)))
                             && panel.rows.is_empty()
                         {
                             "No remotes configured · add a Git remote before publishing".into()
+                        } else if matches!(
+                            panel.kind,
+                            PanelKind::Git(
+                                GitQuery::Summary(_)
+                                    | GitQuery::ConflictReview(_)
+                                    | GitQuery::Operations
+                                    | GitQuery::Integration(_)
+                                    | GitQuery::Recover(_)
+                                    | GitQuery::UndoCommit
+                            )
+                        ) {
+                            "Ctrl+PgUp/PgDn scroll details · Esc back".into()
                         } else if panel.rows.is_empty() {
                             "No results · read details below".into()
                         } else {
@@ -2286,19 +2493,24 @@ impl App {
                     }
                     Ok(Err(e)) => {
                         let error = e.to_string();
-                        if matches!(panel.kind, PanelKind::Content) && error.starts_with("Invalid expression:") {
+                        if matches!(panel.kind, PanelKind::Content)
+                            && error.starts_with("Invalid expression:")
+                        {
                             panel.message = error;
-                            panel.detail = "Edit the expression, or Alt+R to search literally".into();
+                            panel.detail =
+                                "Edit the expression, or Alt+R to search literally".into();
                             panel.pending_matcher = None;
-                        } else { panel.message = format!("Failed: {e}"); }
+                        } else {
+                            panel.message = format!("Failed: {e}");
+                        }
                     }
                     _ => {}
                 }
             }
         }
         self.request_search_context();
-        if let Some((_, result)) =
-            pending_request::take_ready(&mut self.tools.pending_task, JobHandle::try_join)
+        if let Some((task, result)) =
+            pending_request::take_ready(&mut self.tools.pending_task, |task| task.handle.try_join())
         {
             let discard_path = self.tools.pending_discard_path.take();
             let was_cut = std::mem::take(&mut self.tools.paste_in_progress);
@@ -2317,6 +2529,12 @@ impl App {
                 .panel
                 .as_ref()
                 .is_some_and(|p| p.title == "Working");
+            // A stopped merge/rebase can have written files, refs and the
+            // index even though Git returned a non-zero exit status.
+            if task.git_plan {
+                self.on_workspace_change(workspace_changes::WorkspaceChange::WorktreeWrite);
+                self.request_sync_status();
+            }
             match result {
                 Ok(Ok(message)) => {
                     if message.starts_with("Fetch completed:") {
@@ -2327,7 +2545,9 @@ impl App {
                         self.request_sync_status();
                     }
                     self.tools.marks.clear();
-                    self.on_workspace_change(workspace_changes::WorkspaceChange::ToolWrite);
+                    if !task.git_plan {
+                        self.on_workspace_change(workspace_changes::WorkspaceChange::ToolWrite);
+                    }
                     if let Some(path) = discard_path {
                         if self
                             .preview_state
@@ -2339,9 +2559,8 @@ impl App {
                             self.refresh_preview_if_affected(&[path]);
                         }
                     }
-                    let after = self.tools.after.take();
                     if show_completion {
-                        if let Some(kind) = after {
+                        if let Some(kind) = task.after {
                             self.open_tools(kind);
                             if let Some(p) = &mut self.tools.panel {
                                 p.message = message.clone();
@@ -2350,21 +2569,31 @@ impl App {
                             self.close_tools();
                         }
                     }
-                    self.notify(forge_ui::ToastLevel::Success, "Operation completed", message.clone());
+                    self.notify(
+                        forge_ui::ToastLevel::Success,
+                        "Operation completed",
+                        message.clone(),
+                    );
                     self.session.write_status = Some(message);
                 }
                 Ok(Err(e)) => {
                     let message = format!("Failed: {e}");
-                    if matches!(self.tools.after.take(), Some(PanelKind::Git(GitQuery::Sync))) {
+                    if matches!(task.after, Some(PanelKind::Git(GitQuery::Sync))) {
                         self.tools.last_fetch = message.clone();
                     }
                     if show_completion {
-                        self.close_tools();
+                        if task.git_plan {
+                            self.open_tools(PanelKind::Git(GitQuery::Operations));
+                        } else {
+                            self.close_tools();
+                        }
                     }
                     self.session.status = message.clone();
                     self.session.write_status = Some(message.clone());
                     self.notify(forge_ui::ToastLevel::Error, "Operation failed", message);
-                    self.request_status();
+                    if !task.git_plan {
+                        self.request_status();
+                    }
                 }
                 _ => {}
             }
@@ -2432,7 +2661,40 @@ impl App {
             }
             return;
         }
+        let is_dropdown = panel.is_menu_dropdown();
+        let active_menu = panel.menu;
+        let in_panel = panel.area.contains(location);
         let in_list = panel.list_area.contains(location);
+        if is_dropdown {
+            if matches!(mouse.kind, MouseEventKind::Down(MouseButton::Left)) {
+                if let Some(menu) = self.menu_hits.action_at(mouse.column, mouse.row) {
+                    if Some(menu) == active_menu {
+                        self.close_tools();
+                    } else {
+                        self.open_command_menu(menu);
+                    }
+                    return;
+                }
+                if !in_panel {
+                    self.close_tools();
+                    return;
+                }
+            } else if matches!(mouse.kind, MouseEventKind::Moved) {
+                if let Some(menu) = self.menu_hits.action_at(mouse.column, mouse.row) {
+                    if menu.is_dropdown() && Some(menu) != active_menu {
+                        self.open_command_menu(menu);
+                    }
+                    return;
+                }
+                if in_list {
+                    let index = (mouse.row - panel.list_area.y) as usize + panel.list_offset;
+                    if index < panel.rows.len() {
+                        panel.selected = index;
+                    }
+                }
+                return;
+            }
+        }
         let previous_selected = panel.selected;
         let mut activate: Option<(PanelKind, RowValue)> = None;
         match mouse.kind {
@@ -2464,8 +2726,8 @@ impl App {
                     panel.selected = index;
                     // Single-click Settings rows toggle immediately (the
                     // existing behavior). No second toggle on double click.
-                    let settings = matches!(panel.kind, PanelKind::Settings);
-                    if settings || is_double_click {
+                    let single_click = matches!(panel.kind, PanelKind::Settings) || is_dropdown;
+                    if single_click || is_double_click {
                         activate = Some((panel.kind.clone(), panel.rows[index].value.clone()));
                         panel.last_click = None;
                     } else {
@@ -2499,7 +2761,12 @@ impl App {
             if !matches!(panel.kind, PanelKind::Content) {
                 return None;
             }
-            panel.rows.get(panel.selected)?.value.file_target().map(|(p, _)| p.to_owned())
+            panel
+                .rows
+                .get(panel.selected)?
+                .value
+                .file_target()
+                .map(|(p, _)| p.to_owned())
         });
         if path == self.tools.context_path {
             return;
@@ -2516,11 +2783,9 @@ impl App {
             JobPriority::High,
             Some("tools:context".into()),
             async move {
-                tokio::task::spawn_blocking(move || {
-                    match overlays.get(&path) {
-                        Some(text) => forge_fs::workspace::ContentContext::from_text(text, &cancel),
-                        None => forge_fs::workspace::ContentContext::load(&path, &cancel),
-                    }
+                tokio::task::spawn_blocking(move || match overlays.get(&path) {
+                    Some(text) => forge_fs::workspace::ContentContext::from_text(text, &cancel),
+                    None => forge_fs::workspace::ContentContext::load(&path, &cancel),
                 })
                 .await?
             },

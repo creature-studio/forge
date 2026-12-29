@@ -18,9 +18,10 @@ use ratatui_kit::{Component, ComponentDrawer, ComponentUpdater, Context};
 use tui_input::backend::crossterm::EventHandler;
 mod activity_bar;
 mod agent_sidebar;
-mod group_chat;
 pub(crate) mod commit_detail;
 pub(crate) mod dialog;
+mod group_chat;
+pub(super) mod image_preview;
 mod terminal_tabs;
 #[cfg(test)]
 use agent_sidebar::agent_hover_surface;
@@ -149,21 +150,25 @@ pub struct WorkspaceProps {
 
 fn dispatch_outer_event(model: &mut App, event: Event) -> bool {
     if let Event::ClipboardResponse(body) = &event {
-        use crate::outer_clipboard::Action;
+        use crate::outer_clipboard::{Action, Owner};
         if !crate::outer_clipboard_transport::current().available() {
             model.outer_clipboard.cancel();
             return true;
         }
-        let owner = if model.typing_owner() == input_router::KeyOwner::Terminal {
-            model.terminals.active.as_ref().map(|t| t.id)
-        } else {
-            None
+        let owner = match model.typing_owner() {
+            input_router::KeyOwner::Terminal => model
+                .terminals
+                .active
+                .as_ref()
+                .map(|t| Owner::Terminal(t.id)),
+            input_router::KeyOwner::GroupChat => model.group_chat_draft_id().map(Owner::Group),
+            _ => None,
         };
         let target = model
             .terminals
             .active
             .as_ref()
-            .filter(|t| Some(t.id) == owner);
+            .filter(|t| matches!(owner, Some(Owner::Terminal(id)) if id == t.id));
         match model.outer_clipboard.receive_bound(owner, body, || {
             target.and_then(|t| t.capture_image_target())
         }) {
@@ -184,25 +189,28 @@ fn dispatch_outer_event(model: &mut App, event: Event) -> bool {
                 mime,
                 data,
                 image_target,
-            } => {
-                if let Some(term) = model
-                    .terminals
-                    .active
-                    .as_mut()
-                    .filter(|t| t.id == owner && t.is_focused())
-                {
-                    let result = if mime == "text/plain" {
-                        String::from_utf8(data)
-                            .map_err(std::io::Error::other)
-                            .and_then(|s| term.paste(&s))
-                    } else {
-                        term.paste_external_image(mime, data, image_target)
-                    };
-                    if let Err(error) = result {
-                        model.session.status = format!("Clipboard paste failed: {error}");
+            } => match owner {
+                Owner::Group(draft) => model.group_chat_paste_image(draft, mime, data),
+                Owner::Terminal(owner) => {
+                    if let Some(term) = model
+                        .terminals
+                        .active
+                        .as_mut()
+                        .filter(|t| t.id == owner && t.is_focused())
+                    {
+                        let result = if mime == "text/plain" {
+                            String::from_utf8(data)
+                                .map_err(std::io::Error::other)
+                                .and_then(|s| term.paste(&s))
+                        } else {
+                            term.paste_external_image(mime, data, image_target)
+                        };
+                        if let Err(error) = result {
+                            model.session.status = format!("Clipboard paste failed: {error}");
+                        }
                     }
                 }
-            }
+            },
         }
         return true;
     }
@@ -222,6 +230,28 @@ fn dispatch_outer_event(model: &mut App, event: Event) -> bool {
     }
     input_trace::event(&input_event, nav_before, input_trace::nav_state(model));
     true
+}
+
+impl App {
+    /// Invalidate the previous surface once, before any pane registers controls.
+    /// Preserve pointer positions for hover and leave semantic state untouched.
+    pub(super) fn reset_rendered_hits(&mut self, window: Rect) {
+        self.layout_state.geometry = PaneLayout {
+            window,
+            ..Default::default()
+        };
+        self.session.toasts.clear_hits();
+        self.activity_hits.clear();
+        self.commit_file_links.clear();
+        self.workspace_tab_hits.clear();
+        self.desktop_hits.clear();
+        self.menu_hits.clear();
+        self.agent_hits.clear();
+        self.desktop.agent_list_area = Rect::default();
+        self.terminal_tab_hits.clear();
+        self.terminal_tab_bar = Rect::default();
+        self.tab_interaction.clear_rendered();
+    }
 }
 
 #[component]
@@ -273,7 +303,12 @@ pub fn Workspace(props: &mut WorkspaceProps, mut hooks: Hooks) -> impl Into<AnyE
             if notice_app.read().write_notice_needs_tick() {
                 notice_app.write().expire_write_notice();
             }
-            if notice_app.read().session.toasts.needs_expire(Instant::now()) {
+            if notice_app
+                .read()
+                .session
+                .toasts
+                .needs_expire(Instant::now())
+            {
                 notice_app.write().session.toasts.expire(Instant::now());
             }
             if notice_app.read().terminal_copy_notice_expired() {
@@ -404,9 +439,15 @@ pub fn Workspace(props: &mut WorkspaceProps, mut hooks: Hooks) -> impl Into<AnyE
     hooks.use_future(async move {
         loop {
             tokio::time::sleep(Duration::from_millis(350)).await;
-            let changed = chat_app.read().group_chat_changed();
-            if changed {
+            let (group_changed, chat_changed) = {
+                let model = chat_app.read();
+                (model.shared_groups_changed(), model.group_chat_changed())
+            };
+            if group_changed || chat_changed {
                 let mut model = chat_app.write();
+                if group_changed {
+                    model.refresh_shared_groups();
+                }
                 model.group_chat_update();
             }
         }
@@ -526,7 +567,8 @@ pub fn Workspace(props: &mut WorkspaceProps, mut hooks: Hooks) -> impl Into<AnyE
                         || model.group_chat_changed()
                 }
             };
-            if changed {
+            let image_ready = terminal_app.read().preview_state.image_worker.take_ready();
+            if changed || image_ready {
                 // A mutable state access is required to wake ratatui-kit;
                 // merely acquiring a write guard does not trigger a frame.
                 let mut model = terminal_app.write();
@@ -567,7 +609,9 @@ pub fn Workspace(props: &mut WorkspaceProps, mut hooks: Hooks) -> impl Into<AnyE
     let observed_app = app;
     hooks.use_future(async move {
         let mut enabled = observed_app.read().workspace_enabled.subscribe();
-        if enabled.wait_for(|enabled| *enabled).await.is_err() { return; }
+        if enabled.wait_for(|enabled| *enabled).await.is_err() {
+            return;
+        }
         use notify::{RecursiveMode, Watcher};
         use std::collections::HashSet;
         let (mailbox, mut receiver) = super::auto_refresh::WatchMailbox::new(256);
@@ -602,7 +646,8 @@ pub fn Workspace(props: &mut WorkspaceProps, mut hooks: Hooks) -> impl Into<AnyE
                     }
                 }
                 let git_root = model
-                    .scm.status()
+                    .scm
+                    .status()
                     .as_ref()
                     .map(|s| s.repo_root.clone())
                     .filter(|p| next_root.starts_with(p))
@@ -667,31 +712,14 @@ pub fn Workspace(props: &mut WorkspaceProps, mut hooks: Hooks) -> impl Into<AnyE
                         mailbox.mark_overflow();
                     }
                     let overflowed = mailbox.take_overflow();
-                    let git_metadata_changed = overflowed || git_watch.as_ref().is_some_and(|paths|
-                        changes.iter().any(|event| paths.matches_event(event))
-                    );
-                    let document_changed = document_watch.as_ref().is_some_and(|path|
-                        changes.iter().any(|event| super::auto_refresh::touches_document(event, path)));
-                    if !git_metadata_changed && !document_changed
-                        && !changes.iter().any(|event| super::auto_refresh::relevant(event, &root))
-                    {
+                    let Some(change) = super::auto_refresh::watcher_change(
+                        &root, git_watch.as_ref(), document_watch.as_deref(), &changes, overflowed,
+                    ) else {
                         continue;
-                    }
-                    let mut changed_paths: Vec<PathBuf> = changes
-                        .iter()
-                        .filter(|event| super::auto_refresh::relevant(event, &root))
-                        .flat_map(|event| event.paths.iter().cloned())
-                        .collect();
-                    if document_changed {
-                        changed_paths.extend(document_watch);
-                    }
+                    };
                     let mut model = observed_app.write();
                     if model.files.root() == root {
-                        model.on_workspace_change(workspace_changes::WorkspaceChange::External {
-                            git_metadata_changed,
-                            changed_paths,
-                            overflowed,
-                        });
+                        model.on_workspace_change(change);
                     }
                 }
                 _ = tokio::time::sleep(Duration::from_secs(1)) => {
@@ -714,9 +742,14 @@ pub fn Workspace(props: &mut WorkspaceProps, mut hooks: Hooks) -> impl Into<AnyE
     });
     let (scheduler, pending_ids) = {
         let model = app.read();
-        let mut ids: Vec<_> = model.files.pending_lists.iter().map(|p| p.id).collect();
+        let mut ids: Vec<_> = model
+            .files
+            .pending_lists
+            .iter()
+            .map(|p| p.handle.id)
+            .collect();
         if let Some(p) = &model.scm.pending_status {
-            ids.push(p.id);
+            ids.push(p.handle.id);
         }
         (model.services.jobs.clone(), ids)
     };
@@ -844,6 +877,11 @@ pub fn Workspace(props: &mut WorkspaceProps, mut hooks: Hooks) -> impl Into<AnyE
     let menu_open = model.session.context_menu.is_some();
     let help_open = model.session.help_open;
     let tools_open = model.tools.panel.is_some();
+    let tools_dropdown = model
+        .tools
+        .panel
+        .as_ref()
+        .is_some_and(|panel| panel.is_menu_dropdown());
     let editing_open = model.editing.active();
     let editor_in_preview = editing_open && model.editing.in_preview;
     let standalone_editor = model.standalone_editor;
@@ -904,23 +942,7 @@ pub fn Workspace(props: &mut WorkspaceProps, mut hooks: Hooks) -> impl Into<AnyE
         .map(|panel| dialog::DialogSize::tools(panel, screen));
     let commit_size = dialog::DialogSize::commit(screen);
     drop(model);
-    {
-        let mut model = app.write_no_update();
-        model.layout_state.geometry = PaneLayout::default();
-        model.session.toasts.clear_hits();
-        // Maximized Terminal and hidden panes must not retain hit regions from
-        // a previously painted Activity Bar or Sidebar collapse button.
-        model.activity_hits.clear();
-        model.commit_file_links.clear();
-        model.workspace_tab_hits.clear();
-        model.desktop_hits.clear();
-        model.menu_hits.clear();
-        model.agent_hits.clear();
-        model.desktop.agent_list_area = Rect::default();
-        model.terminal_tab_hits.clear();
-        model.terminal_tab_bar = Rect::default();
-        model.tab_interaction.clear_rendered();
-    }
+    app.write_no_update().reset_rendered_hits(Rect::default());
     element!(PaletteProvider(palette: palette) {
         ContextProvider(value: Context::owned(app)) {
             View(flex_direction: Direction::Vertical) {
@@ -1025,7 +1047,13 @@ pub fn Workspace(props: &mut WorkspaceProps, mut hooks: Hooks) -> impl Into<AnyE
                     Help()
                 }
             }
-            if tools_open {
+            if tools_open && tools_dropdown {
+                Modal(open: true, width: Constraint::Length(0), height: Constraint::Length(0),
+                      style: Some(Style::default().remove_modifier(Modifier::DIM))) {
+                    Tools()
+                }
+            }
+            if tools_open && !tools_dropdown {
                 Modal(open: true, width: Constraint::Length(tools_size.map_or(80, |s| s.width)), height: Constraint::Length(tools_size.map_or(15, |s| s.height))) {
                     Tools()
                 }
@@ -1259,9 +1287,19 @@ impl Component for NativePane {
             theme.danger = theme.git_deleted;
             theme.warning = theme.git_modified;
             let screen = drawer.frame.area();
-            let footer = if model.standalone_editor || model.agent_desktop() { 1 } else if screen.height >= 12 { 3 } else { 2 };
-            let bounds = Rect::new(screen.x, screen.y.saturating_add(1), screen.width,
-                screen.height.saturating_sub(1 + footer));
+            let footer = if model.standalone_editor || model.agent_desktop() {
+                1
+            } else if screen.height >= 12 {
+                3
+            } else {
+                2
+            };
+            let bounds = Rect::new(
+                screen.x,
+                screen.y.saturating_add(1),
+                screen.width,
+                screen.height.saturating_sub(1 + footer),
+            );
             model.session.toasts.draw(drawer.frame, bounds, &theme);
             return;
         }
@@ -1595,6 +1633,15 @@ impl Component for NativePane {
                     } else {
                         ""
                     };
+                    let diff_find = model.preview_state.find.open && model.preview_state.find.diff;
+                    let find_area = if diff_find && area.height > 5 {
+                        let bar = Rect::new(area.x, area.y, area.width, 4);
+                        area.y += bar.height;
+                        area.height -= bar.height;
+                        Some(bar)
+                    } else {
+                        None
+                    };
                     let wrap = model.config.wrap_code;
                     let root = model.files.root().to_path_buf();
                     let preview_state::PreviewFrame {
@@ -1611,6 +1658,32 @@ impl Component for NativePane {
                         wrap,
                     );
                     model.layout_state.geometry.preview_inner = inner;
+                    let mut image_visible = false;
+                    if !model.preview_state.preview_loading
+                        && matches!(model.preview_state.preview_mode, PreviewMode::File)
+                    {
+                        if let Some(preview) = model.preview_state.preview.as_ref() {
+                            if let forge_fs::PreviewContent::Binary { size, .. } = &preview.content
+                            {
+                                image_visible = image_preview::draw_if_image(
+                                    &model.preview_state.image_worker,
+                                    model.terminal_notify.clone(),
+                                    model.preview_state.image_revision,
+                                    drawer.frame.buffer_mut(),
+                                    inner,
+                                    &preview.path,
+                                    *size,
+                                    p.bg,
+                                    p.fg_dim,
+                                    p.accent,
+                                    model.modal_open(),
+                                );
+                            }
+                        }
+                    }
+                    if !image_visible {
+                        model.preview_state.image_worker.clear();
+                    }
                     if let Some(bar) = blame_bar {
                         draw_inline_blame(drawer.frame, inner, bar, &model, p);
                     }
@@ -1625,7 +1698,12 @@ impl Component for NativePane {
                             &theme,
                         );
                         model.layout_state.geometry.file_find_rect =
-                            super::file_find_ui::draw_file_find_bar(drawer.frame, inner, &mut model, p);
+                            super::file_find_ui::draw_file_find_bar(
+                                drawer.frame,
+                                find_area.unwrap_or(inner),
+                                &mut model,
+                                p,
+                            );
                     }
                     if let Some(ruler) = ruler_area {
                         // Clear the dedicated lane, then show search/Git locations and viewport.
@@ -1801,7 +1879,6 @@ impl Component for NativePane {
             }
             PaneKind::DetachedTerminal => {
                 if let Some(id) = model.detached_terminal_id() {
-                    let p = p;
                     let focused = model
                         .terminals
                         .active
@@ -1899,16 +1976,13 @@ impl Component for NativePane {
                         || status.starts_with("Closed retained session")
                         || status.starts_with("Replacement created")
                         || status.ends_with("· role configured; no prompt sent");
-                    let footer = if failure {
+                    let footer = if failure || lifecycle_notice {
                         fit_label(&format!(" {status}"), area.width as usize, false)
-                    } else if lifecycle_notice {
-                        fit_label(&format!(" {status}"), area.width as usize, false)
+                    } else if model.active_group_chat().is_some() {
+                        " F8: Files  |  Esc: Agent  |  Alt+1..8: Switch  |  PgUp/PgDn: History"
+                            .into()
                     } else {
-                        if model.active_group_chat().is_some() {
-                            " F8: Files  |  Esc: Agent  |  Alt+1..8: Switch  |  PgUp/PgDn: History".into()
-                        } else {
-                            " Alt+Shift+Left / F8: Files  |  + New  |  Ctrl+Shift+W: Close  |  Alt+1..8: Switch".into()
-                        }
+                        " Alt+Shift+Left / F8: Files  |  + New  |  Ctrl+Shift+W: Close  |  Alt+1..8: Switch".into()
                     };
                     drawer.frame.render_widget(
                         Paragraph::new(footer).style(Style::default().fg(if failure {
@@ -1979,7 +2053,7 @@ impl Component for NativePane {
                     area = draw_workspace_tab_strip(drawer.frame, area, &mut model, p);
                 }
                 editor::draw_editor(drawer.frame, area, &mut model, p);
-            },
+            }
             PaneKind::Blame => draw_blame_popup(drawer.frame, area, &mut model, p),
             PaneKind::Notifications => unreachable!(),
         }
@@ -2039,6 +2113,7 @@ mod preview_content;
 mod tools_panel;
 mod workspace;
 
+pub(crate) use decorations::draw_blame_attribution;
 pub(crate) use decorations::draw_blame_popup;
 use decorations::*;
 use footer::*;

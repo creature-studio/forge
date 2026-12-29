@@ -27,9 +27,10 @@ with tempfile.TemporaryDirectory(prefix="forge-keys-") as folder:
     def screen():
         return tm("capture-pane", "-pt", "ui").stdout
 
-    def wait(marker):
+    def wait(marker, *additional):
         for _ in range(80):
-            if marker in screen():
+            current = screen()
+            if marker in current and all(text in current for text in additional):
                 return
             time.sleep(.1)
         raise AssertionError(marker + "\n" + screen())
@@ -50,7 +51,7 @@ with tempfile.TemporaryDirectory(prefix="forge-keys-") as folder:
     try:
         start()
         key("C-e")
-        wait("Edit a.txt")
+        wait("Editor · Ctrl+S save", "a.txt", "original")
         key("F4")
         wait("CONTEXT")
         key("Escape")
@@ -66,13 +67,13 @@ with tempfile.TemporaryDirectory(prefix="forge-keys-") as folder:
         assert "edit=F6" in (config / "keybindings.conf").read_text()
         key("Escape")
         key("F6")
-        wait("Edit a.txt")
+        wait("Editor · Ctrl+S save", "a.txt", "original")
         key("Escape")
         quit()
 
         start()
         key("F6")
-        wait("Edit a.txt")
+        wait("Editor · Ctrl+S save", "a.txt", "original")
         key("Escape")
         quit()
         assert (root / "a.txt").read_text() == "original"

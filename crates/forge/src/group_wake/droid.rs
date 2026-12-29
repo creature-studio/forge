@@ -41,7 +41,7 @@ fn help(line: &str) -> bool {
         line = rest;
     }
     line.strip_prefix("? for help")
-        .is_some_and(|suffix| matches!(suffix.trim(), "" | "IDE ◌"))
+        .is_some_and(|suffix| matches!(suffix.trim(), "" | "IDE ◌" | "iTERM2 ▲"))
 }
 
 fn tokens(line: &str) -> bool {
@@ -176,8 +176,93 @@ mod tests {
         assert_eq!(composer(&r), None);
     }
     #[test]
+    fn iterm2_footer_still_requires_exact_active_composer_and_native_idle() {
+        use forge_runtime::{program_status::ProgramStatus, ViewInfo};
+        let cols = 107;
+        let mut rows: Vec<_> = (0..39).map(|i| (i, row(&" ".repeat(cols)))).collect();
+        let pad = |s: &str| row(&format!("{s}{}", " ".repeat(cols - s.chars().count())));
+        rows[21].1 = row(&format!("╭{}╮", "─".repeat(cols - 2)));
+        let ghost = "│ > Try \"Create a PR with these changes\"";
+        rows[22].1 = row(&format!(
+            "{ghost}{}│",
+            " ".repeat(cols - ghost.chars().count() - 1)
+        ));
+        rows[22].1.cells[4].3 = 16;
+        for c in &mut rows[22].1.cells[5..ghost.chars().count()] {
+            c.3 = 2;
+        }
+        rows[23].1 = row(&format!("╰{}╯", "─".repeat(cols - 2)));
+        rows[24].1 = pad("? for help       iTERM2 ▲");
+        rows[25].1 = pad("user@host:/repo --/-- tokens");
+        let mut frame = FrameInfo {
+            view: ViewInfo {
+                revision: 17,
+                output_cursor: 0,
+                rows: 39,
+                cols: cols as u16,
+                scrollback: 0,
+                scrollback_len: 0,
+                next_row: 39,
+                cursor: (26, 0),
+                hide_cursor: true,
+                cursor_style: String::new(),
+                alternate_screen: false,
+                application_keypad: false,
+                application_cursor: false,
+                bracketed_paste: true,
+                mouse_mode: "None".into(),
+                mouse_encoding: String::new(),
+                title: None,
+                reply_overflow: false,
+            },
+            program_status: ProgramStatus {
+                phase: Some(Phase::Idle),
+                generation: 2,
+            },
+            row_hashes: vec![],
+            eof: false,
+            exit_code: None,
+        };
+        assert_eq!(classify(&frame, &rows), Some(Empty::Placeholder));
+        for phase in [
+            None,
+            Some(Phase::Working),
+            Some(Phase::Blocked),
+            Some(Phase::Error),
+        ] {
+            frame.program_status.phase = phase;
+            assert_eq!(classify(&frame, &rows), None);
+        }
+        frame.program_status.phase = Some(Phase::Idle);
+        frame.view.cursor = (26, 1);
+        assert_eq!(classify(&frame, &rows), None);
+        frame.view.cursor = (24, 0);
+        assert_eq!(classify(&frame, &rows), None);
+        frame.view.cursor = (26, 0);
+        frame.view.hide_cursor = false;
+        assert_eq!(classify(&frame, &rows), None);
+        frame.view.hide_cursor = true;
+        frame.view.bracketed_paste = false;
+        assert_eq!(classify(&frame, &rows), None);
+        frame.view.bracketed_paste = true;
+        rows[22].1.cells[4].3 = 0; // No rendered caret evidence.
+        assert_eq!(classify(&frame, &rows), None);
+        rows[22].1.cells[4].3 = 16;
+        rows[22].1.cells[5].0 = "x".into(); // Draft, not empty placeholder.
+        assert_eq!(classify(&frame, &rows), None);
+        rows[22].1.cells[5].0 = "r".into();
+        rows[24].1 = pad("? for help  Enter to approve  iTERM2 ▲");
+        assert_eq!(classify(&frame, &rows), None);
+    }
+
+    #[test]
     fn footer_rejects_menus_and_accepts_observed_timer() {
         assert!(help("? for help            IDE ◌"));
+        assert!(help("? for help            iTERM2 ▲"));
+        assert!(!help("? for help            iTERM2"));
+        assert!(!help("? for help            iTERM2 ▲ extra"));
+        assert!(!help("? for help            iTERM2 ▼"));
+        assert!(!help("? for help    Enter to approve iTERM2 ▲"));
         assert!(help("[⏱ 7s] ? for help      IDE ◌"));
         assert!(!help("Enter to approve    ? for help"));
         assert!(!help("? for help · choose"));

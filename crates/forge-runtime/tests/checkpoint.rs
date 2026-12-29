@@ -173,7 +173,10 @@ fn agy_repaint_disables_wrap_and_moves_backward_tab_stops() {
         assert_eq!(parser.screen().cell(1, 31).unwrap().contents(), "X");
         assert_eq!(parser.screen().cell(2, 0).unwrap().contents(), "Y");
     }
-    assert_eq!(p.export_snapshot().unwrap(), restored.export_snapshot().unwrap());
+    assert_eq!(
+        p.export_snapshot().unwrap(),
+        restored.export_snapshot().unwrap()
+    );
 }
 
 #[test]

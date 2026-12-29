@@ -203,16 +203,12 @@ mod tests {
             out,
             b"\x1bPtmux;\x1b\x1b]5522;type=read:id=fixture:pw=cHc=;aW1hZ2UvcG5n\x1b\x1b\\\x1b\\"
         );
-        assert!(
-            Transport::Tmux
-                .write_query(&mut out, b"\x1b]7501;working\x1b\\")
-                .is_err()
-        );
-        assert!(
-            Transport::Tmux
-                .write_query(&mut out, b"\x1b]5522;type=read:\x1b]52;foo\x1b\\")
-                .is_err()
-        );
+        assert!(Transport::Tmux
+            .write_query(&mut out, b"\x1b]7501;working\x1b\\")
+            .is_err());
+        assert!(Transport::Tmux
+            .write_query(&mut out, b"\x1b]5522;type=read:\x1b]52;foo\x1b\\")
+            .is_err());
         assert!(Transport::Disabled.write_mode(&mut out, true).is_err());
     }
 

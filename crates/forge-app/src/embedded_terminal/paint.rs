@@ -1,5 +1,6 @@
 //! Paint one complete terminal pane into the Ratatui frame buffer.
-use super::{search::Search, selection, snapshot::RenderSnapshot, to_color};
+use super::{inline_images, search::Search, selection, snapshot::RenderSnapshot, to_color};
+use crate::outer_image_protocol::OuterImageProtocol;
 use ratatui::{
     buffer::Buffer,
     layout::Rect,
@@ -14,6 +15,7 @@ pub(super) struct Options<'a> {
     pub host_selection: bool,
     pub block_selection: bool,
     pub search: &'a Search,
+    pub image_protocol: OuterImageProtocol,
 }
 
 pub(super) fn draw(
@@ -150,6 +152,74 @@ pub(super) fn draw(
             cell_out.set_symbol(symbol).set_style(style);
         }
     }
+    if !snapshot.inline_images.is_empty() {
+        draw_inline_images(buffer, area, snapshot, options, search_active);
+    }
+}
+
+fn draw_inline_images(
+    buffer: &mut Buffer,
+    area: Rect,
+    snapshot: &RenderSnapshot,
+    options: Options<'_>,
+    search_active: bool,
+) {
+    for img in &snapshot.inline_images {
+        let rect = Rect::new(
+            area.x.saturating_add(img.col),
+            area.y.saturating_add(img.row),
+            img.width,
+            img.height,
+        )
+        .intersection(area);
+        if rect.is_empty() {
+            continue;
+        }
+        let allow_plan_a = options.image_protocol.uses_iterm2()
+            && img.fully_visible
+            && options.selection.is_none()
+            && !search_active;
+        if allow_plan_a && options.image_protocol.uses_iterm2() {
+            use std::hash::{Hash, Hasher};
+            let mut hasher = std::collections::hash_map::DefaultHasher::new();
+            "term_img".hash(&mut hasher);
+            img.id.hash(&mut hasher);
+            rect.x.hash(&mut hasher);
+            rect.y.hash(&mut hasher);
+            rect.width.hash(&mut hasher);
+            rect.height.hash(&mut hasher);
+            let overlay_key = hasher.finish();
+            for dy in 0..rect.height {
+                for dx in 0..rect.width {
+                    let cell = &mut buffer[(rect.x + dx, rect.y + dy)];
+                    cell.reset();
+                    cell.set_symbol(" ");
+                }
+            }
+            ratatui_crossterm::set_frame_overlay(overlay_key, rect.x, rect.y, || {
+                options.image_protocol.format_iterm2(
+                    rect.width,
+                    rect.height,
+                    img.preserve_aspect_ratio,
+                    &img.png_base64,
+                )
+            });
+            continue;
+        }
+        let cells = inline_images::render_halfblocks(&img.rgba, rect.width, rect.height);
+        for dy in 0..rect.height {
+            for dx in 0..rect.width {
+                let idx = usize::from(dy) * usize::from(rect.width) + usize::from(dx);
+                if let Some(&(fg, bg)) = cells.get(idx) {
+                    let cell = &mut buffer[(rect.x + dx, rect.y + dy)];
+                    cell.reset();
+                    cell.set_symbol("▀");
+                    cell.fg = fg;
+                    cell.bg = bg;
+                }
+            }
+        }
+    }
 }
 
 #[cfg(test)]
@@ -277,6 +347,7 @@ mod tests {
                 scrolled_back: false,
                 first_row: 10,
                 colors,
+                inline_images: Vec::new(),
             },
         )
     }
@@ -318,6 +389,7 @@ mod tests {
             host_selection: false,
             block_selection: false,
             search,
+            image_protocol: OuterImageProtocol::Halfblocks,
         }
     }
 

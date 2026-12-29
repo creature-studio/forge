@@ -231,18 +231,39 @@ async fn operation_toast_is_painted_in_right_corner_without_modal_or_focus_chang
     let mut app = fixture(dir.path());
     let owner = app.modal_owner();
     let focus = app.session.focus;
-    app.notify(forge_ui::ToastLevel::Error, "Sync failed", "Commit or stash local changes.");
+    app.notify(
+        forge_ui::ToastLevel::Error,
+        "Sync failed",
+        "Commit or stash local changes.",
+    );
     assert_eq!(app.modal_owner(), owner);
     assert_eq!(app.session.focus, focus);
     assert!(app.tools.panel.is_none());
     let buf = render_frames(element!(Workspace(initial: Some(app))), 120, 30, 3);
     let screen = text(&buf);
     assert!(screen.contains("Sync failed"), "{screen}");
-    assert!(screen.contains("Commit or stash local changes."), "{screen}");
+    assert!(
+        screen.contains("Commit or stash local changes."),
+        "{screen}"
+    );
     assert!(screen.contains("Copy"), "{screen}");
-    let title = (0..30).find(|&y| (0..120).map(|x| buf[(x, y)].symbol()).collect::<String>().contains("Sync failed")).unwrap();
+    let title = (0..30)
+        .find(|&y| {
+            (0..120)
+                .map(|x| buf[(x, y)].symbol())
+                .collect::<String>()
+                .contains("Sync failed")
+        })
+        .unwrap();
     assert!(title >= 15, "{screen}");
-    assert!((0..120).map(|x| buf[(x, title)].symbol()).collect::<String>().find("Sync failed").unwrap() >= 65);
+    assert!(
+        (0..120)
+            .map(|x| buf[(x, title)].symbol())
+            .collect::<String>()
+            .find("Sync failed")
+            .unwrap()
+            >= 65
+    );
 }
 
 #[tokio::test]
@@ -316,7 +337,10 @@ async fn footer_git_chip_shows_upstream_counts_and_opens_independent_panels() {
         modifiers: KeyModifiers::NONE,
     });
     let menu = app.session.context_menu.as_ref().unwrap();
-    assert!(matches!(menu.target, forge_ui::ContextTarget::RemoteSync { .. }));
+    assert!(matches!(
+        menu.target,
+        forge_ui::ContextTarget::RemoteSync { .. }
+    ));
     assert_eq!(menu.items.len(), 5);
     assert!(app.scm.pending_write.is_none());
     app.dismiss_menu();
@@ -326,7 +350,10 @@ async fn footer_git_chip_shows_upstream_counts_and_opens_independent_panels() {
         row: sync.y,
         modifiers: KeyModifiers::NONE,
     });
-    assert!(matches!(app.scm.pending_write.as_ref().map(|p| &p.op), Some(WriteOp::Sync)));
+    assert!(matches!(
+        app.scm.pending_write.as_ref().map(|p| &p.op),
+        Some(WriteOp::Sync)
+    ));
     assert!(app.tools.panel.is_none());
 }
 
@@ -700,9 +727,11 @@ async fn markdown_edit_chip_opens_editor_in_preview() {
     std::fs::write(dir.path().join("README.MD"), "# Markdown 标题").unwrap();
     let mut app = markdown_fixture(dir.path());
     let mut terminal = ratatui::Terminal::new(ratatui::backend::TestBackend::new(80, 14)).unwrap();
-    terminal.draw(|frame| {
-        draw_preview_heading(frame, frame.area(), &mut app, workspace_palette());
-    }).unwrap();
+    terminal
+        .draw(|frame| {
+            draw_preview_heading(frame, frame.area(), &mut app, workspace_palette());
+        })
+        .unwrap();
     let tab = app.layout_state.geometry.markdown_code_tab;
     assert!(tab.width > 0);
     assert!(app.layout_state.geometry.edit_file_tab.is_empty());
@@ -721,7 +750,11 @@ async fn markdown_edit_chip_opens_editor_in_preview() {
 #[tokio::test]
 async fn markdown_tabs_switch_source_with_mouse_and_keyboard() {
     let dir = tempfile::tempdir().unwrap();
-    std::fs::write(dir.path().join("README.MD"), "# Markdown 标题\n\n**bold** body").unwrap();
+    std::fs::write(
+        dir.path().join("README.MD"),
+        "# Markdown 标题\n\n**bold** body",
+    )
+    .unwrap();
     let mut app = markdown_fixture(dir.path());
     assert!(app.markdown_available());
     assert!(matches!(
@@ -755,7 +788,9 @@ async fn markdown_tabs_switch_source_with_mouse_and_keyboard() {
             app.poll_editor();
             tokio::time::sleep(std::time::Duration::from_millis(5)).await;
         }
-    }).await.unwrap();
+    })
+    .await
+    .unwrap();
     app.handle_key(KeyEvent::new(KeyCode::F(3), KeyModifiers::NONE));
     assert!(!app.editing.active());
     assert!(!app.preview_state.markdown_code);
@@ -1968,21 +2003,57 @@ async fn sidebar_drag_and_toggle_preserve_files_and_git_scroll_state() {
 }
 
 #[tokio::test]
+async fn desktop_switch_invalidates_rendered_hits_but_keeps_notifications() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut app = fixture(dir.path());
+    let window = Rect::new(0, 0, 90, 22);
+    app.layout_state.geometry.window = window;
+    app.notify(forge_ui::ToastLevel::Error, "Sync failed", "Retry");
+    let mut terminal = ratatui::Terminal::new(ratatui::backend::TestBackend::new(90, 22)).unwrap();
+    terminal
+        .draw(|frame| {
+            app.commit_file_links.draw_text(
+                frame,
+                Rect::new(1, 1, 5, 1),
+                0,
+                "a.txt",
+                Style::default(),
+                Style::default(),
+            );
+            app.session
+                .toasts
+                .draw(frame, window, &bridge_theme(workspace_palette()));
+        })
+        .unwrap();
+    let point = (0..window.height)
+        .flat_map(|y| (0..window.width).map(move |x| ratatui::layout::Position::new(x, y)))
+        .find(|&p| app.session.toasts.action_at(p).is_some())
+        .expect("notification was painted");
+    assert_eq!(app.commit_file_links.action_at(1, 1), Some(0));
+    app.change_desktop(desktop::Desktop::Agent);
+    assert_eq!(app.layout_state.geometry.window, window);
+    assert!(!app.session.toasts.is_empty());
+    assert!(app.session.toasts.action_at(point).is_none());
+    assert_eq!(app.commit_file_links.action_at(1, 1), None);
+}
+
+#[tokio::test]
 async fn sidebar_header_collapse_button_uses_the_same_hit_region_as_hover() {
     let dir = tempfile::tempdir().unwrap();
     let mut app = fixture(dir.path());
     let mut terminal = ratatui::Terminal::new(ratatui::backend::TestBackend::new(90, 22)).unwrap();
     terminal
         .draw(|frame| {
-            activity_bar::draw_activity_bar(
-                frame,
-                Rect::new(0, 1, 5, 19),
-                &mut app,
-                workspace_palette(),
-            );
             activity_bar::draw_sidebar_heading(
                 frame,
                 Rect::new(5, 1, 30, 19),
+                &mut app,
+                workspace_palette(),
+            );
+            // Painting another pane must not discard the heading's controls.
+            activity_bar::draw_activity_bar(
+                frame,
+                Rect::new(0, 1, 5, 19),
                 &mut app,
                 workspace_palette(),
             );
@@ -2019,6 +2090,7 @@ async fn activity_bar_hover_and_search_settings_are_separate_from_terminal_pty()
     let mut app = fixture(dir.path());
     let mut terminal = ratatui::Terminal::new(ratatui::backend::TestBackend::new(90, 22)).unwrap();
     let paint = |app: &mut App, term: &mut ratatui::Terminal<ratatui::backend::TestBackend>| {
+        app.reset_rendered_hits(Rect::default());
         term.draw(|frame| {
             activity_bar::draw_activity_bar(frame, Rect::new(0, 1, 5, 19), app, workspace_palette())
         })
@@ -2097,6 +2169,7 @@ async fn activity_bar_switches_and_collapses_sidebar_without_losing_shortcuts() 
     let mut app = fixture(dir.path());
     let mut terminal = ratatui::Terminal::new(ratatui::backend::TestBackend::new(90, 20)).unwrap();
     let draw = |app: &mut App, terminal: &mut ratatui::Terminal<ratatui::backend::TestBackend>| {
+        app.reset_rendered_hits(Rect::default());
         terminal
             .draw(|frame| {
                 activity_bar::draw_activity_bar(
@@ -2889,16 +2962,14 @@ async fn agent_compact_shell_and_visible_menu_are_clickable() {
         matches!(app.session.context_menu.as_ref().map(|m|&m.target),Some(forge_ui::ContextTarget::AgentSession{id,group:false}) if *id==active)
     );
     let menu = app.session.context_menu.as_ref().unwrap();
-    assert!(
-        menu.items
-            .iter()
-            .any(|i| i.action == ContextAction::CloseSession && i.enabled)
-    );
-    assert!(
-        !menu.items
-            .iter()
-            .any(|i| i.action.label().contains("Detach"))
-    );
+    assert!(menu
+        .items
+        .iter()
+        .any(|i| i.action == ContextAction::CloseSession && i.enabled));
+    assert!(!menu
+        .items
+        .iter()
+        .any(|i| i.action.label().contains("Detach")));
     assert_eq!(app.terminals.active.as_ref().unwrap().id, active);
 }
 
@@ -3964,7 +4035,13 @@ async fn agent_names_separate_identity_cli_and_dynamic_title_across_same_profile
 
     // Wait for the dynamic OSC title on the first Agent.
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(4);
-    while app.terminals.get(first).unwrap().dynamic_task_title().is_none() {
+    while app
+        .terminals
+        .get(first)
+        .unwrap()
+        .dynamic_task_title()
+        .is_none()
+    {
         assert!(
             std::time::Instant::now() < deadline,
             "timed out waiting for OSC task title"
@@ -3977,7 +4054,11 @@ async fn agent_names_separate_identity_cli_and_dynamic_title_across_same_profile
         "dynamic OSC title must not overwrite stable Agent name"
     );
     assert_eq!(
-        app.terminals.get(first).unwrap().dynamic_task_title().as_deref(),
+        app.terminals
+            .get(first)
+            .unwrap()
+            .dynamic_task_title()
+            .as_deref(),
         Some("Refactor auth flow")
     );
 
@@ -3985,7 +4066,10 @@ async fn agent_names_separate_identity_cli_and_dynamic_title_across_same_profile
     assert!(!app.rename_agent_session(second, "atlas"));
     assert_eq!(app.terminals.get(second).unwrap().display_title(), "Nova");
     assert!(app.rename_agent_session(second, "Reviewer"));
-    assert_eq!(app.terminals.get(second).unwrap().display_title(), "Reviewer");
+    assert_eq!(
+        app.terminals.get(second).unwrap().display_title(),
+        "Reviewer"
+    );
     assert!(app.rename_agent_session(second, ""));
     assert_eq!(app.terminals.get(second).unwrap().display_title(), "Nova");
 
@@ -4015,9 +4099,9 @@ async fn agent_names_separate_identity_cli_and_dynamic_title_across_same_profile
         .map(|r| r.label.as_str())
         .collect();
     assert!(
-        labels
-            .iter()
-            .any(|l| l.contains("Atlas") && l.contains("Codex") && l.contains("Refactor auth flow")),
+        labels.iter().any(|l| l.contains("Atlas")
+            && l.contains("Codex")
+            && l.contains("Refactor auth flow")),
         "{labels:?}"
     );
     assert!(
@@ -4060,8 +4144,7 @@ async fn agent_name_restore_and_legacy_alias_compatibility() {
         "groups": [{"id": 1, "name": "Work", "rank": 0, "collapsed": false}],
         "next_group_id": 2
     });
-    let restored: terminal_sessions::RestorableGroup =
-        serde_json::from_value(legacy_json).unwrap();
+    let restored: terminal_sessions::RestorableGroup = serde_json::from_value(legacy_json).unwrap();
     assert_eq!(restored.tabs[0].display_name(), "Legacy Bot");
     assert_eq!(restored.tabs[0].agent_name, None);
     assert_eq!(restored.tabs[1].display_name(), "Codex");
@@ -4089,13 +4172,19 @@ async fn agent_name_restore_and_legacy_alias_compatibility() {
     // Duplicate allocates a fresh unique name; restart keeps the original name.
     app.apply_agent_context(first, false, ContextAction::DuplicateSession);
     let duplicate = app.terminals.active.as_ref().unwrap().id;
-    assert_eq!(app.terminals.get(duplicate).unwrap().display_title(), "Nova");
+    assert_eq!(
+        app.terminals.get(duplicate).unwrap().display_title(),
+        "Nova"
+    );
 
     let snap = app.terminals.snapshot_groups(false).remove(&root).unwrap();
     let roundtrip: terminal_sessions::RestorableGroup =
         serde_json::from_str(&serde_json::to_string(&snap).unwrap()).unwrap();
     let names: Vec<_> = roundtrip.tabs.iter().map(|t| t.display_name()).collect();
-    assert!(names.contains(&"Atlas") && names.contains(&"Nova"), "{names:?}");
+    assert!(
+        names.contains(&"Atlas") && names.contains(&"Nova"),
+        "{names:?}"
+    );
 }
 
 #[tokio::test]
@@ -4161,7 +4250,6 @@ async fn agent_rename_keeps_names_unique_per_group_and_clear_restores_assigned_n
     assert_eq!(title(&app, third), "Atlas");
 }
 
-
 #[cfg(unix)]
 fn group_codex_fixture(root: &Path, custom: bool) -> (App, u64, PathBuf) {
     use std::os::unix::fs::PermissionsExt;
@@ -4199,7 +4287,8 @@ exec sleep 30
         env: [
             ("CAPTURE".into(), capture.to_str().unwrap().into()),
             ("CUSTOM".into(), if custom { "yes" } else { "no" }.into()),
-        ].into(),
+        ]
+        .into(),
         cwd: Some(root.to_owned()),
     }]);
     (app, gid, capture)
@@ -4209,7 +4298,10 @@ exec sleep 30
 fn await_group_probe(app: &mut App) {
     let until = std::time::Instant::now() + std::time::Duration::from_secs(8);
     while !app.group_launch_is_ready() {
-        assert!(std::time::Instant::now() < until, "Group probe did not finish");
+        assert!(
+            std::time::Instant::now() < until,
+            "Group probe did not finish"
+        );
         std::thread::sleep(std::time::Duration::from_millis(20));
     }
     app.poll_group_launch();
@@ -4223,7 +4315,10 @@ async fn grouped_codex_preflight_is_nonblocking_and_passes_rules_only_at_launch(
     let (mut app, gid, capture) = group_codex_fixture(&root, false);
     let start = std::time::Instant::now();
     app.choose_group_agent_profile(root.clone(), gid, 0);
-    assert!(start.elapsed() < std::time::Duration::from_secs(2), "slow app-server blocked UI");
+    assert!(
+        start.elapsed() < std::time::Duration::from_secs(2),
+        "slow app-server blocked UI"
+    );
     assert!(app.group_launch_pending.is_some());
     assert!(app.terminals.agent_ids(&root).is_empty());
     assert!(!capture.exists());
@@ -4237,17 +4332,30 @@ async fn grouped_codex_preflight_is_nonblocking_and_passes_rules_only_at_launch(
     assert_eq!(term.context_binding.id(), Some(gid));
     let until = std::time::Instant::now() + std::time::Duration::from_secs(3);
     while !capture.exists() {
-        assert!(std::time::Instant::now() < until, "native launch argv not recorded");
+        assert!(
+            std::time::Instant::now() < until,
+            "native launch argv not recorded"
+        );
         std::thread::sleep(std::time::Duration::from_millis(20));
     }
     let args = std::fs::read_to_string(&capture).unwrap();
     let mut lines = args.lines();
     assert_eq!(lines.next(), Some("-c"));
-    let value = lines.next().unwrap().strip_prefix("developer_instructions=").unwrap();
+    let value = lines
+        .next()
+        .unwrap()
+        .strip_prefix("developer_instructions=")
+        .unwrap();
     let instructions: String = serde_json::from_str(value).unwrap();
     assert!(instructions.contains("group catchup"));
-    assert!(lines.next().is_none(), "must not include a user-message argument");
-    assert!(app.shell_profiles.as_ref().unwrap()[0].args.is_empty(), "saved profile changed");
+    assert!(
+        lines.next().is_none(),
+        "must not include a user-message argument"
+    );
+    assert!(
+        app.shell_profiles.as_ref().unwrap()[0].args.is_empty(),
+        "saved profile changed"
+    );
 }
 
 #[cfg(unix)]
@@ -4264,7 +4372,9 @@ async fn grouped_codex_preflight_never_launches_when_custom_or_original_group_ch
     assert!(!app.session.status.contains("private existing instructions"));
 
     // A second successful probe must not launch if its original Group changed.
-    app.shell_profiles.as_mut().unwrap()[0].env.insert("CUSTOM".into(), "no".into());
+    app.shell_profiles.as_mut().unwrap()[0]
+        .env
+        .insert("CUSTOM".into(), "no".into());
     app.choose_group_agent_profile(root.clone(), gid, 0);
     assert!(app.rename_session_group("Team", "Changed"));
     await_group_probe(&mut app);
@@ -4272,7 +4382,6 @@ async fn grouped_codex_preflight_never_launches_when_custom_or_original_group_ch
     assert!(!capture.exists());
     assert!(app.session.status.contains("canceled"));
 }
-
 
 #[cfg(unix)]
 #[tokio::test]
@@ -4291,7 +4400,6 @@ async fn grouped_codex_preflight_rejects_profile_replacement_with_other_provider
     assert!(!capture.exists());
     assert!(app.session.status.contains("changed"));
 }
-
 
 #[cfg(unix)]
 #[tokio::test]

@@ -143,7 +143,11 @@ pub(super) fn codex_check_group_config(profile: &ShellProfile, cwd: &Path) -> Re
     codex_check_config_with_timeout(profile, cwd, Duration::from_secs(15))
 }
 
-fn codex_check_config_with_timeout(profile: &ShellProfile, cwd: &Path, timeout: Duration) -> Result<()> {
+fn codex_check_config_with_timeout(
+    profile: &ShellProfile,
+    cwd: &Path,
+    timeout: Duration,
+) -> Result<()> {
     let cwd_text = cwd.to_str().context("non-UTF8 Codex workspace")?.to_owned();
     let mut child = Command::new(&profile.command)
         .args(["app-server", "--listen", "stdio://"])

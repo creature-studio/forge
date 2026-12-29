@@ -126,7 +126,46 @@ impl GitWatchPaths {
     }
 }
 
-pub(super) fn relevant(event: &notify::Event, root: &Path) -> bool {
+/// Keep Git index replacements out of the worktree path set. A rename can
+/// report both index.lock and index, including in a linked worktree.
+pub(super) fn watcher_change(
+    root: &Path,
+    git: Option<&GitWatchPaths>,
+    document: Option<&Path>,
+    events: &[notify::Event],
+    overflowed: bool,
+) -> Option<super::workspace_changes::WorkspaceChange> {
+    let mut index_changed = false;
+    let mut git_metadata_changed = false;
+    let mut changed_paths = Vec::new();
+    for event in events {
+        if let Some(git) = git.filter(|git| git.matches_event(event)) {
+            if event.paths.iter().all(|path| {
+                path == &git.git_dir.join("index") || path == &git.git_dir.join("index.lock")
+            }) {
+                index_changed = true;
+                continue;
+            }
+            git_metadata_changed = true;
+        }
+        if relevant(event, root) {
+            changed_paths.extend(event.paths.iter().cloned());
+        }
+    }
+    if let Some(path) = document.filter(|path| events.iter().any(|e| touches_document(e, path))) {
+        changed_paths.push(path.to_owned());
+    }
+    if !overflowed && !index_changed && !git_metadata_changed && changed_paths.is_empty() {
+        return None;
+    }
+    Some(super::workspace_changes::WorkspaceChange::External {
+        git_metadata_changed,
+        changed_paths,
+        overflowed,
+    })
+}
+
+fn relevant(event: &notify::Event, root: &Path) -> bool {
     use notify::EventKind;
     if matches!(event.kind, EventKind::Access(_)) {
         return false;
@@ -276,6 +315,30 @@ mod tests {
         assert!(!paths.matches_event(&event(paths.git_dir.join("index.lock").to_str().unwrap())));
         let main_paths = GitWatchPaths::resolve(&main).unwrap();
         assert_eq!(main_paths.git_dir, main_paths.common_dir);
+
+        use super::super::workspace_changes::WorkspaceChange;
+        let index = event(paths.git_dir.join("index").to_str().unwrap());
+        let file = linked.join("README.md");
+        let edit = event(file.to_str().unwrap());
+        let batch = |events: &[Event], overflow| {
+            let Some(WorkspaceChange::External {
+                git_metadata_changed,
+                changed_paths,
+                overflowed,
+            }) = watcher_change(&linked, Some(&paths), None, events, overflow)
+            else {
+                panic!("expected a workspace change");
+            };
+            (git_metadata_changed, changed_paths, overflowed)
+        };
+        assert_eq!(
+            batch(std::slice::from_ref(&index), false),
+            (false, vec![], false)
+        );
+        assert_eq!(batch(&[index, edit], false), (false, vec![file], false));
+        assert_eq!(batch(&[], true), (false, vec![], true));
+        let head = event(paths.git_dir.join("HEAD").to_str().unwrap());
+        assert!(batch(&[head], false).0);
     }
 
     #[test]
@@ -323,6 +386,7 @@ mod selection_tests {
             .pending_status
             .as_ref()
             .expect("first status job")
+            .handle
             .id;
         app.request_status();
         assert!(
@@ -330,7 +394,7 @@ mod selection_tests {
             "overlapping request must be deferred"
         );
         assert_eq!(
-            app.scm.pending_status.as_ref().unwrap().id,
+            app.scm.pending_status.as_ref().unwrap().handle.id,
             first,
             "deferred request must not replace the running job"
         );
@@ -343,7 +407,7 @@ mod selection_tests {
                     .scm
                     .pending_status
                     .as_ref()
-                    .is_some_and(|pending| pending.id != first)
+                    .is_some_and(|pending| pending.handle.id != first)
                 {
                     break;
                 }
@@ -522,9 +586,9 @@ mod selection_tests {
         assert_eq!(app.preview_state.preview.as_ref().unwrap().path, file);
         app.layout_state.geometry.preview_inner.height = 25;
         app.scroll_preview(isize::MAX - 1);
-        assert!(app.preview_state.pending_page.is_some());
+        assert!(app.preview_state.page_pending());
         tokio::time::timeout(Duration::from_secs(5), async {
-            while app.preview_state.pending_page.is_some() {
+            while app.preview_state.page_pending() {
                 app.poll_pending_page();
                 tokio::time::sleep(Duration::from_millis(5)).await;
             }
@@ -740,6 +804,52 @@ mod selection_tests {
     }
 
     #[tokio::test]
+    async fn failed_preview_page_stops_jump_without_retrying_or_losing_content() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("missing.txt");
+        let mut app = create_workspace_at(ColorMode::Ansi16, dir.path().to_owned());
+        app.preview_state.preview = Some(Preview {
+            path: path.clone(),
+            content: PreviewContent::Text {
+                lines: vec!["first".into()],
+                truncated: true,
+                bytes_read: 6,
+            },
+        });
+        app.preview_state.navigation.pending_overview_line = Some(2);
+        app.preview_state.find.open = true;
+        app.preview_state.find.path = path.clone();
+        app.preview_state.find.jump_target = Some(2);
+        app.advance_overview_jump();
+        assert!(app.preview_state.page_pending());
+        tokio::time::timeout(Duration::from_secs(3), async {
+            while !app.session.status.starts_with("preview page error:") {
+                app.poll_pending_page();
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .unwrap();
+        assert!(!app.preview_state.page_pending());
+        assert_eq!(app.preview_state.navigation.pending_overview_line, None);
+        assert_eq!(app.preview_state.find.jump_target, None);
+        std::fs::write(&path, "first\nsecond\n").unwrap();
+        app.maybe_request_preview_page();
+        tokio::time::timeout(Duration::from_secs(3), async {
+            while app.preview_state.page_pending() {
+                app.poll_pending_page();
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .unwrap();
+        assert!(matches!(
+            &app.preview_state.preview.as_ref().unwrap().content,
+            PreviewContent::Text { lines, .. } if lines == &["first", "second"]
+        ));
+    }
+
+    #[tokio::test]
     async fn scrolling_fetches_every_page_in_a_thousand_line_source() {
         let dir = tempfile::tempdir().unwrap();
         let file = dir.path().join("very-long.rs");
@@ -775,11 +885,11 @@ mod selection_tests {
             }
             app.scroll_preview(isize::MAX - 1);
             assert!(
-                app.preview_state.pending_page.is_some(),
+                app.preview_state.page_pending(),
                 "scrolling to the loaded bottom must fetch next page"
             );
             tokio::time::timeout(Duration::from_secs(5), async {
-                while app.preview_state.pending_page.is_some() {
+                while app.preview_state.page_pending() {
                     app.poll_pending_page();
                     tokio::time::sleep(Duration::from_millis(5)).await;
                 }
@@ -837,9 +947,9 @@ mod selection_tests {
         app.request_preview_for_selection(); // Directory deliberately leaves previous preview intact.
         app.layout_state.geometry.preview_inner.height = 25;
         app.scroll_preview(isize::MAX - 1);
-        assert!(app.preview_state.pending_page.is_some());
+        assert!(app.preview_state.page_pending());
         tokio::time::timeout(Duration::from_secs(5), async {
-            while app.preview_state.pending_page.is_some() {
+            while app.preview_state.page_pending() {
                 app.poll_pending_page();
                 tokio::time::sleep(Duration::from_millis(5)).await;
             }
@@ -876,7 +986,7 @@ mod selection_tests {
         flush_preview(&mut app).await;
         app.layout_state.geometry.preview_inner.height = 18;
         app.scroll_preview(isize::MAX - 1);
-        assert!(app.preview_state.pending_page.is_some());
+        assert!(app.preview_state.page_pending());
         app.files.selected = app
             .files
             .visible
@@ -884,7 +994,7 @@ mod selection_tests {
             .position(|row| row.entry.path == other)
             .unwrap();
         app.request_preview_for_selection();
-        assert!(app.preview_state.pending_page.is_none());
+        assert!(!app.preview_state.page_pending());
         flush_preview(&mut app).await;
         assert_eq!(app.preview_state.preview.as_ref().unwrap().path, other);
         assert!(matches!(

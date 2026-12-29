@@ -5,7 +5,7 @@ export function getStaticPaths() {
   return pages.map(page => ({ params: { slug: page.slug }, props: { page } }));
 }
 const { page } = Astro.props;
-const image = '/assets/guide/' + page.image;
+const image = page.image.startsWith('/') ? page.image : '/assets/guide/' + page.image;
 ---
 <Base title={page.title} description={page.description} lang="en" path={'/en/' + page.slug + '/'} hasTranslation={false}>
   <main id="main" class="seo-article shell">
@@ -14,6 +14,7 @@ const image = '/assets/guide/' + page.image;
     <p class="lead">{page.lead}</p>
     <figure><a href={image}><img src={image} alt={page.alt} decoding="async" /></a><figcaption>{page.alt} — real Forge workspace screenshot.</figcaption></figure>
     {page.sections.map(([heading, content]) => <section><h2>{heading}</h2><p>{content}</p></section>)}
+    {'screenshots' in page && page.screenshots && page.screenshots.map((shot) => <figure><a href={shot.src}><img src={shot.src} alt={shot.alt} width="1936" height="1048" loading="lazy" decoding="async" /></a><figcaption>{shot.caption}</figcaption></figure>)}
     {page.source && <p>Reference: <a href={page.source}>{page.sourceLabel}</a>.</p>}
     <section><h2>Get started</h2><p><a href="/en/guide/">Read the practical guide</a> · <a href="https://github.com/creature-studio/forge/releases/latest">Download Forge</a> · <a href="https://github.com/creature-studio/forge">Source code</a></p></section>
     <section><h2>Explore related workflows</h2><ul>{pages.filter(other => other.slug !== page.slug).map(other => <li><a href={'/en/' + other.slug + '/'}>{other.title}</a></li>)}</ul></section>

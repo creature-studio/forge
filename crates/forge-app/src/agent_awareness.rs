@@ -173,11 +173,18 @@ pub fn grok_group_wake_prompt(rows: &[String], caret: (usize, usize), alternate:
     if !alternate || r == 0 || r + 1 >= rows.len() || rows.len() - r > 10 {
         return false;
     }
-    if rows[r + 2..].iter().any(|line| !line.trim().is_empty()) {
-        return false;
-    }
     let top = rows[r - 1].trim_end();
     let left = top.chars().take_while(|c| *c == ' ').count();
+    // Grok 1.0.116 may render this single keyboard hint below a blank
+    // separator. Accept the exact captured layout only, not arbitrary
+    // nonempty content below the composer (menus and approval panels).
+    let tail = &rows[r + 2..];
+    let shortcuts = matches!(tail, [blank, hint]
+        if blank.trim().is_empty()
+            && hint.trim_end().strip_prefix(&" ".repeat(left)) == Some("Ctrl+.:shortcuts"));
+    if !shortcuts && tail.iter().any(|line| !line.trim().is_empty()) {
+        return false;
+    }
     if col != left + 4 {
         return false;
     }
@@ -188,23 +195,37 @@ pub fn grok_group_wake_prompt(rows: &[String], caret: (usize, usize), alternate:
         return false;
     }
     let margin = " ".repeat(left);
-    let Some(top) = top.strip_prefix(&margin).and_then(|s| s.strip_prefix('╭')).and_then(|s| s.strip_suffix('╮')) else {
+    let Some(top) = top
+        .strip_prefix(&margin)
+        .and_then(|s| s.strip_prefix('╭'))
+        .and_then(|s| s.strip_suffix('╮'))
+    else {
         return false;
     };
     if top.chars().count() < 24 || !top.chars().all(|c| c == '─') {
         return false;
     }
-    let Some(body) = middle.strip_prefix(&margin).and_then(|s| s.strip_prefix("│ ❯ ")).and_then(|s| s.strip_suffix('│')) else {
+    let Some(body) = middle
+        .strip_prefix(&margin)
+        .and_then(|s| s.strip_prefix("│ ❯ "))
+        .and_then(|s| s.strip_suffix('│'))
+    else {
         return false;
     };
     if !body.chars().all(|c| c == ' ') {
         return false;
     }
-    let Some(footer) = bottom.strip_prefix(&margin).and_then(|s| s.strip_prefix('╰')).and_then(|s| s.strip_suffix('╯')) else {
+    let Some(footer) = bottom
+        .strip_prefix(&margin)
+        .and_then(|s| s.strip_prefix('╰'))
+        .and_then(|s| s.strip_suffix('╯'))
+    else {
         return false;
     };
     static FOOTER: OnceLock<Regex> = OnceLock::new();
-    if !FOOTER.get_or_init(|| Regex::new(r"^─{20,} Grok [0-9]+(?:\.[0-9]+)+(?: \([a-z]+\))? · (?:always-approve|default|acceptEdits|auto|dontAsk|bypassPermissions|plan) ─+$").expect("Grok Group composer footer")).is_match(footer) {
+    // Grok Build 1.0.116 also paints the Spark model as "grok-4.7 (Spark)".
+    // Keep the remaining box, caret, empty input and interaction guards unchanged.
+    if !FOOTER.get_or_init(|| Regex::new(r"^─{20,} (?:Grok [0-9]+(?:\.[0-9]+)+(?: \([a-z]+\))?|grok-[0-9]+(?:\.[0-9]+)+ \(Spark\)) · (?:always-approve|default|acceptEdits|auto|dontAsk|bypassPermissions|plan) ─+$").expect("Grok Group composer footer")).is_match(footer) {
         return false;
     }
 
@@ -212,14 +233,18 @@ pub fn grok_group_wake_prompt(rows: &[String], caret: (usize, usize), alternate:
     // survives some running turns. Also refuse active menu/approval cues in
     // the nearby panel, even if its empty composer remains painted.
     let text = rows.join("\n");
-    if matches!(detect_frame("agent:grok", &text, Some(caret)).0, Status::Working | Status::Blocked | Status::Failed | Status::Exited)
-        || text.to_ascii_lowercase().contains("esc to interrupt")
+    if matches!(
+        detect_frame("agent:grok", &text, Some(caret)).0,
+        Status::Working | Status::Blocked | Status::Failed | Status::Exited
+    ) || text.to_ascii_lowercase().contains("esc to interrupt")
     {
         return false;
     }
     static INTERACTION: OnceLock<Regex> = OnceLock::new();
     let interaction = INTERACTION.get_or_init(|| Regex::new(r"(?i)\b(?:permission (?:required|request)|approval (?:required|request)|requires? approval|allow once|always allow|approve this|trust this|confirm (?:this|execution)|select a model|choose a model|enter (?:to )?(?:select|confirm)|esc (?:to )?cancel)\b|\[\s*stop\s*\]").expect("Grok active interaction exclusion"));
-    !rows[r.saturating_sub(10)..r - 1].iter().any(|line| interaction.is_match(line))
+    !rows[r.saturating_sub(10)..r - 1]
+        .iter()
+        .any(|line| interaction.is_match(line))
 }
 
 fn empty_composer(profile: &str, rows: &[String], caret: (usize, usize), alternate: bool) -> bool {
@@ -453,7 +478,9 @@ impl Observation {
             None
         } else {
             let (row, col) = screen.cursor_position();
-            (row as usize).checked_sub(start).map(|row| (row, if grok { col as usize } else { 0 }))
+            (row as usize)
+                .checked_sub(start)
+                .map(|row| (row, if grok { col as usize } else { 0 }))
         };
         if let Some(cache) = &self.screen_cache {
             if cache.profile == profile
@@ -588,30 +615,132 @@ mod tests {
     #[test]
     fn group_grok_box_is_positive_evidence_only() {
         fn frame(version: &str, mode: &str, input: &str) -> Vec<String> {
-            let mut rows = vec![String::new();43];
-            rows[37] = format!("  ╭{}╮","─".repeat(138));
+            let mut rows = vec![String::new(); 43];
+            rows[37] = format!("  ╭{}╮", "─".repeat(138));
             rows[38] = format!("  │ ❯ {input:<135}│");
             let label = format!(" Grok {version} · {mode} ─");
-            rows[39] = format!("  ╰{}{label}╯","─".repeat(138-label.chars().count()));
+            rows[39] = format!("  ╰{}{label}╯", "─".repeat(138 - label.chars().count()));
             rows
         }
         let rows = frame("4.6 (high)", "always-approve", "");
-        assert!(grok_group_wake_prompt(&rows,(38,6),true));
-        assert!(grok_group_wake_prompt(&frame("4.7 (low)", "default", ""), (38,6),true));
+        assert!(grok_group_wake_prompt(&rows, (38, 6), true));
+        assert!(grok_group_wake_prompt(
+            &frame("4.7 (low)", "default", ""),
+            (38, 6),
+            true
+        ));
+        // Actual alternate model label seen in Grok Build 1.0.116.
+        let spark = |input: &str, mode: &str| {
+            let mut rows = frame("4.7 (low)", mode, input);
+            let label = format!(" grok-4.7 (Spark) · {mode} ─");
+            rows[39] = format!("  ╰{}{label}╯", "─".repeat(138 - label.chars().count()));
+            rows
+        };
+        assert!(grok_group_wake_prompt(
+            &spark("", "always-approve"),
+            (38, 6),
+            true
+        ));
+        assert!(!grok_group_wake_prompt(
+            &spark("typed text", "always-approve"),
+            (38, 6),
+            true
+        ));
+        assert!(!grok_group_wake_prompt(
+            &spark("", "unknown-mode"),
+            (38, 6),
+            true
+        ));
+        let mut spark_blocked = spark("", "always-approve");
+        spark_blocked[35] = "Permission required · Always allow · Reject".into();
+        assert!(!grok_group_wake_prompt(&spark_blocked, (38, 6), true));
         // The generic prompt authorization remains unchanged; the display-only fallback is separate.
-        assert_ne!(prompt_state("agent:grok",&rows,Some((38,6)),true),PromptState::Ready);
-        assert!(!grok_group_wake_prompt(&rows,(38,5),true));
-        assert!(!grok_group_wake_prompt(&rows,(38,6),false));
-        assert!(!grok_group_wake_prompt(&frame("4.6 (high)", "unknown-mode", ""), (38,6),true));
-        assert!(!grok_group_wake_prompt(&frame("4.6 (high)", "always-approve", "typed text"), (38,6),true));
-        for cue in ["⠋ Waiting for response… 0.7s [stop]", "Permission required · Always allow · Reject", "Select a model · Enter select · Esc cancel"] {
-            let mut changed=rows.clone();changed[35]=cue.into();
-            assert!(!grok_group_wake_prompt(&changed,(38,6),true),"{cue}");
+        assert_ne!(
+            prompt_state("agent:grok", &rows, Some((38, 6)), true),
+            PromptState::Ready
+        );
+        assert!(!grok_group_wake_prompt(&rows, (38, 5), true));
+        assert!(!grok_group_wake_prompt(&rows, (38, 6), false));
+        assert!(!grok_group_wake_prompt(
+            &frame("4.6 (high)", "unknown-mode", ""),
+            (38, 6),
+            true
+        ));
+        assert!(!grok_group_wake_prompt(
+            &frame("4.6 (high)", "always-approve", "typed text"),
+            (38, 6),
+            true
+        ));
+        for cue in [
+            "⠋ Waiting for response… 0.7s [stop]",
+            "Permission required · Always allow · Reject",
+            "Select a model · Enter select · Esc cancel",
+        ] {
+            let mut changed = rows.clone();
+            changed[35] = cue.into();
+            assert!(!grok_group_wake_prompt(&changed, (38, 6), true), "{cue}");
         }
-        let mut changed=rows.clone();changed[40]="Enter confirm".into();
-        assert!(!grok_group_wake_prompt(&changed,(38,6),true));
-        let mut changed=rows.clone();changed[37].pop();
-        assert!(!grok_group_wake_prompt(&changed,(38,6),true));
+        let mut changed = rows.clone();
+        changed[40] = "Enter confirm".into();
+        assert!(!grok_group_wake_prompt(&changed, (38, 6), true));
+        let mut changed = rows.clone();
+        changed[37].pop();
+        assert!(!grok_group_wake_prompt(&changed, (38, 6), true));
+    }
+
+    #[test]
+    fn grok_group_wake_accepts_only_observed_shortcuts_footer() {
+        // Orion, Grok 1.0.116, actual 44x129 screen and caret at (40, 5).
+        let mut rows = vec![String::new(); 44];
+        rows[29] = "    Worked for 37s".into();
+        rows[39] = format!(" ╭{}╮", "─".repeat(125));
+        rows[40] = format!(" │ ❯ {:122}│", "");
+        let footer = " Grok 4.7 (high) · always-approve ─";
+        rows[41] = format!(" ╰{}{footer}╯", "─".repeat(125 - footer.chars().count()));
+        rows[43] = " Ctrl+.:shortcuts".into();
+        let ready = |rows: &[String]| grok_group_wake_prompt(rows, (40, 5), true);
+        assert!(
+            ready(&rows),
+            "observed empty composer and exact shortcuts footer"
+        );
+
+        // The all-blank footer remains valid; no arbitrary panel is allowed.
+        let mut old = rows.clone();
+        old[43].clear();
+        assert!(ready(&old));
+        for cue in [
+            " Permission required",
+            " Ctrl+.:shortcuts / Enter confirm",
+            " Ctrl+.:shortcuts extra",
+            "Ctrl+.:shortcuts",
+            "  Ctrl+.:shortcuts",
+            " Enter confirm",
+        ] {
+            let mut changed = rows.clone();
+            changed[43] = cue.into();
+            assert!(!ready(&changed), "{cue:?}");
+        }
+        let mut changed = rows.clone();
+        changed[42] = " Ctrl+.:shortcuts".into();
+        assert!(
+            !ready(&changed),
+            "duplicate hints are not a proven empty footer"
+        );
+        changed[43].clear();
+        assert!(
+            !ready(&changed),
+            "wrong hint position is not the observed layout"
+        );
+        for cue in ["Permission required", "Select a model", "Esc to interrupt"] {
+            let mut changed = rows.clone();
+            changed[37] = cue.into();
+            assert!(!ready(&changed), "{cue:?}");
+        }
+        let mut changed = rows.clone();
+        changed[40] = format!(" │ ❯ {:122}│", "draft");
+        assert!(!ready(&changed));
+        assert!(!grok_group_wake_prompt(&rows, (40, 4), true));
+        assert!(!grok_group_wake_prompt(&rows, (40, 5), false));
     }
 
     #[test]
@@ -621,52 +750,56 @@ mod tests {
             format!("\x1b[?1049h\x1b[2J\x1b[35;1H{cue}\x1b[38;1H  ╭{}╮\x1b[39;1H  │ ❯ {input:<135}│\x1b[40;1H  ╰{}{footer}╯\x1b[39;{caret_col}H\x1b[?25h",
                 "─".repeat(138),"─".repeat(138-footer.chars().count()))
         }
-        let mut p = parser(43,144);
+        let mut p = parser(43, 144);
         let mut o = Observation::default();
-        p.process(boxed("","",7).as_bytes());
-        let evidence = o.screen_evidence("agent:grok",p.screen());
-        o.sample_screen("agent:grok",1,evidence,true);
-        assert_eq!(o.status(true),Status::Idle);
-        assert_eq!(o.details().0,"Screen inference");
+        p.process(boxed("", "", 7).as_bytes());
+        let evidence = o.screen_evidence("agent:grok", p.screen());
+        o.sample_screen("agent:grok", 1, evidence, true);
+        assert_eq!(o.status(true), Status::Idle);
+        assert_eq!(o.details().0, "Screen inference");
         // A moved caret with identical rows must invalidate the prior cache.
         p.process(b"\x1b[39;6H");
-        let evidence = o.screen_evidence("agent:grok",p.screen());
-        assert!(matches!(evidence,ScreenEvidence::Changed{..}));
-        o.sample_screen("agent:grok",2,evidence,true);
-        assert_eq!(o.status(true),Status::Unknown);
-        p.process(boxed("","⠋ Waiting for response… 0.7s [stop]",7).as_bytes());
-        let evidence = o.screen_evidence("agent:grok",p.screen());
-        o.sample_screen("agent:grok",3,evidence,true);
-        assert_eq!(o.status(true),Status::Working);
-        for (revision,input,cue) in [
-            (4,"half typed draft",""),
-            (5,"","Permission required · allow once · always allow · reject"),
-            (6,"","Select a model · Enter select · Esc cancel")
+        let evidence = o.screen_evidence("agent:grok", p.screen());
+        assert!(matches!(evidence, ScreenEvidence::Changed { .. }));
+        o.sample_screen("agent:grok", 2, evidence, true);
+        assert_eq!(o.status(true), Status::Unknown);
+        p.process(boxed("", "⠋ Waiting for response… 0.7s [stop]", 7).as_bytes());
+        let evidence = o.screen_evidence("agent:grok", p.screen());
+        o.sample_screen("agent:grok", 3, evidence, true);
+        assert_eq!(o.status(true), Status::Working);
+        for (revision, input, cue) in [
+            (4, "half typed draft", ""),
+            (
+                5,
+                "",
+                "Permission required · allow once · always allow · reject",
+            ),
+            (6, "", "Select a model · Enter select · Esc cancel"),
         ] {
-            p.process(boxed(input,cue,7).as_bytes());
-            let evidence = o.screen_evidence("agent:grok",p.screen());
-            o.sample_screen("agent:grok",revision,evidence,true);
-            assert_eq!(o.status(true),Status::Unknown,"{input} {cue}");
+            p.process(boxed(input, cue, 7).as_bytes());
+            let evidence = o.screen_evidence("agent:grok", p.screen());
+            o.sample_screen("agent:grok", revision, evidence, true);
+            assert_eq!(o.status(true), Status::Unknown, "{input} {cue}");
         }
-        p.process(boxed("","",7).as_bytes());
+        p.process(boxed("", "", 7).as_bytes());
         p.process(b"\x1b[?25l");
-        let evidence = o.screen_evidence("agent:grok",p.screen());
-        o.sample_screen("agent:grok",7,evidence,true);
-        assert_eq!(o.status(true),Status::Unknown);
+        let evidence = o.screen_evidence("agent:grok", p.screen());
+        o.sample_screen("agent:grok", 7, evidence, true);
+        assert_eq!(o.status(true), Status::Unknown);
         p.process(b"\x1b[?25h");
-        let evidence = o.screen_evidence("agent:grok",p.screen());
-        o.sample_screen("agent:grok",8,evidence,true);
-        assert_eq!(o.status(true),Status::Idle);
+        let evidence = o.screen_evidence("agent:grok", p.screen());
+        o.sample_screen("agent:grok", 8, evidence, true);
+        assert_eq!(o.status(true), Status::Idle);
         // The terminal owner samples native status first and short-circuits
         // this fallback when a current native report exists.
         let mut native = forge_runtime::program_status::ProgramStatus::default();
-        native.osc(&[b"7501",b"state=working"]);
-        assert!(o.sample_native(native,9,true));
-        assert_eq!(o.status(true),Status::Working);
-        assert_eq!(o.details().0,"Native OSC");
-        native.osc(&[b"7501",b"state=blocked"]);
-        assert!(o.sample_native(native,10,true));
-        assert_eq!(o.status(true),Status::Blocked);
+        native.osc(&[b"7501", b"state=working"]);
+        assert!(o.sample_native(native, 9, true));
+        assert_eq!(o.status(true), Status::Working);
+        assert_eq!(o.details().0, "Native OSC");
+        native.osc(&[b"7501", b"state=blocked"]);
+        assert!(o.sample_native(native, 10, true));
+        assert_eq!(o.status(true), Status::Blocked);
     }
 
     #[test]

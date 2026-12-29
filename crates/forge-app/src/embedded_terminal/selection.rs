@@ -414,6 +414,7 @@ mod tests {
                 program_status: Default::default(),
                 clipboard: Default::default(),
                 colors: Default::default(),
+                inline_images: Default::default(),
             },
         )
     }

@@ -3,12 +3,10 @@
 use super::*;
 
 pub(super) enum WorkspaceChange {
-    FileSaved {
-        path: PathBuf,
-    },
-    GitWrite {
-        preserve_diff: bool,
-    },
+    FileSaved,
+    IndexWrite,
+    Commit,
+    WorktreeWrite,
     ToolWrite,
     External {
         git_metadata_changed: bool,
@@ -68,31 +66,35 @@ enum RefreshAction {
     List,
     SelectedDiff,
     ExistingDiff,
-    RevealSaved(PathBuf),
+    RefreshTree,
 }
 
 fn refresh_actions(change: WorkspaceChange, context: RefreshContext) -> Vec<RefreshAction> {
     use RefreshAction::*;
     match change {
-        WorkspaceChange::FileSaved { path } => vec![
+        WorkspaceChange::FileSaved => vec![
             InvalidateSearch,
             Status,
             if context.git_sidebar {
                 SelectedDiff
             } else {
-                RevealSaved(path)
+                RefreshTree
             },
         ],
-        WorkspaceChange::GitWrite { preserve_diff } => {
+        WorkspaceChange::IndexWrite => {
+            let mut actions = vec![Status];
+            if context.has_diff {
+                actions.push(ExistingDiff);
+            }
+            actions
+        }
+        WorkspaceChange::Commit | WorkspaceChange::WorktreeWrite => {
             let mut actions = vec![Status];
             if context.git_sidebar && context.history_expanded {
                 actions.push(History);
             }
-            actions.push(if preserve_diff && context.has_diff {
-                ExistingDiff
-            } else {
-                List
-            });
+            let keep_diff = matches!(change, WorkspaceChange::Commit) && context.has_diff;
+            actions.push(if keep_diff { ExistingDiff } else { List });
             actions
         }
         WorkspaceChange::ToolWrite => vec![List, Status],
@@ -119,28 +121,33 @@ impl WorkspaceChanges {
 }
 
 impl App {
-    pub(super) fn flush_workspace_changes(&mut self) {
+    fn take_ready_external_changes(&mut self) -> Option<ExternalChanges> {
         let write_pending = self.editing.saving()
             || self.scm.pending_write.is_some()
             || self.tools.pending_task.is_some();
-        let Some(changes) = self.workspace_changes.take_ready(write_pending) else {
-            return;
-        };
-        self.refresh_external_changes(changes.git_metadata_changed || changes.overflowed);
-        if changes.overflowed {
-            if let Some(path) = self
-                .preview_state
-                .pending_preview
-                .as_ref()
-                .map(|p| p.path.clone())
-                .or_else(|| self.preview_state.preview.as_ref().map(|p| p.path.clone()))
-            {
-                self.refresh_preview_if_affected(&[path]);
-            }
-        } else {
-            let paths = changes.changed_paths.into_iter().collect::<Vec<_>>();
-            self.refresh_preview_if_affected(&paths);
+        self.workspace_changes.take_ready(write_pending)
+    }
+
+    pub(super) fn flush_workspace_changes(&mut self) {
+        if let Some(changes) = self.take_ready_external_changes() {
+            self.apply_external_changes(changes);
         }
+    }
+
+    fn apply_external_changes(&mut self, changes: ExternalChanges) {
+        // An index-only batch has no worktree paths or history changes.
+        // Status reconciliation invalidates filtered searches if scope changed.
+        let history_changed = changes.git_metadata_changed || changes.overflowed;
+        if !history_changed && changes.changed_paths.is_empty() {
+            self.reset_inline_diff();
+            self.request_status();
+            return;
+        }
+        self.refresh_external_changes(history_changed);
+        let affected = |path: &Path| changes.overflowed || changes.changed_paths.contains(path);
+        self.editing
+            .refresh_if_affected(&self.services.jobs, self.files.root(), affected);
+        self.refresh_matching_preview(affected);
     }
 
     pub(super) fn on_workspace_change(&mut self, change: WorkspaceChange) {
@@ -160,9 +167,13 @@ impl App {
             history_expanded: self.history.expanded(),
             has_diff: self.preview_state.file_diff.is_some(),
         };
+        // Every ready watcher batch requests status after the write. Let it
+        // cover both causes without suppressing a rerun for an older scan.
+        let external = self.take_ready_external_changes();
         for action in refresh_actions(change, context) {
             match action {
                 RefreshAction::InvalidateSearch => self.invalidate_search_cache(),
+                RefreshAction::Status if external.is_some() => {}
                 RefreshAction::Status => self.request_status(),
                 RefreshAction::History => self.request_history(),
                 RefreshAction::List => self.request_list(),
@@ -172,17 +183,11 @@ impl App {
                         self.request_diff(diff.path.clone(), diff.side);
                     }
                 }
-                RefreshAction::RevealSaved(_) if self.editing.active() => {
-                    // Ctrl+S is not navigation. Refresh tree metadata without
-                    // replacing the active document with the sidebar selection.
-                    self.refresh_tree_in_place();
-                }
-                RefreshAction::RevealSaved(path) => {
-                    self.navigation
-                        .request(path, self.preview_source_line(), self.session.focus);
-                    self.request_preview_for_selection();
-                }
+                RefreshAction::RefreshTree => self.refresh_tree_in_place(),
             }
+        }
+        if let Some(changes) = external {
+            self.apply_external_changes(changes);
         }
     }
 
@@ -212,7 +217,6 @@ mod tests {
     #[test]
     fn save_policy_is_independent_of_history_and_existing_diff() {
         use RefreshAction::*;
-        let path = PathBuf::from("saved.txt");
         for git_sidebar in [false, true] {
             for history_expanded in [false, true] {
                 for has_diff in [false, true] {
@@ -227,11 +231,11 @@ mod tests {
                         if git_sidebar {
                             SelectedDiff
                         } else {
-                            RevealSaved(path.clone())
+                            RefreshTree
                         },
                     ];
                     assert_eq!(
-                        refresh_actions(WorkspaceChange::FileSaved { path: path.clone() }, context),
+                        refresh_actions(WorkspaceChange::FileSaved, context),
                         expected
                     );
                 }
@@ -254,7 +258,18 @@ mod tests {
                         refresh_actions(WorkspaceChange::ToolWrite, context),
                         vec![List, Status]
                     );
-                    for preserve_diff in [false, true] {
+                    let mut index_actions = vec![Status];
+                    if has_diff {
+                        index_actions.push(ExistingDiff);
+                    }
+                    assert_eq!(
+                        refresh_actions(WorkspaceChange::IndexWrite, context),
+                        index_actions
+                    );
+                    for (change, preserve_diff) in [
+                        (WorkspaceChange::Commit, true),
+                        (WorkspaceChange::WorktreeWrite, false),
+                    ] {
                         let mut expected = vec![Status];
                         if git_sidebar && history_expanded {
                             expected.push(History);
@@ -264,10 +279,7 @@ mod tests {
                         } else {
                             List
                         });
-                        assert_eq!(
-                            refresh_actions(WorkspaceChange::GitWrite { preserve_diff }, context),
-                            expected
-                        );
+                        assert_eq!(refresh_actions(change, context), expected);
                     }
                 }
             }
@@ -304,13 +316,53 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn save_and_deferred_watcher_batch_share_one_status_scan() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut app = create_workspace_at(ColorMode::Ansi16, dir.path().to_owned());
+        app.scm.pending_status = None;
+        app.workspace_changes
+            .defer(false, vec![dir.path().join("other.txt")], false);
+
+        app.on_workspace_change(WorkspaceChange::FileSaved);
+        app.flush_workspace_changes();
+        assert!(app.workspace_changes.deferred.is_none());
+        assert!(app.scm.pending_status.is_some());
+        assert!(!app.scm.status_refresh_deferred());
+
+        // A later index change may have missed the scan and still needs a rerun.
+        app.on_workspace_change(WorkspaceChange::External {
+            git_metadata_changed: false,
+            changed_paths: vec![],
+            overflowed: false,
+        });
+        assert!(app.scm.status_refresh_deferred());
+    }
+
+    #[tokio::test]
+    async fn index_write_with_queued_notification_still_refreshes_after_older_scan() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut app = create_workspace_at(ColorMode::Ansi16, dir.path().to_owned());
+        assert!(app.scm.pending_status.is_some());
+        assert!(!app.scm.status_refresh_deferred());
+        app.workspace_changes.defer(false, vec![], false);
+        app.on_workspace_change(WorkspaceChange::IndexWrite);
+        app.flush_workspace_changes();
+        assert!(app.workspace_changes.deferred.is_none());
+        assert!(app.scm.status_refresh_deferred());
+    }
+
+    #[tokio::test]
     async fn unrelated_external_change_is_not_lost_during_local_write() {
         let dir = tempfile::tempdir().unwrap();
         let mut app = create_workspace_at(ColorMode::Ansi16, dir.path().to_owned());
         let busy = app.services.jobs.spawn(JobPriority::Normal, None, async {
             std::future::pending::<Result<String>>().await
         });
-        app.tools.pending_task = Some(busy);
+        app.tools.pending_task = Some(tools::PendingToolTask {
+            handle: busy,
+            after: None,
+            git_plan: false,
+        });
         let path = dir.path().join("outside-write.txt");
         std::fs::write(&path, "external").unwrap();
         app.on_workspace_change(WorkspaceChange::External {
@@ -326,7 +378,7 @@ mod tests {
         assert!(deferred.changed_paths.contains(&path));
         assert!(deferred.git_metadata_changed);
         let job = app.tools.pending_task.take().unwrap();
-        app.services.jobs.cancel(job.id);
+        app.services.jobs.cancel(job.handle.id);
         app.flush_workspace_changes();
         assert!(app.workspace_changes.deferred.is_none());
         assert!(!app.files.pending_lists.is_empty());

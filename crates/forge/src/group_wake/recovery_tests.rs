@@ -207,14 +207,15 @@ fn an_existing_normal_marker_does_not_override_a_corrupt_claim_or_cursor() {
     assert!(s.get(seq).unwrap().is_some());
 }
 
-
 #[test]
 fn rules_claim_survives_worker_recreation_and_departure() {
     let (_t, runtime, root, s) = fixture();
-    let mut state = space::WakeState::default();
-    state.rules_version = GROUP_RULES_VERSION;
+    let state = space::WakeState {
+        rules_version: GROUP_RULES_VERSION,
+        ..Default::default()
+    };
     s.store_wake("configured", &state).unwrap();
-    let members = || bindings(&s, &root, &["configured","new"]);
+    let members = || bindings(&s, &root, &["configured", "new"]);
     let mut first = GroupWake::new(&runtime);
     first.set_bindings(&runtime, members());
     assert_eq!(first.onboarding, BTreeSet::from(["new".to_owned()]));
