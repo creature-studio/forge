@@ -60,7 +60,7 @@ jobs:
           $text = (Get-FileHash -Algorithm SHA256 web/public/install.txt).Hash
           if ($original -ne $text) { throw 'Windows text installer is not identical to install.ps1' }
           $homepage = Get-Content web/src/components/Landing.astro -Raw
-          if (-not $homepage.Contains('/forge/install.txt | iex')) { throw 'Homepage still uses octet-stream installer URL' }
+          if (-not $homepage.Contains('https://forge.runs-on.dev/install.txt | iex')) { throw 'Homepage still uses octet-stream installer URL' }
 
       - name: Test PowerShell installer (offline)
         shell: powershell

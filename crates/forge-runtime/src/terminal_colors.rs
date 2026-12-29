@@ -42,7 +42,7 @@ impl TerminalColors {
         let mut reply = Vec::new();
         match *command {
             b"4" => {
-                for pair in args.chunks_exact(2).take(256) {
+                for pair in args.as_chunks::<2>().0.iter().take(256) {
                     let Some(n) = index(pair[0]) else {
                         continue;
                     };

@@ -3997,6 +3997,7 @@ async fn agent_group_identity_and_placement_survive_member_removal_and_legacy_mi
 }
 
 #[tokio::test]
+#[cfg(unix)] // Fixture launches POSIX sh and emits a native Unix PTY title.
 async fn agent_names_separate_identity_cli_and_dynamic_title_across_same_profile_sessions() {
     let dir = tempfile::tempdir().unwrap();
     let root = terminal_sessions::TerminalSessions::root_key(dir.path());
@@ -4113,6 +4114,7 @@ async fn agent_names_separate_identity_cli_and_dynamic_title_across_same_profile
 }
 
 #[tokio::test]
+#[cfg(unix)] // Fixture launches and restarts POSIX sh.
 async fn agent_name_restore_and_legacy_alias_compatibility() {
     let dir = tempfile::tempdir().unwrap();
     let root = terminal_sessions::TerminalSessions::root_key(dir.path());
@@ -4188,6 +4190,7 @@ async fn agent_name_restore_and_legacy_alias_compatibility() {
 }
 
 #[tokio::test]
+#[cfg(unix)] // Fixture launches POSIX sh sessions.
 async fn agent_rename_keeps_names_unique_per_group_and_clear_restores_assigned_name() {
     let dir = tempfile::tempdir().unwrap();
     let root = terminal_sessions::TerminalSessions::root_key(dir.path());
