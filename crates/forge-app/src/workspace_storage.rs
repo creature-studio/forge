@@ -848,6 +848,8 @@ mod tests {
         let temp = tempfile::tempdir().unwrap();
         let root = temp.path().join("repo");
         std::fs::create_dir(&root).unwrap();
+        // Group metadata helpers consume the same canonical root as the UI.
+        let root = terminal_sessions::TerminalSessions::root_key(&root);
         let mut store = Store::new(temp.path().join("state"));
         store.claim(&root).unwrap();
         let tabs = (0..12)
@@ -883,6 +885,68 @@ mod tests {
 
     #[tokio::test]
     async fn terminal_metadata_restore_is_explicit_and_preserves_project_identity() {
+        // An isolated shell writes its actual startup directory. Do not rely
+        // on a login shell or an OSC title that a prompt may immediately replace.
+        fn configure_shell(app: &mut App, probe: &Path) {
+            #[cfg(unix)]
+            let (command, args) = (
+                "/bin/sh",
+                vec!["-c", r#"pwd -P > "$FORGE_TEST_CWD_PROBE"; exec sleep 30"#],
+            );
+            #[cfg(windows)]
+            let (command, args) = (
+                "powershell.exe",
+                vec![
+                    "-NoLogo",
+                    "-NoProfile",
+                    "-NonInteractive",
+                    "-Command",
+                    "[IO.File]::WriteAllText($env:FORGE_TEST_CWD_PROBE, (Get-Location).Path); Start-Sleep -Seconds 30",
+                ],
+            );
+            app.config.terminal = forge_config::TerminalConfig::default();
+            app.config.terminal.default_profile = Some("fixture-cwd".into());
+            app.config.terminal_persistence = forge_config::TerminalPersistence::Off;
+            app.shell_profiles = Some(vec![embedded_terminal::shell::ShellProfile {
+                id: "fixture-cwd".into(),
+                name: "Fixture shell".into(),
+                is_agent: false,
+                command: PathBuf::from(command),
+                args: args.into_iter().map(str::to_owned).collect(),
+                env: [(
+                    "FORGE_TEST_CWD_PROBE".into(),
+                    probe.to_string_lossy().into_owned(),
+                )]
+                .into_iter()
+                .collect(),
+                cwd: None,
+                #[cfg(windows)]
+                wsl: false,
+            }]);
+        }
+        async fn wait_for_cwd(probe: &Path, expected: &Path) {
+            tokio::time::timeout(std::time::Duration::from_secs(8), async {
+                loop {
+                    if std::fs::read_to_string(probe)
+                        .ok()
+                        .and_then(|value| Path::new(value.trim()).canonicalize().ok())
+                        .as_deref()
+                        == Some(expected)
+                    {
+                        break;
+                    }
+                    tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+                }
+            })
+            .await
+            .unwrap_or_else(|_| {
+                panic!(
+                    "PTY cwd: {:?}; expected {:?}",
+                    std::fs::read_to_string(probe),
+                    expected
+                )
+            });
+        }
         let temp = tempfile::tempdir().unwrap();
         let a = temp.path().join("a");
         let b = temp.path().join("b");
@@ -890,11 +954,17 @@ mod tests {
         std::fs::create_dir_all(&child).unwrap();
         std::fs::create_dir_all(&b).unwrap();
         let directory = temp.path().join("state");
+        let expected_child = child.canonicalize().unwrap();
+        let expected_a = a.canonicalize().unwrap();
+        let initial_probe = temp.path().join("initial-cwd.txt");
+        let restored_probe = temp.path().join("restored-cwd.txt");
         let mut app = create_workspace_at(ColorMode::Ansi16, a.clone());
-        app.config.terminal = forge_config::TerminalConfig::default();
+        configure_shell(&mut app, &initial_probe);
         app.workspace_storage = Some(Store::new(directory.clone()));
         app.restore_workspace_state();
         app.open_terminal_here(&child);
+        assert!(app.terminals.active.is_some(), "{}", app.session.status);
+        wait_for_cwd(&initial_probe, &expected_child).await;
         let id = app.terminals.active.as_ref().unwrap().id;
         assert!(app.rename_agent_session(id, "Nested work"));
         app.save_workspace_state();
@@ -906,11 +976,11 @@ mod tests {
             .unwrap()
             .tabs;
         assert_eq!(tabs.len(), 1);
-        assert_eq!(tabs[0].directory(), child);
+        assert_eq!(tabs[0].directory().canonicalize().unwrap(), expected_child);
         assert_eq!(tabs[0].session_alias.as_deref(), Some("Nested work"));
         drop(app);
         let mut app = create_workspace_at(ColorMode::Ansi16, b.clone());
-        app.config.terminal = forge_config::TerminalConfig::default();
+        configure_shell(&mut app, &restored_probe);
         app.workspace_storage = Some(Store::new(directory.clone()));
         app.restore_workspace_state();
         assert!(app.terminals.saved_tabs(&b).is_empty());
@@ -929,25 +999,17 @@ mod tests {
         assert!(app.terminals.active.is_none());
         assert_eq!(app.terminals.saved_tabs(&a).len(), 1);
         app.handle_key(KeyEvent::new(KeyCode::F(8), KeyModifiers::NONE));
+        assert!(
+            !restored_probe.exists(),
+            "restoration must not launch before confirmation"
+        );
         app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
         assert!(app.terminals.saved_tabs(&a).is_empty());
         let term = app.terminals.active.as_mut().expect("explicitly restored");
-        assert_eq!(term.workspace_origin(), Some(a.as_path()));
+        assert_eq!(term.workspace_origin(), Some(expected_a.as_path()));
         assert_eq!(term.display_title(), "Nested work");
         assert!(term.set_session_alias(""));
-        term.paste(r#"printf '\033]2;%s\007' "$PWD""#).unwrap();
-        term.send(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE))
-            .unwrap();
-        tokio::time::timeout(std::time::Duration::from_secs(8), async {
-            loop {
-                if term.display_title() == child.to_string_lossy() {
-                    break;
-                }
-                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
-            }
-        })
-        .await
-        .unwrap();
+        wait_for_cwd(&restored_probe, &expected_child).await;
         app.switch_workspace(b.clone());
         app.save_workspace_state();
         let store = app.workspace_storage.as_ref().unwrap();

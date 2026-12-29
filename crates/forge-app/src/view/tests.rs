@@ -2584,19 +2584,29 @@ async fn path_picker_mouse_selects_and_opens_without_shortcuts() {
     let child = dir.path().join("project");
     std::fs::create_dir(&child).unwrap();
     let mut app = fixture(dir.path());
+    let original = app.files.root().to_path_buf();
+    let canonical_child = child.canonicalize().unwrap();
     app.open_tools(tools::PanelKind::Workspaces);
     app.handle_tools_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
-    for _ in 0..100 {
-        app.poll_tools();
-        if app.tools.panel.as_ref().is_some_and(|p| {
-            p.rows
-                .iter()
-                .any(|r| matches!(&r.value, tools::RowValue::BrowsePath(path) if path == &child))
-        }) {
-            break;
+    assert!(matches!(
+        app.tools.panel.as_ref().map(|p| &p.kind),
+        Some(tools::PanelKind::PathPicker(_))
+    ));
+    // Wait for the actual asynchronous directory read rather than assuming
+    // CI can complete its filesystem job in a fixed one-second interval.
+    tokio::time::timeout(std::time::Duration::from_secs(8), async {
+        while app
+            .tools
+            .panel
+            .as_ref()
+            .is_some_and(|p| p.message == "Loading folders…")
+        {
+            app.poll_tools();
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
         }
-        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
-    }
+    })
+    .await
+    .expect("workspace picker directory read timed out");
     let mut term = ratatui::Terminal::new(ratatui::backend::TestBackend::new(90, 25)).unwrap();
     let paint = |term: &mut ratatui::Terminal<ratatui::backend::TestBackend>, app: &mut App| {
         term.draw(|f| draw_tools(f, Rect::new(4, 3, 82, 19), app, workspace_palette()))
@@ -2615,14 +2625,27 @@ async fn path_picker_mouse_selects_and_opens_without_shortcuts() {
     let index = p
         .rows
         .iter()
-        .position(|r| matches!(&r.value, tools::RowValue::BrowsePath(path) if path == &child))
-        .unwrap();
+        // Native path spellings can differ on Windows (verbatim prefixes,
+        // short names). Match the real fixture directory, not its spelling.
+        .position(|r| {
+            matches!(&r.value, tools::RowValue::BrowsePath(path)
+                if path.canonicalize().ok().as_ref() == Some(&canonical_child))
+        })
+        .unwrap_or_else(|| {
+            panic!(
+                "picker did not list {:?}: message {:?}, rows {:?}",
+                canonical_child,
+                p.message,
+                p.rows.iter().map(|r| r.label.as_str()).collect::<Vec<_>>()
+            )
+        });
     let row = Rect::new(p.list_area.x, p.list_area.y + index as u16, 1, 1);
     click(&mut app, row);
-    assert_eq!(app.files.root(), dir.path());
+    assert_eq!(app.files.root(), original);
     assert_eq!(
-        App::picker_target(app.tools.panel.as_ref().unwrap()),
-        Some(child.clone())
+        App::picker_target(app.tools.panel.as_ref().unwrap())
+            .and_then(|path| path.canonicalize().ok()),
+        Some(canonical_child.clone())
     );
     paint(&mut term, &mut app);
     let open = app
@@ -2637,7 +2660,7 @@ async fn path_picker_mouse_selects_and_opens_without_shortcuts() {
         .0;
     click(&mut app, open);
     assert!(app.tools.panel.is_none());
-    assert_eq!(app.files.root(), child.canonicalize().unwrap());
+    assert_eq!(app.files.root(), canonical_child);
 }
 
 #[tokio::test]
