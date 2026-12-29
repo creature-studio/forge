@@ -320,10 +320,7 @@ fn conflict_blocks(lines: &[String]) -> Vec<ConflictBlock> {
                     end: i,
                 });
                 pending = None;
-            } else if [b'|', b'=', b'>']
-                .iter()
-                .any(|&ch| marker(line, ch) == Some(*width))
-            {
+            } else if b"|=>".iter().any(|&ch| marker(line, ch) == Some(*width)) {
                 return Vec::new();
             }
         }
@@ -1640,8 +1637,7 @@ impl TextEditor {
         let use_tabs = self.lines[first].starts_with('\t');
         let mut edits = Vec::new();
         let mut change: isize = 0;
-        for row in first..=last {
-            let line = &self.lines[row];
+        for (row, line) in self.lines.iter().enumerate().take(last + 1).skip(first) {
             let delta = if dedent {
                 if line.starts_with('\t') {
                     -1

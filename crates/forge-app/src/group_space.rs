@@ -591,14 +591,13 @@ impl Space {
         } else {
             self.tail(1)?.last().map(|e| e.seq).unwrap_or(0)
         };
-        let wake;
         let mut to = draft.to.clone();
-        match draft.kind {
-            Kind::Post => wake = user && !to.is_empty(),
+        let wake = match draft.kind {
+            Kind::Post => user && !to.is_empty(),
             // A directed message requests attention, not a mandatory reply.
             // Unanswered history never prevents a new message. The runtime
             // independently limits reminders and the log retains every send.
-            Kind::Ask => wake = true,
+            Kind::Ask => true,
             Kind::Reply => {
                 let re = draft.re.context("reply needs the entry number")?;
                 let parent = parent.context("reply needs a valid entry number")?;
@@ -620,9 +619,9 @@ impl Space {
                 // Allow a confirmation reply plus a completion reply from an
                 // addressed member to wake the asker without guessing text.
                 // Further replies, thanks and replies to replies stay quiet.
-                wake = addressed && prior_wakes < MAX_REPLY_WAKES_PER_ASK;
+                addressed && prior_wakes < MAX_REPLY_WAKES_PER_ASK
             }
-        }
+        };
         let entry = Entry {
             seq: last + 1,
             at: now_ms(),

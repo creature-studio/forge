@@ -107,103 +107,6 @@ impl DialogSize {
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-    #[test]
-    fn small_dialogs_fit_content_and_never_take_the_full_screen() {
-        let branch = tools::Panel::new(
-            tools::PanelKind::Git(forge_git::GitQuery::Branches),
-            "Branches",
-        );
-        let empty = DialogSize::tools(&branch, (130, 38));
-        assert!(empty.height <= 10, "{empty:?}");
-        assert!(empty.width < 130);
-        let commands = tools::Panel::new(tools::PanelKind::Commands, "Commands");
-        assert!(DialogSize::tools(&commands, (130, 38)).height <= 9);
-        let search = tools::Panel::new(tools::PanelKind::Content, "Contents");
-        assert!(DialogSize::tools(&search, (130, 38)).height > 20);
-        let narrow = DialogSize::tools(&branch, (30, 9));
-        assert!(narrow.width <= 30 && narrow.height <= 9);
-        let mut completed = tools::Panel::new(tools::PanelKind::Text, "Completed");
-        completed.detail = "Created a file".into();
-        assert!(DialogSize::tools(&completed, (130, 38)).height <= 9);
-        completed.detail = "Detailed diagnostics\n".repeat(45);
-        assert!(DialogSize::tools(&completed, (130, 38)).height > 20);
-    }
-
-    #[test]
-    fn completed_result_uses_message_for_size_and_renders_like_native_form() {
-        let mut panel = tools::Panel::new(tools::PanelKind::Text, "Completed");
-        panel.message = "Renamed to /home/user/tools/forge/wwww223".into();
-        let size = DialogSize::tools(&panel, (118, 36));
-        assert_eq!(size.height, 5);
-        assert!(
-            size.width < 70,
-            "result must fit its text, not fill preview: {size:?}"
-        );
-        let area = Rect::new(
-            (118 - size.width) / 2,
-            (36 - size.height) / 2,
-            size.width,
-            size.height,
-        );
-        let mut term = ratatui::Terminal::new(ratatui::backend::TestBackend::new(118, 36)).unwrap();
-        term.draw(|frame| draw_result(frame, area, &mut panel, Palette::default()))
-            .unwrap();
-        let b = term.backend().buffer();
-        assert_eq!(b[(area.x, area.y)].symbol(), "╭");
-        assert_eq!(b[(area.right() - 1, area.y)].symbol(), "╮");
-        assert_eq!(b[(area.x, area.bottom() - 1)].symbol(), "╰");
-        assert_eq!(b[(area.right() - 1, area.bottom() - 1)].symbol(), "╯");
-        let screen: String = b.content().iter().map(|cell| cell.symbol()).collect();
-        assert!(screen.contains("Completed"), "{screen}");
-        assert!(
-            screen.contains("Renamed to /home/user/tools/forge/wwww223"),
-            "{screen}"
-        );
-        assert!(screen.contains("Esc close"), "{screen}");
-        assert_eq!(panel.scroll_limit, 0);
-        assert_eq!(panel.list_area, Rect::default());
-    }
-
-    #[test]
-    fn long_result_and_error_are_scrollable_and_fit_narrow_terminals() {
-        let mut panel = tools::Panel::new(tools::PanelKind::Text, "Operation failed");
-        panel.detail = (1..=45)
-            .map(|i| format!("Error diagnostic {i}"))
-            .collect::<Vec<_>>()
-            .join("\n");
-        for (w, h) in [(130, 38), (52, 16), (27, 9)] {
-            let size = DialogSize::tools(&panel, (w, h));
-            assert!(size.width <= w && size.height <= h);
-            let area = Rect::new(
-                (w - size.width) / 2,
-                (h - size.height) / 2,
-                size.width,
-                size.height,
-            );
-            let mut term =
-                ratatui::Terminal::new(ratatui::backend::TestBackend::new(w, h)).unwrap();
-            term.draw(|f| draw_result(f, area, &mut panel, Palette::default()))
-                .unwrap();
-            let screen: String = term
-                .backend()
-                .buffer()
-                .content()
-                .iter()
-                .map(|cell| cell.symbol())
-                .collect();
-            assert!(screen.contains("Operation failed"), "{screen}");
-            assert!(panel.scroll_limit > 0);
-            panel.scroll = usize::MAX;
-            term.draw(|f| draw_result(f, area, &mut panel, Palette::default()))
-                .unwrap();
-            assert_eq!(panel.scroll, panel.scroll_limit);
-        }
-    }
-}
-
 /// Inset list content, not the modal chrome. Reduce padding on tiny terminals
 /// so navigation remains usable. The returned rect is also the hit-test basis.
 pub(super) fn list_body(inner: Rect) -> Rect {
@@ -504,4 +407,101 @@ pub(super) fn form_size(
             (base + detail_rows.saturating_sub(1) + u16::from(has_error)).min(22),
         ),
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn small_dialogs_fit_content_and_never_take_the_full_screen() {
+        let branch = tools::Panel::new(
+            tools::PanelKind::Git(forge_git::GitQuery::Branches),
+            "Branches",
+        );
+        let empty = DialogSize::tools(&branch, (130, 38));
+        assert!(empty.height <= 10, "{empty:?}");
+        assert!(empty.width < 130);
+        let commands = tools::Panel::new(tools::PanelKind::Commands, "Commands");
+        assert!(DialogSize::tools(&commands, (130, 38)).height <= 9);
+        let search = tools::Panel::new(tools::PanelKind::Content, "Contents");
+        assert!(DialogSize::tools(&search, (130, 38)).height > 20);
+        let narrow = DialogSize::tools(&branch, (30, 9));
+        assert!(narrow.width <= 30 && narrow.height <= 9);
+        let mut completed = tools::Panel::new(tools::PanelKind::Text, "Completed");
+        completed.detail = "Created a file".into();
+        assert!(DialogSize::tools(&completed, (130, 38)).height <= 9);
+        completed.detail = "Detailed diagnostics\n".repeat(45);
+        assert!(DialogSize::tools(&completed, (130, 38)).height > 20);
+    }
+
+    #[test]
+    fn completed_result_uses_message_for_size_and_renders_like_native_form() {
+        let mut panel = tools::Panel::new(tools::PanelKind::Text, "Completed");
+        panel.message = "Renamed to /home/user/tools/forge/wwww223".into();
+        let size = DialogSize::tools(&panel, (118, 36));
+        assert_eq!(size.height, 5);
+        assert!(
+            size.width < 70,
+            "result must fit its text, not fill preview: {size:?}"
+        );
+        let area = Rect::new(
+            (118 - size.width) / 2,
+            (36 - size.height) / 2,
+            size.width,
+            size.height,
+        );
+        let mut term = ratatui::Terminal::new(ratatui::backend::TestBackend::new(118, 36)).unwrap();
+        term.draw(|frame| draw_result(frame, area, &mut panel, Palette::default()))
+            .unwrap();
+        let b = term.backend().buffer();
+        assert_eq!(b[(area.x, area.y)].symbol(), "╭");
+        assert_eq!(b[(area.right() - 1, area.y)].symbol(), "╮");
+        assert_eq!(b[(area.x, area.bottom() - 1)].symbol(), "╰");
+        assert_eq!(b[(area.right() - 1, area.bottom() - 1)].symbol(), "╯");
+        let screen: String = b.content().iter().map(|cell| cell.symbol()).collect();
+        assert!(screen.contains("Completed"), "{screen}");
+        assert!(
+            screen.contains("Renamed to /home/user/tools/forge/wwww223"),
+            "{screen}"
+        );
+        assert!(screen.contains("Esc close"), "{screen}");
+        assert_eq!(panel.scroll_limit, 0);
+        assert_eq!(panel.list_area, Rect::default());
+    }
+
+    #[test]
+    fn long_result_and_error_are_scrollable_and_fit_narrow_terminals() {
+        let mut panel = tools::Panel::new(tools::PanelKind::Text, "Operation failed");
+        panel.detail = (1..=45)
+            .map(|i| format!("Error diagnostic {i}"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        for (w, h) in [(130, 38), (52, 16), (27, 9)] {
+            let size = DialogSize::tools(&panel, (w, h));
+            assert!(size.width <= w && size.height <= h);
+            let area = Rect::new(
+                (w - size.width) / 2,
+                (h - size.height) / 2,
+                size.width,
+                size.height,
+            );
+            let mut term =
+                ratatui::Terminal::new(ratatui::backend::TestBackend::new(w, h)).unwrap();
+            term.draw(|f| draw_result(f, area, &mut panel, Palette::default()))
+                .unwrap();
+            let screen: String = term
+                .backend()
+                .buffer()
+                .content()
+                .iter()
+                .map(|cell| cell.symbol())
+                .collect();
+            assert!(screen.contains("Operation failed"), "{screen}");
+            assert!(panel.scroll_limit > 0);
+            panel.scroll = usize::MAX;
+            term.draw(|f| draw_result(f, area, &mut panel, Palette::default()))
+                .unwrap();
+            assert_eq!(panel.scroll, panel.scroll_limit);
+        }
+    }
 }
